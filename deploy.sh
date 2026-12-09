@@ -33,7 +33,8 @@ api() {  # 调阿里云 API；返回的不是 JSON（限流 / 连接中断）时
   local o i
   for i in 1 2 3 4 5 6; do
     o=$(aliyun "$@" 2>&1)
-    if printf '%s' "$o" | python3 -c 'import sys,json; json.load(sys.stdin)' 2>/dev/null; then printf '%s' "$o"; return 0; fi
+    # 只有正常结果才返回；限流、网络断开、错误码（返回里带 Code 字段）都退避重试
+    if printf '%s' "$o" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(1 if "Code" in d else 0)' 2>/dev/null; then printf '%s' "$o"; return 0; fi
     sleep $((i * 2))
   done
   echo "阿里云 API 连续失败：$(printf '%s' "$o" | head -c 200)" >&2; return 1
