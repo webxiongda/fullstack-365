@@ -1,0 +1,893 @@
+(() => {
+  const { START, PHASES, WEEKS, MILESTONES, days } = window.PLAN;
+  const DAYS = window.DAYS, METHOD = window.METHOD, VIS = window.VISUALS || {};
+  const ALGO = window.ALGO, PROJ = window.PROJECT, IV = window.INTERVIEW;
+  const IDX = window.DAY_INDEX || { files: [], recall: {} };
+
+  // 课程按需加载：打开某天时才下载对应的 wXX.js
+  const fileFor = n => (IDX.files.find(([, a, b]) => n >= a && n <= b) || [])[0];
+  const loading = {};
+  function loadFile(f) {
+    if (!loading[f]) loading[f] = new Promise((ok, fail) => {
+      const s = document.createElement('script');
+      s.src = `data/days/${f}.js`;
+      s.onload = ok;
+      s.onerror = () => { delete loading[f]; s.remove(); fail(new Error('load ' + f)); };
+      document.head.appendChild(s);
+    });
+    return loading[f];
+  }
+  const INTERVALS = [1, 3, 7, 14, 30, 60];
+  const KEY = 'fs365-state', CFG = 'fs365-sync', AICFG = 'fs365-ai';
+
+  // ---------- 工具 ----------
+  const $ = s => document.querySelector(s);
+  const $$ = s => [...document.querySelectorAll(s)];
+  const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const today = () => new Date().toLocaleDateString('sv-SE');
+  const addDays = (d, n) => { const t = new Date(d + 'T00:00:00'); t.setDate(t.getDate() + n); return t.toLocaleDateString('sv-SE'); };
+  const diff = (a, b) => Math.round((new Date(a + 'T00:00:00') - new Date(b + 'T00:00:00')) / 864e5);
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  // 选项按"天数 + 题号"固定打乱：避免正确答案总在同一个位置；保存的仍是原始下标
+  function perm(n, i, len) {
+    let seed = (n * 2654435761 + i * 40503 + 97) >>> 0;
+    const rnd = () => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 4294967296);
+    const p = [...Array(len).keys()];
+    for (let k = len - 1; k > 0; k--) { const j = Math.floor(rnd() * (k + 1)); [p[k], p[j]] = [p[j], p[k]]; }
+    return p;
+  }
+  const safeUrl = u => (/^https?:\/\//i.test(u || '') ? u : '');
+  function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('on'), 2200); }
+  function copy(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).then(() => toast('已复制'));
+    const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast('已复制'); } catch { toast('复制失败，请手动选择'); }
+    ta.remove();
+  }
+
+  // 极简 Markdown（先转义再加标签，AI 输出不会注入 HTML）
+  function md(src) {
+    const blocks = [];
+    let s = String(src || '').replace(/```[\w-]*\n?([\s\S]*?)(```|$)/g, (_, c) => { blocks.push('<pre><code>' + esc(c.replace(/\n$/, '')) + '</code></pre>'); return '\u0000' + (blocks.length - 1) + '\u0000'; });
+    s = esc(s);
+    const inl = t => t.replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+    let html = '', list = null, table = [];
+    const flushList = () => { if (list) { html += `</${list}>`; list = null; } };
+    const flushTable = () => {
+      if (!table.length) return;
+      const rows = table.filter(r => !/^\s*\|?\s*:?-{2,}/.test(r)).map(r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => inl(c.trim())));
+      html += '<table>' + rows.map((r, i) => '<tr>' + r.map(c => (i ? `<td>${c}</td>` : `<th>${c}</th>`)).join('') + '</tr>').join('') + '</table>';
+      table = [];
+    };
+    for (const line of s.split('\n')) {
+      const tl = line.trim(); let m;
+      if (/^\u0000\d+\u0000$/.test(tl)) { flushList(); flushTable(); html += blocks[+tl.slice(1, -1)]; continue; }
+      if (/^\|.*\|$/.test(tl)) { flushList(); table.push(tl); continue; }
+      flushTable();
+      if ((m = tl.match(/^(#{1,4})\s+(.*)/))) { flushList(); html += `<h4 class="md-h">${inl(m[2])}</h4>`; }
+      else if ((m = tl.match(/^[-*]\s+(.*)/))) { if (list !== 'ul') { flushList(); html += '<ul>'; list = 'ul'; } html += `<li>${inl(m[1])}</li>`; }
+      else if ((m = tl.match(/^\d+[.)]\s+(.*)/))) { if (list !== 'ol') { flushList(); html += '<ol>'; list = 'ol'; } html += `<li>${inl(m[1])}</li>`; }
+      else if (!tl) flushList();
+      else { flushList(); html += `<p>${inl(tl)}</p>`; }
+    }
+    flushList(); flushTable();
+    return html.replace(/\u0000(\d+)\u0000/g, (_, i) => blocks[+i]);
+  }
+
+  // ---------- 状态 ----------
+  const blank = () => ({ done: {}, quiz: {}, wrongCards: {}, reviewLog: [], quizOk: {}, notes: {}, cards: {}, custom: {}, checkins: [], algo: {}, proj: {}, projDesc: '', iv: [], ivCur: null, jobs: [], updatedAt: 0 });
+  let state;
+  try { state = Object.assign(blank(), JSON.parse(localStorage.getItem(KEY) || '{}')); } catch { state = blank(); }
+  function save() { state.updatedAt = Date.now(); localStorage.setItem(KEY, JSON.stringify(state)); Sync.push(); }
+  const checkin = () => { if (!state.checkins.includes(today())) state.checkins.push(today()); };
+
+  const curDay = () => { for (let n = 1; n <= 365; n++) if (!state.done[n]) return n; return 365; };
+  const calDay = () => Math.min(365, Math.max(1, diff(today(), START) + 1));
+  const curWeek = () => days[curDay() - 1].week;
+  const allCards = () => {
+    const m = {};
+    const add = (n, list) => (list || []).forEach((r, i) => { m[`${n}-${i}`] = { q: r[0], a: r[1], src: `第 ${n} 天` }; });
+    Object.entries(IDX.recall).forEach(([n, list]) => add(n, list));
+    Object.keys(DAYS).forEach(n => add(n, DAYS[n].recall));
+    Object.entries(state.custom).forEach(([id, c]) => { m['c-' + id] = c; });
+    return m;
+  };
+  const dueCards = () => { const all = allCards(); return Object.entries(state.cards).filter(([id, c]) => c.due <= today() && all[id]); };
+  function addCard(q, a, src) {
+    const id = uid();
+    state.custom[id] = { q, a, src };
+    state.cards['c-' + id] = { box: 0, due: addDays(today(), 1) };
+  }
+  function streak() {
+    const set = new Set(state.checkins); let s = 0, d = today();
+    if (!set.has(d)) d = addDays(d, -1);
+    while (set.has(d)) { s++; d = addDays(d, -1); }
+    return s;
+  }
+  // 算法
+  const algoDone = () => ALGO.LIST.filter(p => state.algo[p.id]?.log?.length).length;
+  const algoMastered = () => ALGO.LIST.filter(p => (state.algo[p.id]?.streak || 0) >= 3).length;
+  const algoDueList = () => ALGO.LIST.filter(p => state.algo[p.id]?.due && state.algo[p.id].due <= today()).sort((a, b) => state.algo[a.id].due.localeCompare(state.algo[b.id].due));
+  function algoToday() {
+    const due = algoDueList();
+    if (due.length) return { p: due[0], redo: true, dueN: due.length };
+    return { p: ALGO.LIST.find(p => !state.algo[p.id]?.log?.length), redo: false, dueN: 0 };
+  }
+  const algoTodayCount = () => Object.values(state.algo).filter(a => a.log?.some(l => l.d === today())).length;
+  function algoRecord(id, r) {
+    const a = state.algo[id] || { log: [], streak: 0 };
+    a.log.push({ d: today(), r });
+    a.streak = r === 'self' ? (a.streak || 0) + 1 : 0;
+    a.due = a.streak >= 3 ? null : addDays(today(), ALGO.RESULTS[r].next(Math.max(0, a.streak - 1)));
+    state.algo[id] = a;
+    checkin(); save();
+  }
+  // 项目
+  const projOf = w => state.proj[w] || { status: 'todo', link: '', note: '', acc: [] };
+  const projDoneN = () => PROJ.M.filter((_, i) => projOf(i + 1).status === 'done').length;
+  const projCur = () => { for (let w = 1; w <= 52; w++) if (projOf(w).status !== 'done') return w; return 52; };
+  // 面试
+  const ivAvg = () => { const s = state.iv.filter(x => typeof x.score === 'number').slice(-5); return s.length ? Math.round(s.reduce((a, b) => a + b.score, 0) / s.length) : null; };
+  const ivThisWeek = () => state.iv.filter(x => diff(today(), x.at.slice(0, 10)) < 7).length;
+
+  // ---------- 同步 ----------
+  const Sync = {
+    cfg() { try { return JSON.parse(localStorage.getItem(CFG) || 'null'); } catch { return null; } },
+    dot(cls, title) { const d = $('#syncDot'); d.className = 'sync-dot ' + cls; d.title = title; },
+    async req(method, body) {
+      const c = this.cfg(); if (!c) throw new Error('未配置');
+      const r = await fetch('api/state', { method, headers: { 'Content-Type': 'application/json', 'X-Sync-Key': c.key }, body: body && JSON.stringify(body) });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    },
+    async pull() {
+      if (!this.cfg()) return this.dot('', '未开启同步');
+      if (Chat.busy) return;
+      this.dot('ing', '同步中');
+      try {
+        const { state: remote } = await this.req('GET');
+        if (remote && remote.updatedAt > state.updatedAt) {
+          state = Object.assign(blank(), remote); localStorage.setItem(KEY, JSON.stringify(state)); route(true);
+        } else if (state.updatedAt > (remote?.updatedAt || 0)) await this.req('PUT', { state });
+        this.dot('ok', '已同步 ' + new Date().toLocaleTimeString());
+      } catch (e) { this.dot('err', '同步失败：' + e.message); }
+    },
+    push() {
+      if (!this.cfg()) return;
+      clearTimeout(this.t); this.dot('ing', '待同步');
+      this.t = setTimeout(async () => {
+        try { await this.req('PUT', { state }); this.dot('ok', '已同步 ' + new Date().toLocaleTimeString()); }
+        catch (e) { this.dot('err', '同步失败：' + e.message); }
+      }, 800);
+    },
+  };
+
+  // ---------- AI ----------
+  const AI = {
+    enabled: false, model: null,
+    code() { try { return JSON.parse(localStorage.getItem(AICFG) || '{}').code || ''; } catch { return ''; } },
+    ready() { return this.enabled && !!this.code(); },
+    async status() {
+      try { const r = await (await fetch('api/ai/status')).json(); this.enabled = !!r.enabled; this.model = r.model; } catch { this.enabled = false; }
+    },
+    async stream(messages, onDelta, signal) {
+      const r = await fetch('api/ai/chat', { method: 'POST', signal,
+        headers: { 'Content-Type': 'application/json', 'X-AI-Code': this.code() }, body: JSON.stringify({ messages }) });
+      if (!r.ok) {
+        const map = { 401: 'AI 口令不对，请到"设置"页重新填写', 503: '服务器还没开启 AI', 429: '请求太频繁或今天额度已用完，稍后再试', 413: '对话太长了，请结束本轮再重新开始', 502: '大模型服务暂时不可用，请稍后重试' };
+        throw new Error(map[r.status] || 'AI 请求失败：HTTP ' + r.status);
+      }
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      let buf = '', full = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n'); buf = parts.pop();
+        for (const p of parts) {
+          const line = p.trim(); if (!line.startsWith('data:')) continue;
+          const e = JSON.parse(line.slice(5));
+          if (e.t) { full += e.t; onDelta(full); }
+          if (e.error) throw new Error('AI 回答中断：' + e.error);
+        }
+      }
+      return full;
+    },
+  };
+
+  // 通用聊天组件：AI 已开启时站内对话，否则显示可复制的提示词
+  const Chat = {
+    busy: false,
+    fallback(prompt, note) {
+      return `<div class="ai-off"><div class="sub">${note || '复制下面的提示词，粘贴到你常用的 AI 工具（Kiro、ChatGPT、DeepSeek 等）里使用：'}</div>
+        <pre class="prompt">${esc(prompt)}</pre><button data-copy="${esc(prompt)}">复制提示词</button></div>`;
+    },
+    mount(el, o) {
+      const msgs = (o.msgs || []).map(m => ({ ...m }));
+      el.innerHTML = `<div class="chat"><div class="chat-log"></div><div class="chat-err" hidden></div>
+        <div class="chat-in"><textarea placeholder="${esc(o.placeholder || '输入你的回答或问题')}"></textarea>
+        <div class="row"><button class="primary c-send">发送</button><button class="c-stop" hidden>停止</button>
+        <span class="sub">⌘ / Ctrl + Enter 发送</span><span style="flex:1"></span>${(o.extra || []).map((b, i) => `<button class="c-x ${b.cls || ''}" data-i="${i}">${esc(b.label)}</button>`).join('')}</div></div></div>`;
+      const log = el.querySelector('.chat-log'), ta = el.querySelector('textarea'), err = el.querySelector('.chat-err');
+      const sendBtn = el.querySelector('.c-send'), stopBtn = el.querySelector('.c-stop');
+      let ctrl = null, raf = 0;
+      const render = () => {
+        log.innerHTML = msgs.map(m => m.hidden && !m.label ? '' : `<div class="msg ${m.role}"><div class="who">${m.role === 'user' ? '我' : (o.aiName || 'AI')}</div>
+          <div class="md">${m.role === 'user' ? esc(m.label || m.content).replace(/\n/g, '<br>') : (m.content ? md(m.content) : '<span class="typing">思考中…</span>')}</div></div>`).join('');
+        log.scrollTop = log.scrollHeight;
+      };
+      const api = {
+        msgs,
+        async send(text, opt = {}) {
+          if (Chat.busy || !text.trim()) return null;
+          err.hidden = true; Chat.busy = true;
+          msgs.push({ role: 'user', content: text, ...(opt.hidden ? { hidden: true, label: opt.label } : {}) });
+          const a = { role: 'assistant', content: '' }; msgs.push(a); render();
+          sendBtn.disabled = true; stopBtn.hidden = false; el.querySelectorAll('.c-x').forEach(b => (b.disabled = true));
+          ctrl = new AbortController();
+          const sys = typeof o.system === 'function' ? o.system() : o.system;
+          try {
+            await AI.stream([{ role: 'system', content: sys }, ...msgs.slice(0, -1).map(m => ({ role: m.role, content: m.content }))],
+              full => { a.content = full; cancelAnimationFrame(raf); raf = requestAnimationFrame(render); }, ctrl.signal);
+          } catch (e) {
+            if (e.name !== 'AbortError') { err.textContent = e.message; err.hidden = false; }
+          } finally {
+            Chat.busy = false; sendBtn.disabled = false; stopBtn.hidden = true; el.querySelectorAll('.c-x').forEach(b => (b.disabled = false));
+            if (!a.content) { msgs.pop(); msgs.pop(); if (!opt.hidden) ta.value = text; }
+            render(); o.onChange && o.onChange(msgs);
+          }
+          return a.content || null;
+        },
+      };
+      sendBtn.onclick = () => { const t = ta.value; ta.value = ''; api.send(t); };
+      ta.onkeydown = e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendBtn.click(); } };
+      stopBtn.onclick = () => ctrl && ctrl.abort();
+      el.querySelectorAll('.c-x').forEach(b => (b.onclick = () => o.extra[+b.dataset.i].onClick(api)));
+      render();
+      if (o.autoStart && !msgs.length) api.send(o.autoStart, { hidden: true });
+      return api;
+    },
+  };
+
+  // ---------- 提示词 ----------
+  const P = {
+    coach: (n, title) => `你是 AI 学习教练。学员是 7 年以上的高级前端（React / TypeScript），正在系统学习 Java 全栈，目标是大厂高级全栈 / AI 应用岗。今天是第 ${n} 天，主题「${title}」。
+规则：用中文，回答简短；学员提问时先给提示，引导他自己想出来，不要直接给完整答案；需要讲解时按"一句话结论 → 生活比喻 → 和 JS/TS 对比"的顺序；可以主动出题检验他的理解。`,
+    teach: (n, d) => `你是 AI 学习教练，现在给学员讲第 ${n} 天的课：「${d.title}」（所在单元：${d.theme}）。学员是 7 年以上的高级前端，正在学 Java 全栈，目标大厂高级全栈 / AI 应用岗。
+请按这个结构讲，整体控制在 900 字以内：
+1. 一句话说清（加粗关键词）
+2. 一个生活比喻
+3. 和 JS / TS 的对比（表格）
+4. 最小可运行示例（Java 21，不超过 30 行）和它的输出；不确定的 API 或输出要明确说明"请运行确认"
+5. 面试常问的 2 个问题（只列问题）
+6. 3 道检验题（猜输出或概念题），只出题不给答案
+讲完后等学员作答，再逐题判断对错并解释。之后学员的提问，先给提示再给答案。`,
+    algo: p => `你是算法教练。题目：LeetCode ${p.id}. ${p.name}（https://leetcode.cn/problems/${p.slug}/），题型：${p.group}。学员用 Java 做题。
+规则：绝不直接给完整代码。分三级提示：第 1 级只点出题型和思路方向；学员说"再给提示"才给第 2 级（关键数据结构和步骤）；第 3 级给伪代码。学员贴代码时，只指出 bug 的位置和原因，并问他打算怎么改。做完后让他说出时间和空间复杂度。`,
+    review: (w, m) => `你是大厂资深工程师，正在做 Code Review。这是主线项目「AI 知识库问答平台」的里程碑 M${w}「${m.t}」（${m.s}）。
+交付物：${m.g}
+验收标准：${m.a.map((x, i) => `${i + 1}. ${x}`).join('；')}
+学员会贴出代码、diff 或实现说明。请按顺序输出：① 是否满足每条验收标准 ② 问题清单（按严重程度，写出位置和原因）③ 面试官可能追问的 3 个问题。不要直接给出改好的完整代码。`,
+    review_ext: (w, m, link) => `${P.review(w, m)}\n\n我的仓库：${link || '（填写 GitHub 链接）'}\n我的代码：\n（粘贴代码或 diff）`,
+  };
+  const levelText = () => { const d = days[curDay() - 1]; return `第 ${d.n} 天（第 ${d.week} 周「${d.theme}」），项目进度 M${projCur()}，算法已做 ${algoDone()} / 100`; };
+
+  // ---------- 页面 ----------
+  const TYPE_LABEL = { learn: '课程日', project: '项目日', review: '复盘日' };
+  const TYPE_TIME = { learn: '约 1 小时 + 1 道算法', project: '约 3 小时', review: '约 2 小时' };
+
+  const views = {};
+
+  // ===== 今天 =====
+  views.today = {
+    html() {
+      const n = curDay(), d = days[n - 1], doneN = Object.keys(state.done).length;
+      const lag = calDay() - n, phase = PHASES.find(p => p.id === d.phase);
+      const next = MILESTONES.find(m => m.day >= n) || MILESTONES.at(-1);
+      const at = algoToday(), due = dueCards().length, w = projCur(), pm = PROJ.M[w - 1];
+      const ck = state.checkins.includes(today()), avg = ivAvg();
+      const items = [
+        { ok: !!state.done[n], icon: { learn: '📘', project: '🛠️', review: '🔁' }[d.type], t: `${TYPE_LABEL[d.type]} · 第 ${n} 天：${d.title}`, s: TYPE_TIME[d.type], href: `#/day/${n}` },
+        at.p && (algoTodayCount() > 0
+          ? { ok: true, icon: '🧮', t: `算法：今天已完成 ${algoTodayCount()} 道`, s: `下一道：${at.redo ? '重做 ' : ''}${at.p.id}. ${at.p.name}`, href: '#/algo' }
+          : { ok: false, icon: '🧮', t: `算法：${at.redo ? '重做 ' : ''}${at.p.id}. ${at.p.name}`, s: `${at.p.group}${at.dueN > 1 ? ` · 还有 ${at.dueN - 1} 道待重做` : ''}`, href: '#/algo' }),
+        { ok: due === 0, icon: '🃏', t: due ? `复习卡：${due} 张到期` : '复习卡：今天没有到期', s: '先回忆再看答案', href: '#/review' },
+        { ok: projOf(w).status === 'done', icon: '🏗️', t: `项目 M${w}：${pm.t}`, s: `${projOf(w).status === 'doing' ? '进行中' : '未开始'} · 在项目日完成`, href: `#/project/${w}` },
+        d.type === 'review' && { ok: ivThisWeek() > 0, icon: '🎤', t: '模拟面试：做一轮', s: `本周已做 ${ivThisWeek()} 轮`, href: '#/interview' },
+      ].filter(Boolean);
+      return `
+      <div class="card">
+        <div class="hero"><div>
+          <div class="sub">${phase.name} · 第 ${d.week} 周 · ${esc(d.theme)}</div>
+          <h1>第 ${n} 天：${esc(d.title)}</h1>
+          <div class="sub">${lag > 0 ? `按日历今天是第 ${calDay()} 天，落后 ${lag} 天。不用补，按顺序往下学。` : lag < 0 ? `比日历超前 ${-lag} 天。` : '进度和日历一致。'}</div>
+        </div><a class="btn primary" href="#/day/${n}">开始 →</a></div>
+        <h3 style="margin-top:18px">今日清单</h3>
+        <div class="todo">${items.map(i => `<a class="todo-i ${i.ok ? 'ok' : ''}" href="${i.href}"><span class="ti">${i.ok ? '✅' : i.icon}</span><span><b>${esc(i.t)}</b><i>${esc(i.s)}</i></span><span class="go">→</span></a>`).join('')}</div>
+        ${d.type === 'learn' ? `<h3 style="margin-top:18px">课程日的时间这样分</h3><div class="vis">${VIS.hour || ''}</div>` : ''}
+      </div>
+      <div class="grid g4">
+        <div class="card stat"><span class="sub">总进度</span><b>${doneN} / 365</b><div class="bar"><i style="width:${doneN / 3.65}%"></i></div></div>
+        <div class="card stat"><span class="sub">算法</span><b>${algoDone()} / 100</b><span class="sub">掌握 ${algoMastered()} 道</span></div>
+        <div class="card stat"><span class="sub">项目里程碑</span><b>${projDoneN()} / 52</b><span class="sub">当前 M${w}</span></div>
+        <div class="card stat"><span class="sub">模拟面试</span><b>${avg === null ? '—' : avg + ' 分'}</b><span class="sub">共 ${state.iv.length} 轮 · 近 5 轮均分</span></div>
+      </div>
+      <div class="grid g2">
+        <div class="card"><h3>打卡 · 连续 ${streak()} 天</h3>
+          <button class="primary" id="checkin" ${ck ? 'disabled' : ''}>${ck ? '今日已打卡 ✓' : '今日打卡'}</button>
+          <span class="sub" style="margin-left:8px">完成课程或记录算法时自动打卡</span>
+          <div class="cal">${Array.from({ length: 28 }, (_, i) => { const day = addDays(today(), i - 27); return `<span class="${state.checkins.includes(day) ? 'on' : ''}" title="${day}"></span>`; }).join('')}</div></div>
+        <div class="card"><h3>下一个里程碑 · 第 ${next.day} 天</h3><p style="margin:0 0 10px">${esc(next.text)}</p>
+          <div class="sub">求职：${state.jobs.length ? `${state.jobs.filter(j => !['offer', 'fail', 'prep'].includes(j.stage)).length} 个进行中，${state.jobs.filter(j => j.stage === 'offer').length} 个 Offer` : (d.week >= 12 ? '该开始投递了，去"求职"页记录' : '第 12 周开始投递，之前先在"面试"页练习')}</div></div>
+      </div>`;
+    },
+    bind() { const ck = $('#checkin'); if (ck) ck.onclick = () => { checkin(); save(); route(true); toast('已打卡'); }; },
+  };
+
+  // ===== 计划 =====
+  views.plan = {
+    html() {
+      const cur = curDay();
+      const bar = PHASES.map(p => `<i style="flex:${p.weeks[1] - p.weeks[0] + 1};background:${p.color}"></i>`).join('');
+      return `<div class="card"><h1>365 天计划</h1>
+        <div class="vis" style="margin:14px 0 18px">${VIS.plan || ''}</div>
+        <div class="sub">下面是每一天的安排：蓝色是课程日，绿色是项目日，黄色是复盘日。365 天都有完整课程，点格子进入当天。</div>
+        <div class="phase-bar">${bar}</div>
+        <div class="phase-legend">${PHASES.map(p => `<span style="--c:${p.color}">${p.name}（第 ${p.weeks[0]}～${p.weeks[1]} 周）</span>`).join('')}</div>
+        <h3 style="margin-top:16px">里程碑</h3>
+        ${MILESTONES.map(m => `<div class="ms"><b>第 ${m.day} 天</b><span>第 ${m.week} 周 · ${esc(m.text)}</span></div>`).join('')}</div>` +
+        PHASES.map(p => `<div class="phase-head"><h2 style="color:${p.color}">${p.name}</h2><span class="sub">${esc(p.goal)}</span></div>
+        <div class="card">${WEEKS.slice(p.weeks[0] - 1, p.weeks[1]).map((w, i) => {
+          const wk = p.weeks[0] + i;
+          const cells = days.filter(d => d.week === wk).map(d => `<a class="cell ${d.type} ${state.done[d.n] ? 'done' : ''} ${d.n === cur ? 'cur' : ''} " href="#/day/${d.n}" title="${esc(d.title)}">
+            <div class="dn">D${d.n}</div><div class="tt">${esc(d.type === 'learn' ? d.title : d.type === 'project' ? PROJ.M[wk - 1].t : '闭卷 + 模拟面试')}</div></a>`).join('');
+          return `<div class="week"><div class="week-name"><b>第 ${wk} 周</b>${esc(w[0])}</div><div class="cells">${cells}</div></div>`;
+        }).join('')}</div>`).join('') +
+        `<div class="card"><a class="cell review" href="#/day/365" style="display:inline-block;padding:10px 14px"><span class="dn">D365</span> 年度总结与下一年计划</a></div>`;
+    },
+  };
+
+  // ===== 某一天 =====
+  views.day = {
+    html(arg) {
+      const n = Math.min(365, Math.max(1, parseInt(arg, 10) || curDay()));
+      const d = days[n - 1], L = DAYS[n], done = !!state.done[n];
+      const nav = `<div class="lesson-nav">${n > 1 ? `<a class="btn" href="#/day/${n - 1}">← 第 ${n - 1} 天</a>` : '<span></span>'}
+        <a class="btn" href="#/plan">计划</a>${n < 365 ? `<a class="btn" href="#/day/${n + 1}">第 ${n + 1} 天 →</a>` : '<span></span>'}</div>`;
+      const header = `<div class="card ${done ? 'done-box' : ''}">
+        <div class="row"><span class="tag ${d.type}">${TYPE_LABEL[d.type]} · ${TYPE_TIME[d.type]}</span><span class="sub">第 ${d.week} 周 · ${esc(d.theme)}</span>${done ? `<span class="tag review">已完成 ${state.done[n]}</span>` : ''}</div>
+        <h1 style="margin-top:8px">第 ${n} 天：${esc(d.title)}</h1>
+        ${L ? `<div><b>目标：</b>${L.goal}</div><div class="sub"><b>为什么重要：</b>${L.why}</div>` : ''}</div>`;
+      let body = '';
+      if (L) {
+        const qs = state.quiz[n] || {};
+        const quiz = (L.quiz || []).map((q, i) => {
+          const a = qs[i];
+          return `<div class="q"><b>${i + 1}.</b><pre>${esc(q.code)}</pre><div class="opts">${perm(n, i, q.opts.length).map(j => { const o = q.opts[j];
+            const cls = a === undefined ? '' : j === q.ans ? 'right' : j === a ? 'wrong' : '';
+            return `<button class="opt ${cls}" data-q="${i}" data-o="${j}" ${a !== undefined ? 'disabled' : ''}>${esc(o)}</button>`;
+          }).join('')}</div>${a !== undefined ? `<div class="explain">${a === q.ans ? '✓ 正确。' : '✗ 错了。'}${esc(q.explain)}</div>` : ''}</div>`;
+        }).join('');
+        const code = L.code ? `<div class="card"><h3>③ 代码 Demo · ${esc(L.code.file)}（自己敲，不要复制）</h3>
+          ${L.hideCode ? `<div class="out hide" id="codeBox"><pre><code>${esc(L.code.src)}</code></pre><div class="reveal"><button id="revealCode">先自己写 20 分钟，写不出来再看参考代码</button></div></div>` : `<pre><code>${esc(L.code.src)}</code></pre>`}
+          <div class="sub">运行：</div><pre>${esc(L.code.run)}</pre>
+          ${L.code.verified === false ? `<div class="vwarn">⚠️ 这段代码需要：${esc(L.code.env || '额外环境')}。下面是<b>预期输出</b>，请自己运行确认。</div>` : '<div class="vok">✅ 已在 JDK 21 / Node 实际运行，下面是真实输出</div>'}
+          <div class="sub">先猜输出，再点开：</div>
+          <div class="out hide" id="outBox"><pre>${esc(L.code.output)}</pre><div class="reveal"><button id="revealOut">我猜好了，看真实输出</button></div></div></div>` : '';
+        body = `${VIS[n] ? `<div class="card"><h3>① 一张图看懂（先看这里）</h3><div class="vis">${VIS[n]}</div></div>` : ''}
+          <div class="card"><details class="detail" ${VIS[n] ? '' : 'open'}><summary>② 详细讲解（看懂大图后再展开）</summary><div class="section">${L.theory}</div></details></div>
+          ${code}
+          <div class="card"><h3>④ 猜输出（检索练习）</h3>${quiz}</div>
+          <div class="card"><h3>⑤ 动手任务</h3><div>${L.task}</div>${d.type === 'project' ? `<p><a class="btn" href="#/project/${d.week}">去项目页提交 M${d.week} →</a></p>` : ''}${d.type === 'review' ? `<p><a class="btn" href="#/interview">去做模拟面试 →</a></p>` : ''}</div>
+          <div class="card"><h3>⑥ AI 教练（让 AI 提问和点评，不要它直接给答案）</h3>
+            ${AI.ready() ? '<div id="coach"></div>' : Chat.fallback(L.ai)}</div>`;
+      } else if (d.type === 'project') {
+        const w = d.week, m = PROJ.M[w - 1], ps = projOf(w);
+        body = `<div class="card"><h3>本周里程碑 M${w} · ${esc(m.s)}</h3><h2>${esc(m.t)}</h2>
+          <p><b>交付物：</b>${esc(m.g)}</p><b>验收标准：</b><ul>${m.a.map(x => `<li>${esc(x)}</li>`).join('')}</ul>
+          <div class="talk"><b>🎤 面试时怎么讲：</b>${esc(m.i)}</div>
+          <p class="row"><span class="tag ${ps.status === 'done' ? 'review' : ps.status === 'doing' ? 'practice' : ''}">${{ todo: '未开始', doing: '进行中', done: '已完成' }[ps.status]}</span>
+          <a class="btn primary" href="#/project/${w}">去项目页：填仓库链接、勾验收、让 AI review →</a></p></div>`;
+      } else if (d.type === 'review') {
+        body = `<div class="card"><h3>复盘日流程（约 2 小时）</h3>
+          <div class="vis"><div class="pipe">
+            <div class="pn"><div class="ring" style="--c:#6c8cff">15'</div><b>白纸回忆</b><span>写出本周知识点</span></div><div class="pa"></div>
+            <div class="pn"><div class="ring" style="--c:#b18cff">20'</div><b>复习卡</b><span>闭卷过一遍</span></div><div class="pa"></div>
+            <div class="pn"><div class="ring" style="--c:#f5b94a">20'</div><b>对照找漏</b><span>翻本周课程</span></div><div class="pa"></div>
+            <div class="pn"><div class="ring" style="--c:#3ecf8e">45'</div><b>模拟面试</b><span>本周主题</span></div><div class="pa"></div>
+            <div class="pn"><div class="ring" style="--c:#ff6b6b">20'</div><b>记错题</b><span>薄弱点进复习卡</span></div></div></div>
+          <p class="row"><a class="btn" href="#/review">去复习卡</a><a class="btn primary" href="#/interview">去模拟面试</a></p></div>`;
+      } else {
+        const prompt = P.teach(n, d);
+        body = `<div class="card"><h3>① AI 讲这一课</h3>
+          <p class="sub">这一天还没有离线课程。${AI.ready() ? '点下面的按钮，AI 教练会按"一句话 → 比喻 → 对比 → 代码 → 检验题"的结构现场讲，讲完你作答。' : ''}AI 生成的代码请自己运行确认。也可以对 Kiro 说"按 days.js 的格式生成第 ${n} 天课程，代码必须实际运行验证"，生成后会和前 10 天一样有大图和验证过的代码。</p>
+          ${AI.ready() ? '<div id="teach"><button class="primary" id="startTeach">开始上课</button></div>' : Chat.fallback(prompt)}</div>`;
+      }
+      return nav + header + body + this.finish(n, L, d) + nav;
+    },
+    finish(n, L, d) {
+      const done = !!state.done[n];
+      const qTotal = L ? (L.quiz || []).length : 0, qDone = Object.keys(state.quiz[n] || {}).length;
+      const ph = { learn: '用自己的话写 3 句：今天学了什么、最容易错的点、和 JS / 前端的区别。', project: '写下：完成了什么、卡在哪里、下周项目日先做什么。', review: '写下：本周最薄弱的 2 个点、模拟面试得分、下周重点。' }[d.type];
+      return `<div class="card ${done ? 'done-box' : ''}"><h3>⑦ 闭卷总结（不看上面内容）</h3>
+        <textarea id="note" placeholder="${ph}">${esc(state.notes[n] || '')}</textarea>
+        <div class="row" style="margin-top:10px">${done ? `<button id="undo">撤销完成</button><span class="sub">完成于 ${state.done[n]}</span>`
+          : `<button class="green" id="finish">完成第 ${n} 天</button><span class="sub">${qTotal ? `猜输出 ${qDone}/${qTotal} · ` : ''}总结至少 20 字</span>`}</div>
+        ${L && L.recall ? `<div class="sub" style="margin-top:10px">完成后，这 ${L.recall.length} 张回忆卡会按 1 / 3 / 7 / 14 / 30 / 60 天间隔出现在"复习"里。</div>` : ''}</div>`;
+    },
+    bind(arg) {
+      const n = Math.min(365, Math.max(1, parseInt(arg, 10) || curDay())), L = DAYS[n], d = days[n - 1];
+      $$('.opt').forEach(b => (b.onclick = () => {
+        const i = +b.dataset.q; state.quiz[n] = state.quiz[n] || {};
+        if (state.quiz[n][i] !== undefined) return;
+        state.quiz[n][i] = +b.dataset.o;
+        const q = L.quiz[i];
+        (state.quizOk[n] = state.quizOk[n] || {})[i] = +b.dataset.o === q.ans;
+        if (+b.dataset.o !== q.ans && !state.wrongCards[`${n}:${i}`]) {
+          // 答错的题自动变成复习卡：明天先考一次，按间隔重复巩固
+          const id = uid();
+          state.custom[id] = { q: q.code.length > 400 ? q.code.slice(0, 400) + '…' : q.code, a: `${q.opts[q.ans]}。${q.explain}`, src: `第 ${n} 天错题` };
+          state.cards['c-' + id] = { box: 0, due: addDays(today(), 1) };
+          state.wrongCards[`${n}:${i}`] = id;
+          toast('答错了，这道题已加入复习卡，明天再考你一次');
+        }
+        save(); route(true);
+      }));
+      const ro = $('#revealOut'); if (ro) ro.onclick = () => $('#outBox').classList.remove('hide');
+      const rc = $('#revealCode'); if (rc) rc.onclick = () => $('#codeBox').classList.remove('hide');
+      const coach = $('#coach'); if (coach) Chat.mount(coach, { system: P.coach(n, d.title), aiName: 'AI 教练', placeholder: '问 AI 教练，或说"考考我"' });
+      const st = $('#startTeach');
+      if (st) st.onclick = () => Chat.mount($('#teach'), { system: P.teach(n, d), aiName: 'AI 教练', autoStart: `开始讲第 ${n} 天：${d.title}`, placeholder: '回答检验题，或继续提问' });
+      const note = $('#note');
+      note.oninput = () => { state.notes[n] = note.value; clearTimeout(note.t); note.t = setTimeout(save, 600); };
+      const fin = $('#finish');
+      if (fin) fin.onclick = () => {
+        const qTotal = L ? (L.quiz || []).length : 0, qDone = Object.keys(state.quiz[n] || {}).length;
+        if (qDone < qTotal) return toast(`还有 ${qTotal - qDone} 道猜输出没做`);
+        if (note.value.trim().length < 20) return toast('闭卷总结至少写 20 字');
+        fin.disabled = true;
+        state.done[n] = today(); state.notes[n] = note.value; checkin();
+        (L?.recall || []).forEach((_, i) => { const id = `${n}-${i}`; if (!state.cards[id]) state.cards[id] = { box: 0, due: addDays(today(), INTERVALS[0]) }; });
+        save(); toast(`第 ${n} 天完成`);
+        location.hash = n < 365 ? `#/day/${n + 1}` : '#/today';
+      };
+      const undo = $('#undo');
+      if (undo) undo.onclick = () => { if (!confirm(`撤销第 ${n} 天的完成状态？已加入复习的卡片会保留。`)) return; delete state.done[n]; save(); route(true); };
+    },
+  };
+
+  // ===== 算法 =====
+  let algoOpen = null;
+  views.algo = {
+    html() {
+      const at = algoToday(), dueL = algoDueList(), R = ALGO.RESULTS;
+      const chip = p => {
+        const a = state.algo[p.id];
+        if (!a?.log?.length) return '<span class="chip">未做</span>';
+        if (a.streak >= 3) return '<span class="chip ok">已掌握</span>';
+        const last = a.log.at(-1).r;
+        return `<span class="chip" style="--c:${R[last].color}">${R[last].label}</span><span class="sub">${a.due <= today() ? '今天重做' : a.due + ' 重做'}</span>`;
+      };
+      const btns = p => Object.entries(R).map(([k, v]) => `<button class="rb" data-id="${p.id}" data-r="${k}" style="--c:${v.color}">${v.label}</button>`).join('');
+      const pct = algoDone();
+      return `<div class="card"><h1>算法 · LeetCode 热题 100</h1>
+        <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">每天 <b>1 道</b>，做错的题<b>过几天再做一遍</b>，直到连续 3 次独立做出</div></div></div>
+        <div class="grid g4" style="margin-top:14px">
+          <div class="stat"><span class="sub">做过</span><b>${pct} / 100</b><div class="bar"><i style="width:${pct}%"></i></div></div>
+          <div class="stat"><span class="sub">已掌握</span><b>${algoMastered()}</b><span class="sub">连续 3 次独立做出</span></div>
+          <div class="stat"><span class="sub">待重做</span><b>${dueL.length}</b><span class="sub">今天到期</span></div>
+          <div class="stat"><span class="sub">今天已记录</span><b>${algoTodayCount()} 道</b><span class="sub">目标 1 道</span></div></div></div>
+      ${at.p ? `<div class="card today-algo"><h3>${at.redo ? '🔁 今天先重做这道' : '🆕 今天这道'}</h3>
+        <h2><a href="https://leetcode.cn/problems/${at.p.slug}/" target="_blank" rel="noopener">${at.p.id}. ${esc(at.p.name)} ↗</a> <span class="lv lv-${at.p.lv}">${{ E: '简单', M: '中等', H: '困难' }[at.p.lv]}</span></h2>
+        <div class="sub">${esc(at.p.group)}：${esc(at.p.tip)}</div>
+        <ol class="sub"><li>先自己想 15 分钟，写不出来再要提示</li><li>用 Java 提交通过后，回来记录结果</li><li>能说出时间和空间复杂度才算做完</li></ol>
+        <div class="row">${btns(at.p)}</div>
+        <div style="margin-top:14px">${AI.ready() ? `<div id="algoChat"><button id="algoHint">问 AI 要提示（不给答案）</button></div>` : Chat.fallback(P.algo(at.p))}</div></div>`
+        : '<div class="card"><h2>🎉 100 道都做过了，按重做队列继续巩固</h2></div>'}
+      <div class="card"><h3>全部题目（按题型）</h3>
+        ${ALGO.GROUPS.map(([g, tip, ps]) => {
+          const list = ALGO.LIST.filter(p => p.group === g), n = list.filter(p => state.algo[p.id]?.log?.length).length;
+          return `<details class="ag" ${algoOpen === g || (!algoOpen && at.p && at.p.group === g) ? 'open' : ''} data-g="${esc(g)}"><summary><b>${esc(g)}</b><span class="sub">${n} / ${ps.length} · ${esc(tip)}</span></summary>
+            ${list.map(p => `<div class="arow"><a href="https://leetcode.cn/problems/${p.slug}/" target="_blank" rel="noopener">${p.id}. ${esc(p.name)}</a>
+              <span class="lv lv-${p.lv}">${{ E: '简单', M: '中等', H: '困难' }[p.lv]}</span><span class="st">${chip(p)}</span><span class="rbs">${btns(p)}</span></div>`).join('')}</details>`;
+        }).join('')}</div>`;
+    },
+    bind() {
+      $$('.rb').forEach(b => (b.onclick = () => {
+        const p = ALGO.LIST.find(x => x.id === +b.dataset.id);
+        algoRecord(p.id, b.dataset.r); algoOpen = p.group;
+        const a = state.algo[p.id];
+        toast(a.due ? `已记录，${diff(a.due, today())} 天后重做` : '已掌握，移出重做队列');
+        route(true);
+      }));
+      $$('details.ag').forEach(dt => dt.addEventListener('toggle', () => { if (dt.open) algoOpen = dt.dataset.g; }));
+      const h = $('#algoHint');
+      if (h) h.onclick = () => { const p = algoToday().p; Chat.mount($('#algoChat'), { system: P.algo(p), aiName: '算法教练', autoStart: '我准备做这道题，请给我第 1 级提示。', placeholder: '说"再给提示"，或贴出你的代码' }); };
+    },
+  };
+
+  // ===== 项目 =====
+  views.project = {
+    html(arg) {
+      const cur = projCur(), open = parseInt(arg, 10) || cur;
+      const stages = PROJ.STAGES.map(s => {
+        const ws = PROJ.M.slice(s.weeks[0] - 1, s.weeks[1]), done = ws.filter((_, i) => projOf(s.weeks[0] + i).status === 'done').length;
+        return `<div class="stg" style="--c:${s.color}"><b>${esc(s.name)}</b><i>第 ${s.weeks[0]}～${s.weeks[1]} 周 · ${done} / ${ws.length}</i><div class="bar"><i style="width:${done / ws.length * 100}%;background:${s.color}"></i></div><span class="sub">${esc(s.desc)}</span></div>`;
+      }).join('');
+      return `<div class="card"><h1>主线项目：AI 知识库问答平台</h1>
+        <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">每个项目日完成 <b>1 个里程碑</b>，52 个里程碑 = 一个能写进简历、能现场演示的<b>真项目</b></div></div></div>
+        <div class="stgs">${stages}</div>
+        <h3 style="margin-top:16px">一句话项目简介（模拟面试"项目深挖"会用到）</h3>
+        <textarea id="projDesc" placeholder="例如：基于 RAG + Agent 的知识库问答平台，Next.js + Spring Boot + pgvector，混合检索 + 重排，命中率从 62% 提升到 85%">${esc(state.projDesc)}</textarea></div>
+      ${PROJ.STAGES.map(s => `<div class="phase-head"><h2 style="color:${s.color}">${esc(s.name)}</h2><span class="sub">${esc(s.desc)}</span></div><div class="card">
+        ${PROJ.M.slice(s.weeks[0] - 1, s.weeks[1]).map((m, i) => {
+          const w = s.weeks[0] + i, ps = projOf(w), link = safeUrl(ps.link);
+          return `<details class="mile ${ps.status}" id="m${w}" ${w === open ? 'open' : ''} data-w="${w}"><summary>
+            <span class="mw">M${w}</span><b>${esc(m.t)}</b><span class="sub">${esc(m.s)}</span><span class="chip ${ps.status === 'done' ? 'ok' : ''}">${{ todo: '未开始', doing: '进行中', done: '✓ 已完成' }[ps.status]}</span>${w === cur ? '<span class="chip cur">当前</span>' : ''}</summary>
+            <div class="mile-b">
+              <p><b>交付物：</b>${esc(m.g)}</p>
+              <div><b>验收标准：</b>${m.a.map((x, j) => `<label class="acc"><input type="checkbox" data-w="${w}" data-j="${j}" ${ps.acc?.[j] ? 'checked' : ''}> ${esc(x)}</label>`).join('')}</div>
+              <div class="talk"><b>🎤 面试时怎么讲：</b>${esc(m.i)}</div>
+              <div class="row" style="margin-top:10px"><input type="text" class="plink" data-w="${w}" placeholder="GitHub 仓库 / PR / commit 链接" value="${esc(ps.link)}" style="flex:1;min-width:220px">
+                ${link ? `<a class="btn" href="${esc(link)}" target="_blank" rel="noopener">打开 ↗</a>` : ''}</div>
+              <textarea class="pnote" data-w="${w}" placeholder="记录：做了什么、遇到的坑、拿到的数据（面试素材）" style="margin-top:8px">${esc(ps.note)}</textarea>
+              <div class="row" style="margin-top:8px">${['todo', 'doing', 'done'].map(k => `<button class="pst ${ps.status === k ? 'primary' : ''}" data-w="${w}" data-s="${k}">${{ todo: '未开始', doing: '进行中', done: '完成' }[k]}</button>`).join('')}</div>
+              <h4 style="margin:16px 0 6px">AI Code Review</h4>
+              ${AI.ready() ? `<div class="rv" data-w="${w}"><button class="rvStart" data-w="${w}">开始 review（把代码或 diff 贴给 AI）</button></div>` : Chat.fallback(P.review_ext(w, m, ps.link))}
+            </div></details>`;
+        }).join('')}</div>`).join('')}`;
+    },
+    bind(arg) {
+      const open = parseInt(arg, 10);
+      if (open) setTimeout(() => { const el = $('#m' + open); if (el) el.scrollIntoView({ block: 'start' }); }, 0);
+      const set = (w, patch) => { state.proj[w] = { ...projOf(w), ...patch }; save(); };
+      const pd = $('#projDesc'); pd.oninput = () => { state.projDesc = pd.value; clearTimeout(pd.t); pd.t = setTimeout(save, 600); };
+      $$('.acc input').forEach(c => (c.onchange = () => { const w = +c.dataset.w, acc = [...(projOf(w).acc || [])]; acc[+c.dataset.j] = c.checked; set(w, { acc, status: projOf(w).status === 'todo' ? 'doing' : projOf(w).status }); }));
+      $$('.plink').forEach(i => (i.onchange = () => { const v = i.value.trim(); if (v && !safeUrl(v)) return toast('链接要以 http:// 或 https:// 开头'); set(+i.dataset.w, { link: v }); history.replaceState(null, '', '#/project/' + i.dataset.w); route(true); }));
+      $$('.pnote').forEach(t => (t.oninput = () => { clearTimeout(t.t); t.t = setTimeout(() => set(+t.dataset.w, { note: t.value }), 600); }));
+      $$('.pst').forEach(b => (b.onclick = () => {
+        const w = +b.dataset.w, s = b.dataset.s, m = PROJ.M[w - 1], ps = projOf(w);
+        if (s === 'done') {
+          const unchecked = m.a.length - (ps.acc || []).filter(Boolean).length;
+          if (unchecked && !confirm(`还有 ${unchecked} 条验收标准没勾选，确定标记完成？`)) return;
+          if (!ps.link && !confirm('还没填仓库链接，确定标记完成？')) return;
+        }
+        set(w, { status: s, doneAt: s === 'done' ? today() : null }); if (s === 'done') { checkin(); save(); toast(`M${w} 完成`); }
+        history.replaceState(null, '', '#/project/' + w); route(true);
+      }));
+      $$('.rvStart').forEach(b => (b.onclick = () => {
+        const w = +b.dataset.w, m = PROJ.M[w - 1];
+        Chat.mount(b.parentElement, { system: P.review(w, m), aiName: 'Reviewer', placeholder: '贴代码、diff 或实现说明（长代码分几次发）' });
+      }));
+    },
+  };
+
+  // ===== 模拟面试 =====
+  let ivSetup = { type: 'project', round: 'r1', company: '字节跳动' };
+  views.interview = {
+    html(arg) {
+      if (arg && IV.TYPES.some(t => t.id === arg)) ivSetup.type = arg;
+      const cur = state.ivCur;
+      const hist = state.iv.slice().reverse();
+      const scores = state.iv.filter(x => typeof x.score === 'number').slice(-12);
+      const tName = id => (IV.TYPES.find(t => t.id === id) || {}).name || id;
+      const rName = id => (IV.ROUNDS.find(t => t.id === id) || {}).name || id;
+      const setup = `<div class="ivtypes">${IV.TYPES.map(t => `<button class="ivt ${ivSetup.type === t.id ? 'on' : ''}" data-t="${t.id}"><span>${t.icon}</span><b>${t.name}</b><i>${t.desc}</i></button>`).join('')}</div>
+        <div class="row" style="margin-top:12px"><label>轮次 <select id="ivRound">${IV.ROUNDS.map(r => `<option value="${r.id}" ${ivSetup.round === r.id ? 'selected' : ''}>${r.name}</option>`).join('')}</select></label>
+        <label>公司风格 <select id="ivCo">${IV.COMPANIES.map(c => `<option ${ivSetup.company === c ? 'selected' : ''}>${c}</option>`).join('')}</select></label></div>
+        ${ivSetup.type === 'project' && !state.projDesc ? '<p class="sub">提示：先到"项目"页写一句话项目简介，面试官会围绕它追问。</p>' : ''}`;
+      const opts = { ...ivSetup, project: state.projDesc, level: levelText() };
+      return `<div class="card"><h1>AI 模拟面试</h1>
+        <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">AI 扮演大厂面试官，<b>一次问一题、连环追问</b>，结束后<b>打分并列出薄弱点</b></div></div></div></div>
+      ${cur ? `<div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">进行中：${tName(cur.type)} · ${rName(cur.round)} · ${esc(cur.company)}</h2><button id="ivAbort">放弃本轮</button></div>
+          <p class="sub">像真实面试一样回答，不要查资料。答完所有问题后点"结束并评分"。</p><div id="ivChat"></div></div>`
+        : `<div class="card"><h3>选择面试类型</h3>${setup}
+          <div style="margin-top:14px">${AI.ready() ? '<button class="primary" id="ivStart">开始面试</button>'
+            : Chat.fallback(IV.external(opts), '复制下面的提示词，粘贴到你常用的 AI 工具里开始面试；结束后把分数和薄弱点记在下方，薄弱点会自动变成复习卡。')}</div>
+          ${AI.ready() ? '' : `<div class="manual"><h4>手动记录一轮面试</h4><div class="row"><input type="text" id="mScore" placeholder="总分 0～100" style="width:140px"></div>
+            <textarea id="mWeak" placeholder="薄弱点，每行一条，格式：知识点：正确答案（会自动变成复习卡）" style="margin-top:8px"></textarea>
+            <button id="mSave" style="margin-top:8px">保存记录</button></div>`}</div>`}
+      <div class="card"><h3>面试记录 · 共 ${state.iv.length} 轮${ivAvg() !== null ? ` · 近 5 轮均分 ${ivAvg()}` : ''}</h3>
+        ${scores.length ? `<div class="sbars">${scores.map(s => `<div class="sb" title="${s.at.slice(0, 10)} ${tName(s.type)}"><i style="height:${s.score}%;background:${s.score >= 80 ? 'var(--green)' : s.score >= 60 ? 'var(--yellow)' : 'var(--red)'}"></i><span>${s.score}</span></div>`).join('')}</div>` : '<p class="sub">还没有记录。</p>'}
+        ${hist.map(h => `<details class="ivh"><summary><b>${h.at.slice(0, 10)}</b> ${tName(h.type)} · ${rName(h.round)} · ${esc(h.company || '')}<span class="chip" style="--c:${h.score >= 80 ? 'var(--green)' : h.score >= 60 ? 'var(--yellow)' : 'var(--red)'}">${h.score ?? '—'} 分</span>${h.verdict ? `<span class="sub">${esc(h.verdict)}</span>` : ''}</summary>
+          <div class="md">${md(h.report || '')}</div>
+          <div class="row"><button class="ivCards" data-id="${h.id}" ${h.carded ? 'disabled' : ''}>${h.carded ? '薄弱点已加入复习卡' : '把"需要复习的知识点"加入复习卡'}</button><button class="ivDel" data-id="${h.id}">删除</button></div></details>`).join('')}</div>`;
+    },
+    bind() {
+      $$('.ivt').forEach(b => (b.onclick = () => { ivSetup.type = b.dataset.t; route(true); }));
+      const r = $('#ivRound'); if (r) r.onchange = () => { ivSetup.round = r.value; route(true); };
+      const c = $('#ivCo'); if (c) c.onchange = () => { ivSetup.company = c.value; route(true); };
+      const start = $('#ivStart');
+      if (start) start.onclick = () => { state.ivCur = { ...ivSetup, project: state.projDesc, level: levelText(), at: new Date().toISOString(), msgs: [] }; save(); route(); };
+      const ab = $('#ivAbort'); if (ab) ab.onclick = () => { if (Chat.busy) return toast('请先等 AI 说完或点停止'); if (!confirm('放弃本轮面试？不会保存记录。')) return; state.ivCur = null; save(); route(); };
+      const cur = state.ivCur, el = $('#ivChat');
+      if (cur && el) {
+        if (!AI.ready()) { el.innerHTML = Chat.fallback(IV.external(cur)); return bindCopy(); }
+        Chat.mount(el, {
+          system: IV.system(cur), msgs: cur.msgs, aiName: '面试官', placeholder: '回答面试官的问题',
+          autoStart: '你好，我准备好了，请开始面试。',
+          onChange: msgs => { if (state.ivCur) { state.ivCur.msgs = msgs; save(); } },
+          extra: [{ label: '结束并评分', cls: 'green', onClick: async chat => {
+            if (chat.msgs.filter(m => m.role === 'user' && !m.hidden).length < 2) return toast('至少回答 2 个问题再评分');
+            const report = await chat.send(IV.SCORE_PROMPT, { hidden: true, label: '结束面试，请给我评分。' });
+            if (!report) return;
+            const sm = report.match(/总分[：:]\s*(\d{1,3})/), vm = report.match(/(不通过|待定|通过)/);
+            state.iv.push({ id: uid(), at: cur.at, type: cur.type, round: cur.round, company: cur.company,
+              score: sm ? Math.min(100, +sm[1]) : null, verdict: vm ? vm[1] : '', report,
+              msgs: chat.msgs.map(m => ({ role: m.role, content: m.content.slice(0, 3000) })).slice(-40) });
+            if (state.iv.length > 30) state.iv = state.iv.slice(-30);
+            state.ivCur = null; checkin(); save(); toast('评分已保存'); route();
+          } }],
+        });
+      }
+      const ms = $('#mSave');
+      if (ms) ms.onclick = () => {
+        const sc = parseInt($('#mScore').value, 10);
+        if (!(sc >= 0 && sc <= 100)) return toast('请填写 0～100 的分数');
+        const weak = $('#mWeak').value.trim();
+        state.iv.push({ id: uid(), at: new Date().toISOString(), ...ivSetup, score: sc, verdict: '', report: weak ? '## 需要复习的知识点\n' + weak.split('\n').filter(Boolean).map(l => '- ' + l.replace(/^[-*]\s*/, '')).join('\n') : '' });
+        checkin(); save(); toast('已保存'); route(true);
+      };
+      $$('.ivCards').forEach(b => (b.onclick = () => {
+        const h = state.iv.find(x => x.id === b.dataset.id); if (!h) return;
+        const sec = (h.report.split(/##\s*需要复习的知识点/)[1] || '').split(/\n##\s/)[0];
+        const items = sec.split('\n').map(l => l.replace(/^\s*[-*\d.)]+\s*/, '').trim()).filter(Boolean)
+          .map(l => { const i = l.search(/[：:]/); return i > 0 ? [l.slice(0, i).replace(/\*\*/g, ''), l.slice(i + 1).trim()] : null; }).filter(Boolean);
+        if (!items.length) return toast('报告里没找到"知识点：答案"格式的内容');
+        items.forEach(([q, a]) => addCard(q, a, '模拟面试 ' + h.at.slice(0, 10)));
+        h.carded = true; save(); toast(`已加入 ${items.length} 张复习卡`); route(true);
+      }));
+      $$('.ivDel').forEach(b => (b.onclick = () => { if (!confirm('删除这条面试记录？')) return; state.iv = state.iv.filter(x => x.id !== b.dataset.id); save(); route(true); }));
+    },
+  };
+
+  // ===== 求职 =====
+  views.jobs = {
+    html() {
+      const S = IV.STAGES, count = id => state.jobs.filter(j => j.stage === id).length;
+      return `<div class="card"><h1>求职看板</h1>
+        <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">每次投递和面试都<b>记下来</b>，被问倒的题<b>一键变成复习卡</b></div></div></div>
+        <div class="funnel">${S.map(s => `<div style="--c:${s.color}"><b>${count(s.id)}</b><span>${s.name}</span></div>`).join('')}</div>
+        <h3 style="margin-top:16px">新增投递</h3>
+        <div class="jform"><input type="text" id="jCo" placeholder="公司（必填）"><input type="text" id="jPos" placeholder="岗位，例如 AI 应用开发 / 高级全栈">
+          <select id="jCh">${IV.CHANNELS.map(c => `<option>${c}</option>`).join('')}</select>
+          <select id="jSt">${S.map(s => `<option value="${s.id}" ${s.id === 'applied' ? 'selected' : ''}>${s.name}</option>`).join('')}</select>
+          <button class="primary" id="jAdd">添加</button></div>
+        ${curWeek() < 12 ? '<p class="sub">计划第 12 周 AI 项目上线后开始投递。现在可以先把目标公司记成"准备中"。</p>' : ''}</div>
+      ${S.filter(s => count(s.id)).map(s => `<div class="phase-head"><h2 style="color:${s.color}">${s.name} · ${count(s.id)}</h2></div><div class="card">
+        ${state.jobs.filter(j => j.stage === s.id).map(j => `<details class="job"><summary><b>${esc(j.company)}</b><span>${esc(j.pos || '')}</span><span class="sub">${esc(j.channel)} · ${j.date}</span></summary>
+          <div class="row" style="margin:8px 0"><label>阶段 <select class="jStage" data-id="${j.id}">${S.map(x => `<option value="${x.id}" ${x.id === j.stage ? 'selected' : ''}>${x.name}</option>`).join('')}</select></label>
+            <button class="jDel" data-id="${j.id}">删除</button></div>
+          <textarea class="jNote" data-id="${j.id}" placeholder="面试问了什么、答得怎么样、面试官反馈">${esc(j.note || '')}</textarea>
+          <div class="row" style="margin-top:8px"><input type="text" class="jQ" data-id="${j.id}" placeholder="被问倒的题" style="flex:1;min-width:180px"><input type="text" class="jA" data-id="${j.id}" placeholder="正确答案（回去查清楚再填）" style="flex:2;min-width:200px">
+            <button class="jCard" data-id="${j.id}">加入复习卡</button></div></details>`).join('')}</div>`).join('')}`;
+    },
+    bind() {
+      $('#jAdd').onclick = () => {
+        const co = $('#jCo').value.trim(); if (!co) return toast('请填写公司');
+        state.jobs.push({ id: uid(), company: co, pos: $('#jPos').value.trim(), channel: $('#jCh').value, stage: $('#jSt').value, date: today(), note: '' });
+        save(); toast('已添加'); route(true);
+      };
+      const find = id => state.jobs.find(j => j.id === id);
+      $$('.jStage').forEach(s => (s.onchange = () => { find(s.dataset.id).stage = s.value; find(s.dataset.id).date = today(); save(); route(true); }));
+      $$('.jNote').forEach(t => (t.oninput = () => { clearTimeout(t.t); t.t = setTimeout(() => { find(t.dataset.id).note = t.value; save(); }, 600); }));
+      $$('.jDel').forEach(b => (b.onclick = () => { const j = find(b.dataset.id); if (!confirm(`删除 ${j.company} 的记录？`)) return; state.jobs = state.jobs.filter(x => x !== j); save(); route(true); }));
+      $$('.jCard').forEach(b => (b.onclick = () => {
+        const q = $(`.jQ[data-id="${b.dataset.id}"]`), a = $(`.jA[data-id="${b.dataset.id}"]`);
+        if (!q.value.trim() || !a.value.trim()) return toast('题目和答案都要填');
+        addCard(q.value.trim(), a.value.trim(), find(b.dataset.id).company + ' 面试'); q.value = ''; a.value = ''; save(); toast('已加入复习卡，明天开始复习');
+      }));
+    },
+  };
+
+  // ===== 复习 =====
+  let curCard = null;
+  views.review = {
+    html() {
+      const due = dueCards(), all = allCards();
+      const total = Object.keys(state.cards).length, upcoming = Object.values(state.cards).filter(c => c.due > today()).length;
+      const add = `<div class="card"><h3>添加复习卡</h3><div class="row"><input type="text" id="cq" placeholder="问题" style="flex:1;min-width:200px"><input type="text" id="ca" placeholder="答案" style="flex:2;min-width:200px"><button id="cadd">添加</button></div>
+        <p class="sub">模拟面试的薄弱点和求职页里被问倒的题，也会自动加到这里。</p></div>`;
+      if (!due.length) return `<div class="card"><h1>复习</h1><p>今天没有到期的卡片。</p><div class="sub">已入库 ${total} 张，未来待复习 ${upcoming} 张。</div></div>` + add;
+      if (!curCard || !due.some(([id]) => id === curCard)) curCard = due[Math.floor(Math.random() * due.length)][0];
+      const c = state.cards[curCard], card = all[curCard];
+      return `<div class="card"><div class="row" style="justify-content:space-between"><h1>复习</h1><span class="sub">今天剩 ${due.length} 张 · 来自${esc(card.src)} · 第 ${c.box + 1} 轮</span></div>
+        <div class="card flash" style="background:var(--panel2)"><div>${esc(card.q)}</div><div class="ans" id="ans" hidden>${esc(card.a)}</div></div>
+        <div class="row" id="step1"><button class="primary" id="show">先在心里回答，再看答案（空格）</button></div>
+        <div class="row" id="step2" hidden><button id="forgot">✗ 忘了（明天再来）</button>
+        <button class="green" id="remember">✓ 记得（${INTERVALS[Math.min(c.box + 1, INTERVALS.length - 1)]} 天后）</button></div></div>` + add;
+    },
+    bind() {
+      const show = () => { const a = $('#ans'); if (!a) return; a.hidden = false; $('#step1').hidden = true; $('#step2').hidden = false; };
+      const s = $('#show'); if (s) s.onclick = show;
+      const grade = ok => () => {
+        const c = state.cards[curCard];
+        state.reviewLog.push({ d: today(), ok, box: c.box });
+        if (state.reviewLog.length > 2000) state.reviewLog = state.reviewLog.slice(-2000);
+        c.box = ok ? Math.min(c.box + 1, INTERVALS.length - 1) : 0;
+        c.due = addDays(today(), ok ? INTERVALS[c.box] : 1);
+        curCard = null; checkin(); save(); route();
+      };
+      const f = $('#forgot'); if (f) f.onclick = grade(false);
+      const m = $('#remember'); if (m) m.onclick = grade(true);
+      document.onkeydown = e => { if (/TEXTAREA|INPUT|SELECT/.test(e.target.tagName)) return; if (e.code === 'Space' && $('#show')) { e.preventDefault(); show(); } };
+      $('#cadd').onclick = () => {
+        const q = $('#cq').value.trim(), a = $('#ca').value.trim();
+        if (!q || !a) return toast('问题和答案都要填');
+        addCard(q, a, '手动添加'); save(); toast('已添加，明天开始复习'); route(true);
+      };
+    },
+  };
+
+  // ===== 学习效果 =====
+  views.stats = {
+    html() {
+      const pct = (a, b) => (b ? Math.round(a / b * 100) : null);
+      // 题目正确率：按周汇总（只统计已答的题，题目数据来自已加载的课程）
+      const byWeek = {};
+      let qa = 0, qr = 0;
+      for (const [n, ans] of Object.entries(state.quiz)) {
+        const w = days[n - 1].week;
+        for (const [i, o] of Object.entries(ans)) {
+          // 新记录直接读 quizOk；旧记录（没有 quizOk）在课程已加载时现算
+          const rec = state.quizOk[n]?.[i];
+          const ok = rec !== undefined ? rec : (DAYS[n] ? DAYS[n].quiz[i]?.ans === o : null);
+          if (ok === null) continue;
+          byWeek[w] = byWeek[w] || { a: 0, r: 0 };
+          byWeek[w].a++; qa++; if (ok) { byWeek[w].r++; qr++; }
+        }
+      }
+      const weeks = Object.entries(byWeek).map(([w, v]) => ({ w: +w, a: v.a, acc: pct(v.r, v.a) }));
+      const weak = weeks.filter(x => x.a >= 3).sort((a, b) => a.acc - b.acc).slice(0, 5);
+      // 复习卡留存率：最近 30 天"记得"的比例
+      const since = addDays(today(), -30);
+      const log = state.reviewLog.filter(x => x.d >= since);
+      const ret = pct(log.filter(x => x.ok).length, log.length);
+      const cards = Object.values(state.cards), mastered = cards.filter(c => c.box >= 4).length;
+      const wrongN = Object.keys(state.wrongCards).length;
+      const wrongPending = Object.values(state.wrongCards).filter(id => state.cards['c-' + id] && state.cards['c-' + id].box < 2).length;
+      // 最近 14 天每天做了什么
+      const act = Array.from({ length: 14 }, (_, i) => {
+        const d = addDays(today(), i - 13);
+        const lessons = Object.values(state.done).filter(x => x === d).length;
+        const algo = Object.values(state.algo).reduce((s, a) => s + (a.log || []).filter(l => l.d === d).length, 0);
+        const rev = state.reviewLog.filter(x => x.d === d).length;
+        return { d, lessons, algo, rev };
+      });
+      const maxAct = Math.max(1, ...act.map(a => a.lessons * 3 + a.algo * 2 + a.rev));
+      const algoG = ALGO.GROUPS.map(([g]) => { const l = ALGO.LIST.filter(p => p.group === g); return { g, n: l.length, done: l.filter(p => state.algo[p.id]?.log?.length).length, m: l.filter(p => (state.algo[p.id]?.streak || 0) >= 3).length }; });
+      const color = v => (v === null ? 'var(--line)' : v >= 80 ? 'var(--green)' : v >= 60 ? 'var(--yellow)' : 'var(--red)');
+      const advice = [];
+      if (qa && pct(qr, qa) < 70) advice.push('题目正确率低于 70%：先别往后赶，回到最弱的那周重读"一张图看懂"，再做一遍题。');
+      if (ret !== null && ret < 75) advice.push('复习卡留存率低于 75%：复习时先在心里完整说出答案再翻面，答"忘了"的卡明天会再出现。');
+      if (wrongPending > 10) advice.push(`还有 ${wrongPending} 道错题没巩固：每天先清复习卡，再学新课。`);
+      if (calDay() - curDay() > 7) advice.push(`进度比日历慢 ${calDay() - curDay()} 天：不用补，保证每天 1 小时，周末项目日可以适当延长。`);
+      if (!advice.length) advice.push(qa ? '状态不错，保持"先复习、再学新课、最后做 1 道算法"的顺序。' : '开始做每天的"猜输出"后，这里会显示你的正确率和薄弱周。');
+      return `<div class="card"><h1>学习效果</h1>
+        <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">看三个数：<b>题目正确率</b>、<b>复习留存率</b>、<b>错题巩固</b>，哪个低就补哪个</div></div></div>
+        <div class="grid g4" style="margin-top:14px">
+          <div class="stat"><span class="sub">题目正确率</span><b style="color:${color(pct(qr, qa))}">${qa ? pct(qr, qa) + '%' : '—'}</b><span class="sub">已答 ${qa} 题</span></div>
+          <div class="stat"><span class="sub">复习留存率（30 天）</span><b style="color:${color(ret)}">${ret === null ? '—' : ret + '%'}</b><span class="sub">复习 ${log.length} 次</span></div>
+          <div class="stat"><span class="sub">错题</span><b>${wrongN}</b><span class="sub">待巩固 ${wrongPending} 道</span></div>
+          <div class="stat"><span class="sub">已牢固的卡片</span><b>${mastered} / ${cards.length}</b><span class="sub">间隔达到 30 天以上</span></div></div>
+        <h3 style="margin-top:16px">建议</h3><ul class="advice">${advice.map(a => `<li>${esc(a)}</li>`).join('')}</ul></div>
+      <div class="card"><h3>最近 14 天</h3><div class="actbars">${act.map(a => `<div class="ab" title="${a.d}：课程 ${a.lessons}，算法 ${a.algo}，复习 ${a.rev}"><i style="height:${(a.lessons * 3 + a.algo * 2 + a.rev) / maxAct * 100}%"></i><span>${a.d.slice(8)}</span></div>`).join('')}</div>
+        <div class="sub">柱子高度 = 课程 ×3 + 算法 ×2 + 复习次数</div></div>
+      <div class="card"><h3>各周题目正确率</h3>
+        ${weeks.length ? `<div class="wkacc">${weeks.map(x => `<a href="#/day/${(x.w - 1) * 7 + 1}" title="第 ${x.w} 周：${x.acc}%（${x.a} 题）" style="background:${color(x.acc)}">${x.w}</a>`).join('')}</div>` : '<p class="sub">还没有答题记录。</p>'}
+        ${weak.length ? `<h3 style="margin-top:14px">最需要回顾的周</h3>${weak.map(x => `<div class="ms"><b>第 ${x.w} 周</b><span>${esc(WEEKS[x.w - 1][0])} · 正确率 ${x.acc}%（${x.a} 题）</span><a class="btn" style="margin-left:auto" href="#/day/${x.w * 7}">去复盘日</a></div>`).join('')}` : ''}</div>
+      <div class="card"><h3>算法（按题型）</h3><table><tr><th>题型</th><th>做过</th><th>掌握</th></tr>
+        ${algoG.map(x => `<tr><td>${esc(x.g)}</td><td>${x.done} / ${x.n}</td><td>${x.m}</td></tr>`).join('')}</table></div>`;
+    },
+  };
+
+  // ===== 方法 =====
+  views.method = {
+    html() {
+      return `<div class="card"><h1>为什么这样学</h1><p class="sub">每条方法都附了来源，研究结论为转述，原文见链接。"本站怎么做"是这套计划里对应的设计。</p></div>
+        <div class="card">${METHOD.map(m => `<div class="m"><h2>${m.name}</h2><div>${esc(m.finding)}</div>
+          <div class="sub">来源：${m.src.map(s => `<a href="${s[1]}" target="_blank" rel="noopener">${esc(s[0])}</a>`).join('、')}</div>
+          <div class="how"><b>本站怎么做：</b>${esc(m.how)}</div></div>`).join('')}</div>
+        <div class="card"><h2>每周节奏（约 12 小时）</h2><table>
+          <tr><th>第 1～5 天 · 课程日</th><td>1 小时课（大图 + 讲解 + 猜输出 + 动手 + 闭卷总结）+ 1 道 Hot 100 算法（约 20 分钟）</td></tr>
+          <tr><th>第 6 天 · 项目日</th><td>3 小时，完成一个项目里程碑，提交 GitHub 并让 AI review</td></tr>
+          <tr><th>第 7 天 · 复盘日</th><td>2 小时，闭卷周测 + 复习卡 + 一轮 AI 模拟面试，薄弱点进复习卡</td></tr></table>
+          <h2 style="margin-top:16px">为什么先用 TypeScript 做 AI 项目</h2>
+          <p>你有 7 年以上前端经验，TS 是你最快能做出成果的语言。先用 TS 在 12 周内做出能上线的 AI 应用，就可以开始投 AI 应用开发和大前端岗，边面试边学 Java；第 13 周起把后端迁到 Spring Boot，冲高级全栈。这比等 Java 学完再做项目、到第 8 个月才投递要快得多。</p></div>`;
+    },
+  };
+
+  // ===== 设置 =====
+  views.settings = {
+    html() {
+      const c = Sync.cfg();
+      return `<div class="card"><h1>设置</h1><h2>多设备同步</h2>
+        <p class="sub">进度默认只存在当前浏览器。设置同步口令后，进度保存到你的服务器，手机、公司电脑输入同一个口令即可同步。服务器只保存口令的哈希值。</p>
+        ${c ? `<p>已开启同步。口令：<code>${esc(c.key.slice(0, 2))}${'*'.repeat(Math.max(0, c.key.length - 2))}</code></p>
+          <div class="row"><button class="primary" id="syncNow">立即同步</button><button id="syncOff">在本设备关闭同步</button></div>`
+        : `<div class="row" style="align-items:stretch"><input type="password" id="syncKey" placeholder="至少 8 位，自己记住" style="flex:1;min-width:220px"><button class="primary" id="syncOn">开启同步</button></div>
+          <p class="sub">第一台设备：设置口令后上传本地进度。其他设备：输入同一口令拉取服务器进度。</p>`}
+        <p class="sub">当前站点是 HTTP，口令以明文传输，不要使用你在其他地方用过的密码。</p></div>
+      ${AI.enabled ? `<div class="card"><h2>站内 AI</h2>
+        <p>服务器状态：<span class="chip ok">已开启</span> 模型 <code>${esc(AI.model)}</code></p>
+        <p class="sub">填写服务器上设置的 AI 口令后，本设备就能在站内使用 AI。口令只保存在本设备，不参与同步。</p>
+        <div class="row"><input type="password" id="aiCode" placeholder="AI 口令" value="${esc(AI.code())}" style="flex:1;min-width:220px"><button class="primary" id="aiSave">保存并测试</button></div><div id="aiTest" class="sub" style="margin-top:8px"></div></div>` : ''}
+      <div class="card"><h2>备份</h2><div class="row"><button id="exp">导出进度 JSON</button><label class="btn">导入进度 JSON<input type="file" id="imp" accept=".json" hidden></label></div></div>`;
+    },
+    bind() {
+      const on = $('#syncOn');
+      if (on) on.onclick = async () => {
+        const key = $('#syncKey').value.trim();
+        if (key.length < 8) return toast('口令至少 8 位');
+        on.disabled = true; localStorage.setItem(CFG, JSON.stringify({ key }));
+        try {
+          const { state: remote } = await Sync.req('GET');
+          if (remote && remote.updatedAt) {
+            if (confirm('服务器上已有这个口令的进度。用服务器进度覆盖本设备？（取消 = 用本设备进度覆盖服务器）')) { state = Object.assign(blank(), remote); localStorage.setItem(KEY, JSON.stringify(state)); }
+            else { state.updatedAt = Date.now(); await Sync.req('PUT', { state }); }
+          } else { state.updatedAt = state.updatedAt || Date.now(); await Sync.req('PUT', { state }); }
+          Sync.dot('ok', '已同步'); toast('同步已开启'); route();
+        } catch (e) { localStorage.removeItem(CFG); on.disabled = false; Sync.dot('err', e.message); toast('连接服务器失败：' + e.message); }
+      };
+      const now = $('#syncNow'); if (now) now.onclick = async () => { await Sync.pull(); toast('同步完成'); };
+      const off = $('#syncOff'); if (off) off.onclick = () => { localStorage.removeItem(CFG); Sync.dot('', '未开启同步'); route(); };
+      const as = $('#aiSave');
+      if (as) as.onclick = async () => {
+        localStorage.setItem(AICFG, JSON.stringify({ code: $('#aiCode').value.trim() }));
+        const out = $('#aiTest'); out.textContent = '测试中…'; as.disabled = true;
+        try { const r = await AI.stream([{ role: 'user', content: '只回复两个字：可以' }], t => (out.textContent = 'AI 回复：' + t)); out.textContent = '✅ 可以使用。AI 回复：' + r; }
+        catch (e) { out.textContent = '❌ ' + e.message; }
+        as.disabled = false;
+      };
+      $('#exp').onclick = () => {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
+        a.download = `fullstack365-${today()}.json`; a.click();
+      };
+      $('#imp').onchange = e => {
+        const f = e.target.files[0]; if (!f) return;
+        f.text().then(t => {
+          try { const s = JSON.parse(t); if (typeof s.done !== 'object') throw 0; if (!confirm('用导入的进度覆盖当前进度？')) return; state = Object.assign(blank(), s); save(); toast('已导入'); route(); }
+          catch { toast('文件格式不对'); }
+        });
+      };
+    },
+  };
+
+  // ---------- 路由 ----------
+  const NAV = { day: 'plan', sync: 'settings' };
+  function bindCopy() { $$('[data-copy]').forEach(b => (b.onclick = () => copy(b.dataset.copy))); }
+  function route(keepScroll) {
+    if (Chat.busy && keepScroll === true && document.querySelector('.chat')) return;  // AI 回答中不重绘，避免打断
+    const h = (location.hash || '#/today').slice(2).split('/');
+    let name = h[0] || 'today'; if (name === 'sync') name = 'settings';
+    const v = views[name] || views.today, arg = h[1] ? decodeURIComponent(h[1]) : undefined;
+    if (v === views.day) {
+      const n = Math.min(365, Math.max(1, parseInt(arg, 10) || curDay())), f = fileFor(n);
+      if (!DAYS[n] && f && !loading[f]?.done) {
+        $('#app').innerHTML = '<div class="card"><p class="sub">正在加载第 ' + n + ' 天的课程…</p></div>';
+        loadFile(f).then(() => { loading[f].done = true; route(keepScroll); })
+          .catch(() => { $('#app').innerHTML = `<div class="card"><h2>课程加载失败</h2><p class="sub">请检查网络后刷新页面。</p><button id="reloadBtn">刷新</button></div>`; $('#reloadBtn').onclick = () => location.reload(); });
+        return;
+      }
+    }
+    const y = window.scrollY;
+    document.onkeydown = null;
+    $('#app').innerHTML = v.html(arg);
+    $$('#nav a').forEach(a => a.classList.toggle('on', a.dataset.r === (NAV[name] || name)));
+    const due = dueCards().length; $('#dueBadge').textContent = due || '';
+    const ad = algoTodayCount() ? '' : (algoToday().p ? '1' : ''); $('#algoBadge').textContent = ad;
+    bindCopy();
+    v.bind && v.bind(arg);
+    window.scrollTo(0, keepScroll ? y : 0);
+  }
+  window.addEventListener('hashchange', () => { if (Chat.busy && !confirm('AI 还在回答，离开会中断，确定离开？')) return; Chat.busy = false; route(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) Sync.pull(); });
+  window.addEventListener('beforeunload', e => { if (Chat.busy) { e.preventDefault(); e.returnValue = ''; } });
+  route();
+  AI.status().then(() => { if (AI.enabled) route(true); });
+  // 空闲时预取今天和明天的课程文件
+  const prefetch = () => [curDay(), Math.min(365, curDay() + 1)].map(fileFor).filter(Boolean).forEach(f => loadFile(f).then(() => (loading[f].done = true)).catch(() => {}));
+  (window.requestIdleCallback || (cb => setTimeout(cb, 1500)))(prefetch);
+  Sync.pull();
+})();

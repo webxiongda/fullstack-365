@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>高级全栈 · AI 方向 学习面板</title>
+<style>
+  :root {
+    --bg: #0f1117; --panel: #171a23; --panel2: #1e2230; --line: #2a2f40;
+    --text: #e6e8ef; --sub: #8b91a5; --accent: #6c8cff; --green: #3ecf8e;
+    --yellow: #f5b94a; --red: #ff6b6b; --purple: #b18cff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.6 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 14px; color: var(--sub); font-weight: 600; letter-spacing: .5px; }
+  .sub { color: var(--sub); }
+  .grid { display: grid; gap: 16px; }
+  .g4 { grid-template-columns: repeat(4, 1fr); }
+  .g2 { grid-template-columns: 1.3fr 1fr; }
+  @media (max-width: 860px) { .g4 { grid-template-columns: repeat(2, 1fr); } .g2 { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .stat b { display: block; font-size: 26px; }
+  .bar { height: 8px; background: var(--panel2); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+  .bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--purple)); width: 0; transition: width .4s; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 14px; cursor: pointer; font: inherit; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  .tabs { display: flex; gap: 8px; margin: 22px 0 16px; flex-wrap: wrap; }
+  .tabs button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .view { display: none; } .view.on { display: block; }
+
+  /* 技能树 */
+  .phase { margin-bottom: 18px; }
+  .phase-title { font-weight: 600; margin-bottom: 10px; display: flex; justify-content: space-between; }
+  .nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+  .node { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+    cursor: pointer; position: relative; transition: .2s; }
+  .node:hover { transform: translateY(-2px); border-color: var(--accent); }
+  .node .no { color: var(--sub); font-size: 12px; }
+  .node .nm { font-weight: 600; margin: 2px 0 4px; }
+  .node .ct { font-size: 12px; color: var(--sub); }
+  .node .tag { position: absolute; top: 10px; right: 10px; font-size: 11px; padding: 1px 6px; border-radius: 4px; }
+  .L1 { background: #3ecf8e22; color: var(--green); } .L2 { background: #6c8cff22; color: var(--accent); }
+  .L3 { background: #f5b94a22; color: var(--yellow); } .L4 { background: #8b91a522; color: var(--sub); }
+  .node.doing { border-color: var(--yellow); box-shadow: 0 0 0 1px var(--yellow) inset; }
+  .node.done { border-color: var(--green); background: #3ecf8e14; }
+  .node.done .nm::before { content: "✓ "; color: var(--green); }
+  .legend { font-size: 12px; color: var(--sub); margin-bottom: 14px; }
+
+  /* 今日 */
+  .todo li { margin: 6px 0; } .todo { padding-left: 20px; margin: 8px 0 0; }
+  .due { padding: 10px 12px; border-radius: 8px; background: var(--panel2); margin-bottom: 8px;
+    display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .due.late { border-left: 3px solid var(--red); } .due.today { border-left: 3px solid var(--yellow); }
+  .cal { display: grid; grid-template-columns: repeat(14, 1fr); gap: 4px; margin-top: 12px; }
+  .cal span { aspect-ratio: 1; border-radius: 3px; background: var(--panel2); }
+  .cal span.on { background: var(--green); }
+  code, .mono { font-family: "SF Mono", Menlo, monospace; font-size: 13px; }
+  .cmd { background: var(--panel2); padding: 8px 12px; border-radius: 8px; margin: 6px 0; cursor: pointer;
+    display: flex; justify-content: space-between; }
+  .cmd:hover { color: var(--accent); }
+
+  /* 卡片 */
+  .flip { perspective: 1000px; height: 260px; cursor: pointer; margin-bottom: 14px; }
+  .flip-in { position: relative; width: 100%; height: 100%; transition: transform .5s; transform-style: preserve-3d; }
+  .flip.on .flip-in { transform: rotateY(180deg); }
+  .face { position: absolute; inset: 0; backface-visibility: hidden; border-radius: 12px; padding: 24px;
+    display: flex; flex-direction: column; justify-content: center; border: 1px solid var(--line); overflow: auto; }
+  .front { background: var(--panel2); font-size: 18px; text-align: center; align-items: center; }
+  .back { background: #1c2438; transform: rotateY(180deg); font-size: 14px; }
+  .back pre, .q pre { background: #0b0d13; padding: 10px; border-radius: 8px; overflow: auto; margin: 8px 0; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+
+  /* 测验 */
+  .q { margin-bottom: 18px; }
+  .opts { display: grid; gap: 8px; margin-top: 8px; }
+  .opt { text-align: left; }
+  .opt.right { border-color: var(--green); background: #3ecf8e22; }
+  .opt.wrong { border-color: var(--red); background: #ff6b6b22; }
+  .explain { margin-top: 8px; color: var(--sub); display: none; }
+  .explain.on { display: block; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border-bottom: 1px solid var(--line); padding: 8px; text-align: left; vertical-align: top; }
+  th { color: var(--sub); font-weight: 600; }
+  .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--accent);
+    color: #fff; padding: 8px 18px; border-radius: 8px; opacity: 0; transition: .3s; pointer-events: none; }
+  .toast.on { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>高级全栈 · AI 方向</h1>
+  <div class="sub">目标：腾讯 / 阿里 / 字节 / 百度 高级全栈 · 资深前端 + Java 后端 + AI 应用 · 每天 1 小时</div>
+
+  <div class="grid g4" style="margin-top:20px">
+    <div class="card stat"><span class="sub">总进度</span><b id="sPct">0%</b><div class="bar"><i id="sBar"></i></div></div>
+    <div class="card stat"><span class="sub">已完成章节</span><b id="sDone">0 / 26</b><span class="sub" id="sHours"></span></div>
+    <div class="card stat"><span class="sub">连续打卡</span><b id="sStreak">0 天</b><span class="sub" id="sTotal"></span></div>
+    <div class="card stat"><span class="sub">已学天数</span><b id="sDays">第 1 天</b><span class="sub" id="sStart"></span></div>
+  </div>
+
+  <div class="tabs">
+    <button data-v="today" class="on">今日</button>
+    <button data-v="tree">技能树</button>
+    <button data-v="cards">概念卡片</button>
+    <button data-v="quiz">猜输出</button>
+    <button data-v="js">JS → Java 对照</button>
+  </div>
+
+  <!-- 今日 -->
+  <section class="view on" id="v-today">
+    <div class="grid g2">
+      <div class="card">
+        <h2>今日任务</h2>
+        <div>当前章节：<b id="curName"></b></div>
+        <ol class="todo">
+          <li><b>0～10 分钟</b>：处理右侧到期复习，翻 5 张概念卡片</li>
+          <li><b>10～45 分钟</b>：读理论 + 自己敲 Demo（不准复制粘贴）</li>
+          <li><b>45～60 分钟</b>：把不懂的问 AI，或推进项目任务</li>
+        </ol>
+        <div class="row" style="margin-top:14px">
+          <button class="primary" id="checkin">今日打卡</button>
+          <span class="sub" id="checkinTip"></span>
+        </div>
+        <div class="sub" style="margin-top:14px">最近 28 天</div>
+        <div class="cal" id="cal"></div>
+      </div>
+      <div class="card">
+        <h2>到期复习</h2>
+        <div id="dueList"></div>
+        <h2 style="margin-top:18px">对 AI 说的口令（点击复制）</h2>
+        <div class="cmd" data-c="读取全部学习文档，开始学习。">读取全部学习文档，开始学习。<span class="sub">每天开始</span></div>
+        <div class="cmd" data-c="这个章节我学完了。">这个章节我学完了。<span class="sub">触发验收</span></div>
+        <div class="cmd" data-c="复习 01 章节。">复习 XX 章节。<span class="sub">间隔复习</span></div>
+        <div class="cmd" data-c="记录一个坑：">记录一个坑：[描述]<span class="sub">错题本</span></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>主线项目：AI 知识库问答平台</h2>
+      <div class="sub">React/Next.js + Spring Boot 3 + MySQL + Redis + 向量库 + Spring AI + Docker，部署到阿里云 ECS。阶段二开始动手，每学一章往项目里加一块能力。</div>
+    </div>
+  </section>
+
+  <!-- 技能树 -->
+  <section class="view" id="v-tree">
+    <div class="legend">点击节点切换状态：未开始 → 进行中 → 已完成。标记"已完成"前，请先在 AI 那里通过三轮验收。完成后自动生成 +3 / +7 / +30 天复习。</div>
+    <div id="tree"></div>
+  </section>
+
+  <!-- 卡片 -->
+  <section class="view" id="v-cards">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px">
+        <h2 style="margin:0">01 Java 语法速通 · 概念卡片</h2>
+        <span class="sub" id="cardInfo"></span>
+      </div>
+      <div class="flip" id="flip"><div class="flip-in">
+        <div class="face front" id="cFront"></div>
+        <div class="face back" id="cBack"></div>
+      </div></div>
+      <div class="row">
+        <button id="cPrev">上一张</button>
+        <button id="cFlip">翻面（空格）</button>
+        <button id="cNext">下一张</button>
+        <span style="flex:1"></span>
+        <button id="cNo">✗ 不会</button>
+        <button id="cYes" class="primary">✓ 会了</button>
+        <label class="sub"><input type="checkbox" id="cOnlyNo"> 只看不会的</label>
+      </div>
+    </div>
+  </section>
+
+  <!-- 测验 -->
+  <section class="view" id="v-quiz">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px">
+        <h2 style="margin:0">猜输出 · 01 Java 语法速通</h2>
+        <div class="row"><span class="sub" id="qScore"></span><button id="qReset">重做</button></div>
+      </div>
+      <div id="quiz"></div>
+    </div>
+  </section>
+
+  <!-- 对照 -->
+  <section class="view" id="v-js">
+    <div class="card">
+      <h2>你会的 JS/TS → 对应的 Java</h2>
+      <table id="jsTable"><tr><th>JS / TS</th><th>Java</th><th>注意</th></tr></table>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const START = '2026-12-09';
+const PHASES = [
+  { name: '阶段一 · Java 基础', items: [
+    ['01','Java 语法速通','类型、String、数组、控制流','L1',8],
+    ['02','面向对象','封装、继承、多态、接口、record','L1',10],
+    ['03','集合与泛型','List/Map/Set、HashMap 原理','L1',12],
+    ['04','异常、Lambda 与 Stream','函数式、Stream、Optional','L1',10]]},
+  { name: '阶段二 · 后端工程', items: [
+    ['05','Maven 与工程结构','依赖、多模块、分层','L1',4],
+    ['06','Spring Boot 与 REST API','Controller、校验、全局异常','L1',14],
+    ['07','MySQL 与 SQL','建表、Join、分页、索引入门','L1',14],
+    ['08','MyBatis-Plus','Mapper、分页、事务','L2',10],
+    ['09','鉴权与安全','Spring Security、JWT、RBAC','L2',12],
+    ['10','Redis','缓存三问题、分布式锁','L1',14]]},
+  { name: '阶段三 · AI 应用开发', items: [
+    ['11','LLM 应用基础','Prompt、SSE、Function Calling','L1',8],
+    ['12','Spring AI','ChatClient、记忆、工具','L2',12],
+    ['13','RAG 与向量数据库','Embedding、召回、重排','L1',16],
+    ['14','Agent 与 MCP','ReAct、MCP Server','L3',14]]},
+  { name: '阶段四 · 大厂面试深水区', items: [
+    ['15','Spring 原理','IoC、AOP、Bean 生命周期','L3',12],
+    ['16','并发编程 JUC','线程池、AQS、虚拟线程','L3',20],
+    ['17','JVM','内存模型、GC、调优','L3',16],
+    ['18','MySQL 原理','B+树、MVCC、锁','L3',16],
+    ['19','消息队列','可靠投递、幂等','L3',10],
+    ['20','分布式与微服务','CAP、分布式事务、限流','L3',14]]},
+  { name: '阶段五 · 资深全栈能力', items: [
+    ['21','Docker 与部署','Compose、Nginx、CI/CD','L2',8],
+    ['22','Node.js 与 BFF / SSR','Next.js、BFF 设计','L3',10],
+    ['23','前端深度复盘','原理、性能、工程化话术','L3',10],
+    ['24','系统设计','秒杀、Feed、AI 对话平台','L3',16],
+    ['25','简历与项目包装','STAR、模拟面试','L1',8],
+    ['26','进阶拓展','Cloud Alibaba、ES、K8s','L4',0]]}
+];
+const ALL = PHASES.flatMap(p => p.items);
+const TOTAL_H = ALL.reduce((s, x) => s + x[4], 0);
+
+const CARDS = [
+  ['JDK、JRE、JVM 的区别？', 'JVM 执行字节码；JRE = JVM + 运行时类库；JDK = JRE + javac 等开发工具。<br>类比：JVM ≈ V8，JRE ≈ Node 运行时，JDK ≈ Node + tsc + CLI。'],
+  ['Java 的 8 种基本类型？', 'byte、short、<b>int</b>、<b>long</b>、float、<b>double</b>、<b>boolean</b>、char。<br>其他都是引用类型（String、数组、对象）。'],
+  ['<code>==</code> 和 <code>equals</code> 的区别？', '基本类型 == 比值；引用类型 == 比<b>地址</b>。<br>比较内容用 equals。写法：<code>"admin".equals(role)</code>，常量在前避免 NPE。'],
+  ['<code>Integer a=128, b=128; a==b</code> ?', '<b>false</b>。Integer 缓存 -128~127，超出范围 new 新对象。<br>包装类比较一律用 equals。线上常见坑：Long 类型 ID 用 == 比较。'],
+  ['Java 是值传递还是引用传递？', '<b>只有值传递</b>。引用类型传的是"地址的副本"：能改对象内容，但让参数指向新对象不影响外面。和 JS 一样。'],
+  ['String 为什么不可变？', '① 常量池复用，节省内存 ② 线程安全 ③ hashCode 可缓存，适合做 HashMap 的 key ④ 安全（类名、URL、密码不会被篡改）。'],
+  ['String / StringBuilder / StringBuffer？', 'String 不可变；StringBuilder 可变、非线程安全、快；StringBuffer 可变、方法加了 synchronized、线程安全、慢。单线程拼接用 StringBuilder。'],
+  ['<code>5 / 2</code> 在 Java 里等于？', '<b>2</b>。两个 int 相除是整数除法。要小数：<code>5 / 2.0</code> 或 <code>(double) 5 / 2</code>。'],
+  ['<code>Integer.MAX_VALUE + 1</code> ?', '<b>-2147483648</b>，静默溢出不报错。可能超 21 亿的用 long，如时间戳、金额（分）。'],
+  ['<code>var</code> 和 JS 的 var 一样吗？', '不一样。Java 的 var 只是局部变量<b>类型推断</b>，推断后类型固定。类似 TS 的 <code>let x = 1</code> 推断成 number。'],
+  ['金额为什么不能用 double？', '浮点精度问题：<code>0.1 + 0.2 = 0.30000000000000004</code>。用 <b>BigDecimal</b>（用字符串构造），或 long 存"分"。'],
+  ['自动装箱 / 拆箱的坑？', '<code>Integer x = null; int y = x;</code> 拆箱时抛 <b>NullPointerException</b>。数据库字段可能为 null 时要特别注意。'],
+  ['switch 表达式怎么写？', '<pre>String r = switch (n) {\n  case 1, 2 -> "low";\n  case 3 -> "mid";\n  default -> "high";\n};</pre>箭头语法不会穿透，不用写 break。'],
+  ['什么是方法重载？', '同一个类中方法名相同、<b>参数列表不同</b>（类型/个数/顺序）。只有返回值不同不算重载，编译报错。'],
+];
+
+const QUIZ = [
+  ['System.out.println(7 / 2);', ['3.5','3','4','编译错误'], 1, '两个 int 相除是整数除法，直接截断小数。'],
+  ['String a = "hi";\nString b = new String("hi");\nSystem.out.println(a == b);', ['true','false','编译错误','NPE'], 1, 'new 一定创建新对象，== 比较地址。'],
+  ['Integer x = 100, y = 100;\nSystem.out.println(x == y);', ['true','false'], 0, '100 在 Integer 缓存范围 -128~127 内，复用同一对象。'],
+  ['String s = " java ";\ns.trim();\nSystem.out.println("[" + s + "]");', ['[java]','[ java ]','[java ]'], 1, 'String 不可变，trim 返回新字符串，没接收返回值。'],
+  ['char c = \'a\';\nSystem.out.println(c + 1);', ['b','98','a1','编译错误'], 1, 'char 参与运算自动提升为 int，\'a\' 是 97。'],
+  ['System.out.println(1 + 2 + "3" + 4 + 5);', ['12345','3345','339','15'], 1, '从左往右：1+2=3，3+"3"="33"，之后都是字符串拼接 → "3345"。'],
+  ['static void f(int[] a) { a = new int[]{9}; }\n// main:\nint[] arr = {1};\nf(arr);\nSystem.out.println(arr[0]);', ['9','1','编译错误'], 1, '值传递：参数 a 指向新数组，不影响外面的 arr。'],
+  ['int n = 0;\nif (n) { System.out.println("yes"); }', ['输出 yes','不输出','编译错误'], 2, 'Java 没有 truthy/falsy，if 条件必须是 boolean。'],
+  ['long t = 2147483647 + 1;\nSystem.out.println(t);', ['2147483648','-2147483648','编译错误'], 1, '右边先按 int 计算溢出，再赋给 long。要写 2147483647L + 1。'],
+  ['Integer v = null;\nint w = v;\nSystem.out.println(w);', ['0','null','NullPointerException'], 2, '自动拆箱调用 v.intValue()，v 为 null 抛 NPE。'],
+];
+
+const JS_MAP = [
+  ['console.log(x)','System.out.println(x);','语句必须以分号结尾'],
+  ['let n = 1 / const N = 1','int n = 1; / final int N = 1;','也可以 var n = 1;（类型推断）'],
+  ['number','int / long / double','整数默认 int，小数默认 double'],
+  ['a === b（字符串）','a.equals(b)','== 比较的是地址'],
+  ['`Hi ${name}`','"Hi " + name / "Hi %s".formatted(name)','多行用 """ 文本块'],
+  ['arr.length','arr.length（数组）/ list.size()（集合）/ s.length()（字符串）','三种写法不一样，容易混'],
+  ['[1,2,3]','int[] a = {1,2,3}; / List.of(1,2,3)','数组定长；List.of 不可修改'],
+  ['arr.push(x)','list.add(x)','需要 ArrayList，第 03 章'],
+  ['{ key: value }','Map<String, Integer> m = new HashMap<>();','对象建模用 class / record'],
+  ['for (const x of arr)','for (int x : arr)','增强 for'],
+  ['arr.map(x => x * 2)','list.stream().map(x -> x * 2).toList()','箭头是 ->，第 04 章'],
+  ['obj?.name','Optional.ofNullable(obj).map(o -> o.name)','没有可选链'],
+  ['undefined / null','只有 null','基本类型不能为 null'],
+  ['typeof x === "string"','x instanceof String s','模式匹配直接拿到 s'],
+  ['try {} catch (e) {}','try {} catch (IOException e) {}','按异常类型捕获，有受检异常'],
+  ['interface User { name: string }','record User(String name) {}','record 是不可变数据类'],
+  ['async / await','CompletableFuture / 虚拟线程','后端多用同步代码 + 线程池'],
+  ['npm / package.json','Maven / pom.xml','第 05 章'],
+  ['Express / Koa 路由','@RestController + @GetMapping','第 06 章'],
+];
+
+// ---------- 存储 ----------
+const KEY = 'fullstack-learning-v1';
+const state = Object.assign({ status: { '01': 'doing' }, doneAt: {}, reviews: {}, checkins: [], known: {} },
+  JSON.parse(localStorage.getItem(KEY) || '{}'));
+const save = () => localStorage.setItem(KEY, JSON.stringify(state));
+const $ = s => document.querySelector(s);
+const today = () => new Date().toLocaleDateString('sv-SE');
+const addDays = (d, n) => { const t = new Date(d + 'T00:00:00'); t.setDate(t.getDate() + n); return t.toLocaleDateString('sv-SE'); };
+const diff = (a, b) => Math.round((new Date(a + 'T00:00:00') - new Date(b + 'T00:00:00')) / 864e5);
+function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('on'); setTimeout(() => t.classList.remove('on'), 1600); }
+
+// ---------- tabs ----------
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('on', v.id === 'v-' + b.dataset.v));
+});
+
+// ---------- 统计 ----------
+function renderStats() {
+  const done = ALL.filter(x => state.status[x[0]] === 'done');
+  const doneH = done.reduce((s, x) => s + x[4], 0);
+  const pct = Math.round(doneH / TOTAL_H * 100);
+  $('#sPct').textContent = pct + '%'; $('#sBar').style.width = pct + '%';
+  $('#sDone').textContent = done.length + ' / ' + ALL.length;
+  $('#sHours').textContent = `约 ${doneH} / ${TOTAL_H} 小时`;
+  const set = new Set(state.checkins);
+  let streak = 0, d = today();
+  if (!set.has(d)) d = addDays(d, -1);
+  while (set.has(d)) { streak++; d = addDays(d, -1); }
+  $('#sStreak').textContent = streak + ' 天';
+  $('#sTotal').textContent = `累计打卡 ${set.size} 天`;
+  $('#sDays').textContent = `第 ${Math.max(1, diff(today(), START) + 1)} 天`;
+  $('#sStart').textContent = '开始于 ' + START;
+  const cur = ALL.find(x => state.status[x[0]] === 'doing') || ALL.find(x => state.status[x[0]] !== 'done');
+  $('#curName').textContent = cur ? `${cur[0]} ${cur[1]}` : '全部完成 🎉';
+  const ck = set.has(today());
+  $('#checkin').disabled = ck; $('#checkin').textContent = ck ? '今日已打卡 ✓' : '今日打卡';
+  $('#checkinTip').textContent = ck ? '明天继续' : '学满 1 小时再点';
+  $('#cal').innerHTML = Array.from({ length: 28 }, (_, i) => {
+    const day = addDays(today(), i - 27);
+    return `<span class="${set.has(day) ? 'on' : ''}" title="${day}"></span>`;
+  }).join('');
+  $('#cal').style.gridTemplateColumns = 'repeat(14, 1fr)';
+}
+$('#checkin').onclick = () => { if (!state.checkins.includes(today())) state.checkins.push(today()); save(); renderStats(); toast('打卡成功，坚持就是复利'); };
+
+// ---------- 技能树 ----------
+function renderTree() {
+  $('#tree').innerHTML = PHASES.map(p => {
+    const n = p.items.filter(x => state.status[x[0]] === 'done').length;
+    return `<div class="phase card"><div class="phase-title"><span>${p.name}</span><span class="sub">${n} / ${p.items.length}</span></div>
+      <div class="nodes">${p.items.map(x => `<div class="node ${state.status[x[0]] || ''}" data-id="${x[0]}">
+        <span class="tag ${x[3]}">${x[3]}</span><div class="no">${x[0]} · ${x[4] ? x[4] + 'h' : '按需'}</div>
+        <div class="nm">${x[1]}</div><div class="ct">${x[2]}</div>
+        ${state.doneAt[x[0]] ? `<div class="ct" style="color:var(--green)">完成于 ${state.doneAt[x[0]]}</div>` : ''}</div>`).join('')}</div></div>`;
+  }).join('');
+  document.querySelectorAll('.node').forEach(el => el.onclick = () => {
+    const id = el.dataset.id, s = state.status[id];
+    if (!s) state.status[id] = 'doing';
+    else if (s === 'doing') {
+      if (!confirm(`确认 ${id} 已通过三轮验收（自测 80 分以上、费曼输出、项目任务）？`)) return;
+      state.status[id] = 'done'; state.doneAt[id] = today();
+      state.reviews[id] = [3, 7, 30].map(n => ({ date: addDays(today(), n), ok: false }));
+      toast('已完成，已排好 +3 / +7 / +30 天复习');
+    } else { if (!confirm('重置为未开始？复习计划也会清除。')) return; delete state.status[id]; delete state.doneAt[id]; delete state.reviews[id]; }
+    save(); renderAll();
+  });
+}
+
+// ---------- 复习 ----------
+function renderDue() {
+  const list = [];
+  for (const [id, rs] of Object.entries(state.reviews)) rs.forEach((r, i) => {
+    if (!r.ok && r.date <= addDays(today(), 3)) list.push({ id, i, ...r });
+  });
+  list.sort((a, b) => a.date.localeCompare(b.date));
+  $('#dueList').innerHTML = list.length ? list.map(r => {
+    const name = ALL.find(x => x[0] === r.id)[1], d = diff(r.date, today());
+    const cls = d < 0 ? 'late' : d === 0 ? 'today' : '';
+    const when = d < 0 ? `逾期 ${-d} 天` : d === 0 ? '今天' : `${d} 天后`;
+    return `<div class="due ${cls}"><div><b>${r.id} ${name}</b> · 第 ${r.i + 1} 次复习<div class="sub">${r.date} · ${when}</div></div>
+      <button data-id="${r.id}" data-i="${r.i}" ${d > 0 ? 'disabled' : ''}>已复习</button></div>`;
+  }).join('') : '<div class="sub">暂无到期复习。完成章节后会自动安排。</div>';
+  document.querySelectorAll('#dueList button').forEach(b => b.onclick = () => {
+    state.reviews[b.dataset.id][b.dataset.i].ok = true; save(); renderDue(); toast('复习完成');
+  });
+}
+document.querySelectorAll('.cmd').forEach(c => c.onclick = () => { navigator.clipboard?.writeText(c.dataset.c); toast('已复制'); });
+
+// ---------- 卡片 ----------
+let ci = 0;
+const pool = () => $('#cOnlyNo').checked ? CARDS.map((c, i) => i).filter(i => state.known[i] !== true) : CARDS.map((c, i) => i);
+function renderCard() {
+  const p = pool();
+  if (!p.length) { $('#cFront').innerHTML = '全部掌握了 🎉'; $('#cBack').innerHTML = ''; $('#cardInfo').textContent = ''; return; }
+  ci = ((ci % p.length) + p.length) % p.length;
+  const idx = p[ci], c = CARDS[idx];
+  $('#flip').classList.remove('on');
+  $('#cFront').innerHTML = c[0]; $('#cBack').innerHTML = c[1];
+  const known = Object.values(state.known).filter(v => v).length;
+  $('#cardInfo').textContent = `${ci + 1} / ${p.length} · 已掌握 ${known} / ${CARDS.length}` + (state.known[idx] === true ? ' · ✓' : state.known[idx] === false ? ' · ✗' : '');
+}
+const flip = () => $('#flip').classList.toggle('on');
+$('#flip').onclick = flip; $('#cFlip').onclick = flip;
+$('#cPrev').onclick = () => { ci--; renderCard(); };
+$('#cNext').onclick = () => { ci++; renderCard(); };
+const mark = v => { const p = pool(); if (!p.length) return; state.known[p[ci]] = v; save(); if (!($('#cOnlyNo').checked && v)) ci++; renderCard(); };
+$('#cYes').onclick = () => mark(true); $('#cNo').onclick = () => mark(false);
+$('#cOnlyNo').onchange = () => { ci = 0; renderCard(); };
+document.addEventListener('keydown', e => {
+  if (!$('#v-cards').classList.contains('on')) return;
+  if (e.code === 'Space') { e.preventDefault(); flip(); }
+  if (e.key === 'ArrowRight') { ci++; renderCard(); }
+  if (e.key === 'ArrowLeft') { ci--; renderCard(); }
+});
+
+// ---------- 测验 ----------
+let answers = {};
+function renderQuiz() {
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  $('#quiz').innerHTML = QUIZ.map((q, i) => `<div class="q"><b>第 ${i + 1} 题：输出是什么？</b><pre class="mono">${esc(q[0])}</pre>
+    <div class="opts">${q[1].map((o, j) => `<button class="opt" data-q="${i}" data-o="${j}">${esc(o)}</button>`).join('')}</div>
+    <div class="explain" id="ex${i}"></div></div>`).join('');
+  document.querySelectorAll('.opt').forEach(b => b.onclick = () => {
+    const i = +b.dataset.q, j = +b.dataset.o;
+    if (i in answers) return;
+    answers[i] = j;
+    const q = QUIZ[i];
+    document.querySelectorAll(`.opt[data-q="${i}"]`).forEach(x => {
+      if (+x.dataset.o === q[2]) x.classList.add('right');
+      else if (+x.dataset.o === j) x.classList.add('wrong');
+    });
+    const ex = $('#ex' + i); ex.classList.add('on');
+    ex.innerHTML = (j === q[2] ? '✓ 正确。' : '✗ 错了，记到错题本：对 AI 说「记录一个坑」。') + q[3];
+    score();
+  });
+  score();
+}
+function score() {
+  const n = Object.keys(answers).length, r = Object.entries(answers).filter(([i, j]) => QUIZ[i][2] === j).length;
+  $('#qScore').textContent = n ? `${r} / ${n} 正确` + (n === QUIZ.length ? ` · ${r * 10} 分` : '') : `共 ${QUIZ.length} 题`;
+}
+$('#qReset').onclick = () => { answers = {}; renderQuiz(); };
+
+// ---------- 对照表 ----------
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+$('#jsTable').innerHTML += JS_MAP.map(r => `<tr><td class="mono">${esc(r[0])}</td><td class="mono">${esc(r[1])}</td><td class="sub">${r[2]}</td></tr>`).join('');
+
+function renderAll() { renderStats(); renderTree(); renderDue(); }
+renderAll(); renderCard(); renderQuiz();
+</script>
+</body>
+</html>

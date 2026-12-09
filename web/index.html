@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#0f1117">
+<title>Fullstack 365 · 高级全栈求职训练营</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-in">
+    <a href="#/today" class="logo">Fullstack <b>365</b></a>
+    <nav id="nav">
+      <a href="#/today" data-r="today">今天</a>
+      <a href="#/plan" data-r="plan">计划</a>
+      <a href="#/algo" data-r="algo">算法 <span class="badge" id="algoBadge"></span></a>
+      <a href="#/project" data-r="project">项目</a>
+      <a href="#/interview" data-r="interview">面试</a>
+      <a href="#/jobs" data-r="jobs">求职</a>
+      <a href="#/review" data-r="review">复习 <span class="badge" id="dueBadge"></span></a>
+      <a href="#/stats" data-r="stats">效果</a>
+      <a href="#/method" data-r="method">方法</a>
+      <a href="#/settings" data-r="settings">设置</a>
+    </nav>
+    <span class="sync-dot" id="syncDot" title="未开启同步"></span>
+  </div>
+</header>
+<main class="wrap" id="app"></main>
+<div class="toast" id="toast"></div>
+<script src="data/plan.js"></script>
+<script src="data/project.js"></script>
+<script src="data/days.js"></script>
+<script src="data/method.js"></script>
+<script src="data/visuals.js"></script>
+<script src="data/algo.js"></script>
+<script src="data/interview.js"></script>
+<script src="data/days/index.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
