@@ -41,13 +41,13 @@ test('Hot 100：100 道、题号和 slug 唯一、难度合法', () => {
   assert.deepStrictEqual([ALGO.RESULTS.self.next(0), ALGO.RESULTS.self.next(1), ALGO.RESULTS.self.next(5)], [7, 21, 60]);
 });
 
-test('前 10 天课程：题目答案下标合法，类型和计划一致', () => {
+test('已生成的课程：题目答案下标合法，回忆卡至少 2 张', () => {
   for (const n of Object.keys(DAYS)) {
     const L = DAYS[n];
     L.quiz.forEach((q, i) => assert.ok(q.ans >= 0 && q.ans < q.opts.length, `第 ${n} 天第 ${i + 1} 题`));
     assert.ok(L.recall.length >= 2, `第 ${n} 天回忆卡`);
   }
-  assert.ok(DAYS[6].goal.includes('项目日 M1'));
+  if (DAYS[6]) assert.ok(DAYS[6].goal.includes('M1'), '第 6 天是项目日 M1');
 });
 
 test('大图 HTML 的 div 开闭数量一致', () => {
@@ -56,19 +56,32 @@ test('大图 HTML 的 div 开闭数量一致', () => {
   }
 });
 
-test('面试提示词包含关键约束', () => {
-  const s = INTERVIEW.system({ type: 'ai', round: 'r2', company: '字节跳动', project: 'RAG 平台', level: '第 10 天' });
-  assert.ok(s.includes('一次只问一个问题') && s.includes('字节跳动') && s.includes('RAG 平台'));
+test('面试提示词包含关键约束，目标公司和岗位是新路线', () => {
+  const s = INTERVIEW.system({ type: 'agent', round: 'r2', company: '小米', project: 'YokeAgent', level: '第 10 天' });
+  assert.ok(s.includes('一次只问一个问题') && s.includes('小米') && s.includes('YokeAgent') && s.includes('AI Agent'));
   assert.ok(/总分：XX \/ 100/.test(INTERVIEW.SCORE_PROMPT));
+  assert.ok(INTERVIEW.TYPES.some(t => t.id === 'agent') && !INTERVIEW.TYPES.some(t => t.id === 'java'));
 });
 
-test('365 天都有课程和大图', () => {
-  for (let n = 1; n <= 365; n++) { assert.ok(DAYS[n], `第 ${n} 天缺课程`); assert.ok(VISUALS[n], `第 ${n} 天缺大图`); }
+test('新路线：开始日期是周一，阶段覆盖 52 周，计划里没有 Java 课', () => {
+  assert.strictEqual(new Date(PLAN.START + 'T00:00:00').getDay(), 1);
+  const weeks = PLAN.PHASES.flatMap(p => Array.from({ length: p.weeks[1] - p.weeks[0] + 1 }, (_, i) => p.weeks[0] + i));
+  assert.deepStrictEqual(weeks, Array.from({ length: 52 }, (_, i) => i + 1));
+  const titles = PLAN.days.map(d => d.title + d.theme).join('|');
+  assert.ok(!/Java|Spring|JVM/.test(titles), '计划里还有 Java 课');
+  assert.ok(/LangGraph/.test(titles) && /MCP/.test(titles) && /FastAPI/.test(titles));
 });
 
-test('按需加载索引和文件一致：覆盖第 11～365 天，回忆卡相同', () => {
+test('已生成的课程从第 1 天开始连续，每天都有大图', () => {
+  const ns = Object.keys(DAYS).map(Number).sort((a, b) => a - b);
+  assert.ok(ns.length > 0, '还没有任何课程');
+  ns.forEach((n, i) => assert.strictEqual(n, i + 1, `第 ${i + 1} 天缺课程`));
+  for (const n of ns) assert.ok(VISUALS[n], `第 ${n} 天缺大图`);
+});
+
+test('按需加载索引和课程文件一致，回忆卡相同', () => {
   const covered = new Set();
   DAY_INDEX.files.forEach(([, a, b]) => { for (let n = a; n <= b; n++) covered.add(n); });
-  for (let n = 11; n <= 365; n++) assert.ok(covered.has(n), `索引没有覆盖第 ${n} 天`);
-  for (let n = 11; n <= 365; n++) assert.deepStrictEqual(DAY_INDEX.recall[n], DAYS[n].recall, `第 ${n} 天回忆卡和索引不一致，请运行 node scripts/build-index.js`);
+  assert.deepStrictEqual([...covered].sort((a, b) => a - b), Object.keys(DAYS).map(Number).sort((a, b) => a - b), '索引覆盖范围和课程不一致，请运行 node scripts/build-index.js');
+  for (const n of covered) assert.deepStrictEqual(DAY_INDEX.recall[n], DAYS[n].recall, `第 ${n} 天回忆卡和索引不一致，请运行 node scripts/build-index.js`);
 });

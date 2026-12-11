@@ -270,6 +270,7 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); }
 .vis .gloss { margin-top: 20px; border-radius: 10px; overflow: hidden; }
 .vis .gloss th { background: #2a2f40; color: var(--text); }
 .vis .gloss td:nth-child(2) { font-family: "SF Mono", Menlo, monospace; color: #9db0ff; }
+.vis .gloss td { overflow-wrap: anywhere; }  /* 长标识符（如 return_exceptions=True）在窄屏换行 */
 .vis .gloss::before { content: "📖 名词小抄（人话 → 术语）"; display: table-caption; text-align: left; font-weight: 700; padding-bottom: 8px; }
 
 .detail > summary { cursor: pointer; font-weight: 600; color: var(--sub); }

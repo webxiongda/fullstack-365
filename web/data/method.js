@@ -35,7 +35,7 @@ window.METHOD = [
     name: '项目驱动',
     finding: '计算机教育研究中，项目式学习有助于保持编程知识，并把技能迁移到真实项目。',
     src: [['沉浸式项目学习研究', 'https://scholarworks.waldenu.edu/cgi/viewcontent.cgi?article=1751&context=jerap']],
-    how: '每周一个项目日，52 个里程碑：第 12 周 TS 版 AI 应用上线并开始投递，第 26 周后端迁到 Java，第 40 周完成高并发改造。',
+    how: '每周一个项目日，52 个里程碑都落在同一个项目 YokeAgent 上：第 8 周后端骨架上线，第 16 周 AI 全栈 v1 上线，第 26 周 Agent 平台 v2，第 36 周工程化完成，第 40 周 YokeDev 端到端演示。',
   },
   {
     name: '把 AI 当教练，不当答案机',

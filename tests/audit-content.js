@@ -12,7 +12,7 @@ function balance(h){const st=[];const re=/<\/?([a-zA-Z][a-zA-Z0-9]*)\b[^>]*?(\/?
  if(st.length)bad.push('未闭合:'+st.join(','));return bad;}
 const issues=[];const pos=[0,0,0,0,0];let qn=0;const ai=/赋能|抓手|深入探讨|让我们|总而言之|值得注意的是|毋庸置疑|不言而喻|助力|闭环思维/g;const aiHits={};
 const stats={theory:[],vis:[]};
-for(let n=1;n<=365;n++){const L=DAYS[n],V=VISUALS[n];
+for(const n of Object.keys(DAYS).map(Number)){const L=DAYS[n],V=VISUALS[n];
  for(const [k,h] of [['theory',L.theory],['task',L.task],['visual',V]]){const b=balance(h);if(b.length)issues.push(`D${n} ${k}: ${b.slice(0,2).join('; ')}`);}
  L.quiz.forEach(q=>{pos[q.ans]++;qn++;});
  const txt=L.theory+L.task+V+JSON.stringify(L.quiz)+L.goal+L.why;let m;while((m=ai.exec(txt)))aiHits[m[0]]=(aiHits[m[0]]||0)+1;

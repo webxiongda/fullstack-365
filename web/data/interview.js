@@ -1,20 +1,22 @@
 // 模拟面试：面试类型、轮次、提示词模板
 window.INTERVIEW = (() => {
   const TYPES = [
-    { id: 'project', name: '项目深挖', icon: '🔍', desc: '围绕你的主线项目连环追问：架构、难点、数据、取舍',
+    { id: 'project', name: '项目深挖', icon: '🔍', desc: '围绕 YokeAgent / YokeDev 连环追问：架构、难点、数据、取舍',
       focus: '候选人的项目经历。从整体架构问起，抓住一个点连续追问 3 层以上（为什么这样做、还有什么方案、量大 10 倍怎么办、出过什么问题）。' },
-    { id: 'java', name: 'Java 后端八股', icon: '☕', desc: 'Java 基础、集合、并发、JVM、Spring',
-      focus: 'Java 基础、集合、并发、JVM、Spring 原理。每个问题都要追问底层原理和实际场景。' },
-    { id: 'data', name: '数据库与中间件', icon: '🗄️', desc: 'MySQL、Redis、消息队列、分布式',
-      focus: 'MySQL 索引与事务、Redis、消息队列、分布式锁与分布式事务。结合业务场景提问。' },
-    { id: 'frontend', name: '前端深度', icon: '⚛️', desc: 'React / Vue 原理、性能优化、工程化',
-      focus: '前端深度：框架原理、浏览器原理、性能优化、工程化、前端架构。候选人是 7 年以上前端，按资深标准问。' },
-    { id: 'ai', name: 'AI 应用', icon: '🤖', desc: 'LLM、RAG、Agent、MCP、AI 工程化',
-      focus: 'AI 应用开发：大模型原理、Prompt、RAG 检索与评估、Agent 与工具调用、MCP、成本与延迟优化、幻觉控制。' },
-    { id: 'design', name: '系统设计', icon: '🏗️', desc: '给一个场景，现场设计系统',
-      focus: '系统设计。先给出一个具体场景（如秒杀、Feed 流、IM、AI 对话平台），让候选人按需求澄清、容量估算、架构、数据模型、扩展性的顺序回答，并不断加约束追问。' },
-    { id: 'behavior', name: '行为面 / HR', icon: '🤝', desc: '职业规划、冲突、失败经历、为什么转全栈',
-      focus: '行为面试：职业规划、为什么从前端转全栈、团队协作与冲突、失败经历、最有成就感的事。用 STAR 标准评估。' },
+    { id: 'agent', name: 'Agent 架构', icon: '🧠', desc: 'Agent Loop、工具系统、MCP、LangGraph、多 Agent、持久化执行',
+      focus: 'AI Agent 工程：Agent Loop 与停止条件、Tool Calling 与工具权限、MCP、LangGraph 状态图与 Checkpoint、Human-in-the-loop、Memory、多 Agent 协作、断点续跑与幂等、沙箱、Trace 与评测。每个问题都追问到实现细节和失败场景。' },
+    { id: 'ai', name: 'LLM 与 RAG', icon: '🤖', desc: '大模型原理、Prompt、结构化输出、RAG、评测、成本',
+      focus: 'LLM 应用：Token 与上下文窗口、采样与幻觉、结构化输出、Function Calling、Embedding、混合检索与 Rerank、RAG 评测、模型路由与降级、Token 成本。' },
+    { id: 'python', name: 'Python 后端', icon: '🐍', desc: 'Python 语言、asyncio、FastAPI、并发',
+      focus: 'Python 后端：数据模型与魔术方法、生成器与装饰器、GIL、asyncio 事件循环与取消、FastAPI 依赖注入与生命周期、Pydantic、任务队列。每个问题都要追问底层原理和实际场景。' },
+    { id: 'data', name: '数据库与中间件', icon: '🗄', desc: 'PostgreSQL、Redis、消息队列、分布式',
+      focus: 'PostgreSQL 索引、事务与 MVCC、pgvector、Redis 缓存与分布式锁、消息队列可靠投递、分布式一致性。结合 Agent 平台的业务场景提问。' },
+    { id: 'design', name: '系统设计', icon: '🏗', desc: '给一个场景，现场设计系统',
+      focus: '系统设计。给出一个具体场景（如企业级 Agent 平台、1000 并发任务的 Agent 系统、可暂停恢复的 Agent、多租户 RAG、统一模型网关、多 Agent 调度），让候选人按需求澄清、容量估算、架构、数据模型、扩展性的顺序回答，并不断加约束追问。' },
+    { id: 'frontend', name: '前端深度', icon: '⚛', desc: 'React 原理、AI 应用前端、性能优化、工程化',
+      focus: '前端深度：React 原理、流式渲染与 AI 交互、浏览器原理、性能优化、工程化。候选人是 7 年以上前端，按资深标准问。' },
+    { id: 'behavior', name: '行为面 / HR', icon: '🤝', desc: '职业规划、为什么转 Agent、冲突、失败经历',
+      focus: '行为面试：职业规划、为什么从前端 / 全栈转 AI Agent 开发、团队协作与冲突、失败经历、最有成就感的事。用 STAR 标准评估。' },
   ];
 
   const ROUNDS = [
@@ -23,14 +25,14 @@ window.INTERVIEW = (() => {
     { id: 'r3', name: '三面（综合）', desc: '偏架构、技术决策和潜力' },
   ];
 
-  const COMPANIES = ['字节跳动', '阿里巴巴', '腾讯', '百度', '美团', '不限'];
+  const COMPANIES = ['小米', '金山办公', '金山云', '东风汽车', '武汉 AI 创业公司', '不限'];
 
   function system({ type, round, company, project, level }) {
     const t = TYPES.find(x => x.id === type) || TYPES[0];
     const r = ROUNDS.find(x => x.id === round) || ROUNDS[0];
-    return `你是${company === '不限' ? '一线互联网大厂' : company}的资深技术面试官，正在进行「${t.name}」方向的${r.name}。
-岗位：高级全栈工程师 / AI 应用开发工程师。
-候选人背景：7 年以上高级前端（React / TypeScript / Vue3），正在系统学习 Java 后端和 AI 应用开发，当前学习进度约为：${level}。
+    return `你是${company === '不限' ? '一家做 AI Agent 产品的公司' : company}的资深技术面试官，正在进行「${t.name}」方向的${r.name}。
+岗位：AI Agent 开发工程师 / AI Agent 平台研发工程师（社招，高级）。
+候选人背景：7 年以上前端 / 全栈（React / TypeScript / Vue3），正在用 Python 补后端，并深挖 LLM 应用和 Agent 工程，当前学习进度约为：${level}。
 ${project ? `候选人的主线项目：${project}\n` : ''}
 面试重点：${t.focus}
 本轮特点：${r.desc}

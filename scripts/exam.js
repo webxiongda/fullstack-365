@@ -46,7 +46,7 @@ function make() {
   const only = opt('--only') ? new Set(opt('--only').split(',')) : null;
   const papersN = +(opt('--papers') || 15);
   const days = [];
-  for (let n = a; n <= (b || a); n++) days.push(n);
+  for (let n = a; n <= (b || a); n++) if (DAYS[n]) days.push(n);  // 课程按阶段生成，跳过还没生成的天
   fs.rmSync(OUT, { recursive: true, force: true });
   fs.mkdirSync(path.join(OUT, 'papers'), { recursive: true });
   fs.mkdirSync(path.join(OUT, 'answers'), { recursive: true });
