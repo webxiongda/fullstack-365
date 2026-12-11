@@ -76,6 +76,9 @@ code: { file: 'day40_redis_lock.py', verified: false, env: '需要本地 Redis 7
 - 语言：**Python 3.12**（解释器：`uv python find 3.12`）。代码风格：类型注解、`snake_case`、中文注释说明业务逻辑。前端相关的天可以用 `.ts` / `.mjs`（Node 24）。
 - `verified: true` 的条件：**单文件**，能直接运行，且你**已经实际运行过**，`output` 和真实输出**逐行一致**。校验器会重新运行并比对，不一致就报错。
 - 第三方库（pydantic、fastapi、httpx、sqlalchemy、aiosqlite、pytest 等）用 `deps` 声明，**必须是 `包名==版本`**，版本写你实际运行时用的那个。统一用这些版本（2026-12-12 解析）：`pydantic==2.14.4` `fastapi==0.167.0` `httpx==0.29.0` `sqlalchemy==2.1.10` `aiosqlite==0.22.1` `pytest==9.2.0` `pyjwt==2.15.1` `alembic==1.20.1`。FastAPI 用 `fastapi.testclient.TestClient`（需要 `httpx`）在脚本里直接调用接口并打印结果；数据库用 SQLite（`sqlite3` 或 `aiosqlite`）代替 PostgreSQL 演示 ORM 和事务，真实 PostgreSQL 写法放 `theory` 的 `<pre>` 里。
+- 第 9 周以后常用的库（同样 2026-12-12 解析，统一用这些版本）：`openai==3.66.0` `langgraph==1.3.2` `langgraph-checkpoint-sqlite==3.2.0` `langchain-core==1.9.4` `mcp==2.3.0` `numpy==2.5.5` `opentelemetry-sdk==1.46.1` `openai-agents==0.27.0` `rank-bm25==0.2.2` `jsonschema==4.26.0`。这些库的 API 变化快：**写代码前先在本机装上这个版本实际试，不要凭记忆写 API**，theory 里注明"以 X 版本为准"。
+- **不能调用真实大模型、不能联网**。大模型相关的天用"假模型"：写一个按脚本返回固定回复 / 固定 tool_calls 的 FakeLLM 函数或类，或者在脚本里用 `http.server` 起一个本地的 OpenAI 兼容假服务（监听 127.0.0.1 随机端口，SSE 分块返回），再用 httpx / openai SDK 去调它。Embedding 用确定的假向量（例如按字符哈希生成的小维度向量，或手写的几维向量）。LangGraph、MCP（用 SDK 的内存传输 / 同进程 client-server）、OpenAI Agents SDK 都用真实库 + 假模型跑通，标 verified: true。
+- 非技术的天（简历、谈薪、面试复盘、行为面等）可以没有 code，但 theory 要给可直接套用的模板 / 话术 / 表格，task 要具体到交付物；技术复盘类的天（如"面试复盘""薄弱点补强"）用"示例面试题 + 标准答案 + 追问链"的形式写，内容要和前面学过的 Python / LLM / Agent 知识对得上。
 - 输出必须**确定**：不要打印时间、耗时、随机数、`id()`、对象地址、`set` 的遍历顺序（先 `sorted`）、线程 / 协程交错顺序。并发示例用 `gather` / `join` 后只打印最终结果，或者用 `asyncio.sleep` 制造确定的先后顺序。不要依赖网络。
 - 需要外部环境（PostgreSQL、Redis、Docker、Celery、真实大模型）时：
   - **优先用标准库写一个能运行的"原理模拟"**（例如：用 dict 模拟缓存穿透 / 击穿、用 `hmac` 手写 JWT 签名、令牌桶限流、用 asyncio.Queue 模拟任务队列和重试、模拟幂等键），标 `verified: true`；
