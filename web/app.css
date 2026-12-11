@@ -156,6 +156,7 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); }
   justify-content: center; font-size: 22px; font-weight: 800; color: #fff; background: var(--c); box-shadow: 0 0 0 5px color-mix(in srgb, var(--c) 25%, transparent); }
 .vis .pipe .pn b { font-size: 14px; display: block; }
 .vis .pipe .pn span { font-size: 12px; color: var(--sub); display: block; font-family: "SF Mono", Menlo, monospace; }
+.vis .pipe .pn span, .vis .pipe .pn b { overflow-wrap: anywhere; }  /* 长标识符（如 json.loads(arguments)）在窄屏换行 */
 .vis .pipe .pa { width: 34px; height: 2px; background: #4a5168; position: relative; margin-top: 33px; flex: none; }
 .vis .pipe .pa::after { content: ""; position: absolute; right: -1px; top: -5px; border: 6px solid transparent; border-left-color: #4a5168; border-right: 0; }
 
@@ -418,3 +419,18 @@ details.job summary { cursor: pointer; display: flex; gap: 12px; align-items: ba
 .wkacc { display: grid; grid-template-columns: repeat(13, 1fr); gap: 4px; }
 .wkacc a { color: #0b0d13; font-size: 12px; font-weight: 700; text-align: center; padding: 6px 0; border-radius: 4px; }
 @media (max-width: 640px) { .wkacc { grid-template-columns: repeat(7, 1fr); } }
+
+/* ========== 大图长内容自适应（Python / Agent 课程里格子里常放标识符，如 fiber.memoizedState）========== */
+.vis .mem .vars { flex-wrap: wrap; max-width: 100%; }
+.vis .mem .var { width: auto; min-width: 48px; height: auto; min-height: 48px; padding: 4px 10px; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
+.vis .arr { flex-wrap: wrap; }
+.vis .arr .al { width: auto; min-width: 44px; overflow-wrap: anywhere; }
+.vis .arr i { width: auto; min-width: 52px; height: auto; min-height: 44px; padding: 4px 8px; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
+.vis .cups .cup-n { overflow-wrap: anywhere; min-width: 0; }
+.vis .steps .st b { width: auto; min-width: 30px; padding: 0 8px; border-radius: 15px; white-space: nowrap; }
+.vis .steps .st > :not(b) { min-width: 0; overflow-wrap: anywhere; }
+.section table.terms td { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .vis .arr i { min-width: 44px; }
+  .vis .steps .st b { white-space: normal; max-width: 40%; }
+}

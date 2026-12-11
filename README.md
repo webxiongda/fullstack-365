@@ -2,9 +2,9 @@
 
 一个给**前端 / 全栈工程师转 AI Agent 开发**用的 365 天学习站。前 16 周用 Python 打 AI 全栈基本盘，之后 36 周深挖 Agent，目标是武汉的 AI Agent 开发 / 平台研发岗。每天 1 小时课，每周一个项目里程碑和一次模拟面试。纯静态页面 + 一个零依赖的 Node 同步服务，没有构建步骤。
 
-- 365 天计划、52 个项目里程碑、6 个阶段全部排好
-- 课程按阶段生成：第 1～56 天（Python 后端基本盘）已完成，每天有"一张图看懂"大图、详细讲解、本课新名词、可运行代码、猜输出题、回忆卡、动手任务；48 段代码在 Python 3.12 上实际运行过，页面上的输出就是真实输出
-- 还没生成的天在页面上走"AI 讲这一课"，每个阶段开始前一周补齐
+- 365 天课程全部完成：每天有"一张图看懂"大图、详细讲解、本课新名词、可运行代码、猜输出题、回忆卡、动手任务
+- 313 段代码在 Python 3.12 / Node 24 上实际运行过（大模型用本地假模型，不联网），页面上的输出就是真实输出；依赖都固定版本
+- 52 个项目里程碑、6 个阶段；Agent 相关的库（LangGraph、MCP、OpenAI Agents SDK 等）更新快，每个阶段开始前建议重跑校验并按新版本更新课程
 - 主线项目 YokeAgent + YokeDev；LeetCode Hot 100 按做题结果安排重做；间隔重复复习卡；学习效果统计
 
 在线体验：http://47.93.15.207:8090/（作者自己的部署，进度存在你的浏览器里）
@@ -72,7 +72,7 @@ SERVE_STATIC=1 PORT=3905 node server.js
 - 其他数据：`data/plan.js` 365 天总表，`data/project.js` 项目里程碑，`data/algo.js` Hot 100，`data/interview.js` 面试提示词；`server.js` 是同步接口。
 - 改了课程后：`node scripts/build-index.js` 重建索引。
 - 检查：
-  - `node tests/validate-days.js`：校验第 1 天到已生成的最后一天，并实际运行所有标记为已验证的代码（Python 代码用 uv 安装固定版本依赖）；加 `--no-run` 只查结构。
+  - `node tests/validate-days.js`：校验 365 天结构，并实际运行所有标记为已验证的代码（Python 代码用 uv 安装固定版本依赖，约 1 分钟）；加 `--no-run` 只查结构。
   - `node tests/audit-content.js`：HTML 标签闭合、答案位置、AI 腔用词。
   - `node --test tests/*.test.js`：数据一致性和服务端接口。
   - `node scripts/exam.js make` / `grade`：把课程生成闭卷考卷给模拟学员作答，再评分。

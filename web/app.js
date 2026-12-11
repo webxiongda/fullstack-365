@@ -532,7 +532,7 @@
         const ws = PROJ.M.slice(s.weeks[0] - 1, s.weeks[1]), done = ws.filter((_, i) => projOf(s.weeks[0] + i).status === 'done').length;
         return `<div class="stg" style="--c:${s.color}"><b>${esc(s.name)}</b><i>第 ${s.weeks[0]}～${s.weeks[1]} 周 · ${done} / ${ws.length}</i><div class="bar"><i style="width:${done / ws.length * 100}%;background:${s.color}"></i></div><span class="sub">${esc(s.desc)}</span></div>`;
       }).join('');
-      return `<div class="card"><h1>主线项目：AI 知识库问答平台</h1>
+      return `<div class="card"><h1>主线项目：YokeAgent + YokeDev</h1>
         <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">每个项目日完成 <b>1 个里程碑</b>，52 个里程碑 = 一个能写进简历、能现场演示的<b>真项目</b></div></div></div>
         <div class="stgs">${stages}</div>
         <h3 style="margin-top:16px">一句话项目简介（模拟面试"项目深挖"会用到）</h3>
