@@ -1,0 +1,11 @@
+{
+  // 练习区用 practice/.venv（先在 practice/ 下运行 uv sync），补全和跳转的库版本和课程一致
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+  "python.terminal.activateEnvironment": true,
+  "python.analysis.typeCheckingMode": "basic",
+  "editor.formatOnSave": false,
+  // 关掉 AI 自动补全，练习时自己敲才记得住（想开就删掉这几行）
+  "github.copilot.enable": { "*": false },
+  "editor.inlineSuggest.enabled": false,
+  "files.exclude": { ".venv": true, "**/__pycache__": true }
+}

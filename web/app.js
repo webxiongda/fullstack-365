@@ -386,10 +386,17 @@
             return `<button class="opt ${cls}" data-q="${i}" data-o="${j}" ${a !== undefined ? 'disabled' : ''}>${esc(o)}</button>`;
           }).join('')}</div>${a !== undefined ? `<div class="explain">${a === q.ans ? '✓ 正确。' : '✗ 错了。'}${esc(q.explain)}</div>` : ''}</div>`;
         }).join('');
-        const code = L.code ? `<div class="card"><h3>③ 代码 Demo · ${esc(L.code.file)}（自己敲，不要复制）</h3>
+        const code = L.code ? `<div class="card"><h3>③ 代码 Demo · ${esc(L.code.file)}（先看懂，再去 VS Code 自己敲）</h3>
           ${L.hideCode ? `<div class="out hide" id="codeBox"><pre><code>${esc(L.code.src)}</code></pre><div class="reveal"><button id="revealCode">先自己写 20 分钟，写不出来再看参考代码</button></div></div>` : `<pre><code>${esc(L.code.src)}</code></pre>`}
           <div class="sub">运行：</div><pre>${esc(L.code.run)}</pre>
           ${L.code.verified === false ? `<div class="vwarn">⚠️ 这段代码需要：${esc(L.code.env || '额外环境')}。下面是<b>预期输出</b>，请自己运行确认。</div>` : '<div class="vok">✅ 已在 Python 3.12 / Node 实际运行，下面是真实输出</div>'}
+          <div class="vsc"><b>💻 在 VS Code 里敲一遍</b>（在仓库根目录的终端里运行）
+            <div class="row"><code>node practice/day.js ${n}</code><span class="sub">建好练习文件并打开 VS Code</span><button data-copy="node practice/day.js ${n}">复制</button></div>
+            <div class="row"><code>node practice/day.js ${n} check</code><span class="sub">运行你的代码，和真实输出逐行比对</span><button data-copy="node practice/day.js ${n} check">复制</button></div>
+            <details><summary class="sub">第一次用？</summary><pre>git clone https://github.com/webxiongda/fullstack-365.git
+cd fullstack-365/practice &amp;&amp; uv sync   # 装好和课程同版本的库，VS Code 补全用
+cd ..                                # 之后的命令都在仓库根目录运行</pre>
+            <div class="sub">练习代码放在 practice/my/，不进 Git。check 通过后才能看 <code>node practice/day.js ${n} answer</code> 参考答案。</div></details></div>
           <div class="sub">先猜输出，再点开：</div>
           <div class="out hide" id="outBox"><pre>${esc(L.code.output)}</pre><div class="reveal"><button id="revealOut">我猜好了，看真实输出</button></div></div></div>` : '';
         body = `${VIS[n] ? `<div class="card"><h3>① 一张图看懂（先看这里）</h3><div class="vis">${VIS[n]}</div></div>` : ''}

@@ -21,6 +21,16 @@ SERVE_STATIC=1 PORT=3905 node server.js
 
 进度默认保存在浏览器 localStorage；在"设置"页填写同步口令后，会保存到 `server.js` 所在服务器，多设备共享。
 
+## 在 VS Code 里练（推荐）
+
+网页负责看懂，`practice/` 负责敲会。详见 [practice/README.md](practice/README.md)。
+
+```bash
+cd practice && uv sync && cd ..   # 第一次：装好和课程同版本的库
+node practice/day.js 25           # 建好第 25 天的练习文件并打开 VS Code
+node practice/day.js 25 check     # 运行你的代码，和课程真实输出逐行比对
+```
+
 ## 路线（2026-12-14 开始，每周约 10～12 小时）
 
 | 阶段 | 周 | 结果 |

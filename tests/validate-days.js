@@ -8,33 +8,15 @@
 //     .java 用 JDK 21，.ts / .mjs / .js 用 Node
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
-const { spawnSync } = require('child_process');
+const { ROOT, loadLessons, runCode: run } = require('../scripts/lib/lessons');
 
-const ROOT = path.join(__dirname, '..', 'web');
 const args = process.argv.slice(2);
 const opt = k => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
 const RUN = !args.includes('--no-run');
 
-global.window = {};
-for (const f of ['plan', 'project', 'days', 'visuals']) require(path.join(ROOT, 'data', f + '.js'));
-const dayDir = path.join(ROOT, 'data', 'days');
-const loadErrors = [];
-if (fs.existsSync(dayDir)) for (const f of fs.readdirSync(dayDir).filter(f => /^w\d{2}\.js$/.test(f)).sort()) {
-  try { require(path.join(dayDir, f)); } catch (e) { loadErrors.push(`${f}: ${e.message.split('\n')[0]}`); }
-}
-const { PLAN, DAYS, VISUALS } = window;
+const { PLAN, DAYS, VISUALS, loadErrors } = loadLessons();
 const lastGenerated = Math.max(0, ...Object.keys(DAYS).map(Number));
 const FROM = +(opt('--from') || 1), TO = +(opt('--to') || lastGenerated);
-
-// Python 解释器：优先 PYTHON 环境变量，其次 uv 管理的 3.12，最后 python3.12
-let PY;
-function python() {
-  if (PY) return PY;
-  if (process.env.PYTHON) return (PY = process.env.PYTHON);
-  const r = spawnSync('uv', ['python', 'find', '3.12'], { encoding: 'utf8' });
-  return (PY = r.status === 0 && r.stdout.trim() ? r.stdout.trim() : 'python3.12');
-}
 
 // CSS 里定义过的类名，大图只能用这些
 const css = fs.readFileSync(path.join(ROOT, 'app.css'), 'utf8');
@@ -44,31 +26,14 @@ const errs = [], warns = [];
 let ran = 0, verifiedN = 0, unverifiedN = 0;
 const E = (n, m) => errs.push(`第 ${n} 天：${m}`);
 const isStr = v => typeof v === 'string' && v.trim().length > 0;
-const norm = s => s.replace(/\r/g, '').split('\n').map(l => l.replace(/\s+$/, '')).join('\n').replace(/\n+$/, '');
 const cn = s => (String(s).replace(/<[^>]+>/g, '').match(/[\u4e00-\u9fff]/g) || []).length;
 
 function runCode(n, c) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `day${n}-`));
-  const file = path.join(dir, c.file);
-  fs.writeFileSync(file, c.src);
-  let cmd, a;
-  if (c.file.endsWith('.py')) {
-    if (c.deps && c.deps.length) {
-      const bad = c.deps.filter(d => !/^[A-Za-z0-9_.\[\]-]+==[0-9][\w.]*$/.test(d));
-      if (bad.length) return E(n, `deps 必须固定版本（包名==版本）：${bad.join(', ')}`);
-      cmd = 'uv'; a = ['run', '--quiet', '--no-project', '--python', python(), ...c.deps.flatMap(d => ['--with', d]), 'python', c.file];
-    } else { cmd = python(); a = [c.file]; }
-  }
-  else if (c.file.endsWith('.java')) { cmd = 'java'; a = [c.file, ...(c.checkArgs || [])]; }
-  else if (/\.(ts|mjs|js)$/.test(c.file)) { cmd = 'node'; a = [c.file]; }
-  else return E(n, `verified 代码只支持 .py / .java / .ts / .mjs / .js，当前是 ${c.file}`);
-  const r = spawnSync(cmd, a, { cwd: dir, encoding: 'utf8', timeout: 120000, env: { ...process.env, PYTHONHASHSEED: '0', PYTHONDONTWRITEBYTECODE: '1', ...(c.env_vars || {}) } });
+  const r = run(c, { src: c.src });
+  if (r.error) return E(n, r.error);
   ran++;
-  const actual = norm((r.stdout || '') + (c.stderr ? r.stderr || '' : ''));
-  if (r.error) return E(n, `运行失败：${r.error.message}`);
-  if (r.status !== 0 && !c.expectFail) return E(n, `退出码 ${r.status}：${(r.stderr || '').split('\n').slice(0, 3).join(' | ')}`);
-  const expect = norm(c.checkOutput || c.output);
-  if (actual !== expect) E(n, `输出不一致\n  期望：${JSON.stringify(expect).slice(0, 300)}\n  实际：${JSON.stringify(actual).slice(0, 300)}`);
+  if (r.status !== 0 && !c.expectFail) return E(n, `退出码 ${r.status}：${r.stderr.split('\n').slice(0, 3).join(' | ')}`);
+  if (!r.same) E(n, `输出不一致\n  期望：${JSON.stringify(r.expect).slice(0, 300)}\n  实际：${JSON.stringify(r.actual).slice(0, 300)}`);
 }
 
 for (let n = FROM; n <= TO; n++) {

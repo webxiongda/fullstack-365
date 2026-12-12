@@ -4,3 +4,7 @@ deploy.env
 .env
 web/data-store/
 *.log
+
+# 练习区：自己的代码和 Python 环境不进仓库
+practice/my/
+practice/.venv/
