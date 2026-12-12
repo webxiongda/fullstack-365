@@ -68,3 +68,13 @@
 | 4 | 浏览器自测：365 天全部打开、窄屏、做题、完成、复习、面试、求职、同步 | ego-browser | ✅ |
 | 5 | 文案改为"365 天课程全部完成"，推送 GitHub | ls-remote 与 HEAD 一致 | ✅ |
 | 6 | `bash deploy.sh` 部署 ECS + 外网验证 | curl 线上页面和课程文件 | ✅ |
+
+## 第六轮：VS Code 练习区 + 学习前全量自测（2026-12-12）
+
+| # | 步骤 | 验证方式 | 状态 |
+|---|------|---------|------|
+| 1 | `practice/day.js`：建练习文件、check 比对真实输出、answer、next、status | `node --test tests/practice.test.js`（含反例） | ✅ |
+| 2 | `practice/pyproject.toml` 固定全部课程依赖，VS Code 设置指向 `.venv` | `uv lock` / `uv sync` 成功 | ✅ |
+| 3 | 313 天参考代码走练习路径全部 check 通过；修复第 25 天取消顺序不确定 | 全量校验连跑 3 次全过 | ✅ |
+| 4 | 课程页加"在 VS Code 里敲一遍"命令框 | 线上 365 天 × 两种宽度全部渲染、无溢出 | ✅ |
+| 5 | 部署 + 推送 | 线上 app.js 含新代码，ls-remote 一致 | ✅ |
