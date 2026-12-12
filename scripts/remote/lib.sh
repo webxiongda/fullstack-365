@@ -16,7 +16,7 @@ start_api() {
 healthy() {
   local i=0
   while [ "$i" -lt "$HEALTH_TRIES" ]; do
-    if curl -fsS -o /dev/null "http://127.0.0.1:$API_PORT/api/health" && curl -fsS -o /dev/null "http://127.0.0.1:$PORT/"; then return 0; fi
+    if curl -fs -o /dev/null "http://127.0.0.1:$API_PORT/api/health" && curl -fs -o /dev/null "http://127.0.0.1:$PORT/"; then return 0; fi
     i=$((i + 1)); sleep 1
   done
   return 1
