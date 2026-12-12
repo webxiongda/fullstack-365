@@ -14,12 +14,14 @@
 需要 Node 18+；课程代码需要 Python 3.12 和 [uv](https://docs.astral.sh/uv/)。
 
 ```bash
-cd web
-SERVE_STATIC=1 PORT=3905 node server.js
+npm run dev
 # 打开 http://localhost:3905/
 ```
 
-进度默认保存在浏览器 localStorage；在"设置"页填写同步口令后，会保存到 `server.js` 所在服务器，多设备共享。
+进度默认保存在浏览器 localStorage；在"设置"页填写同步口令后，会保存到 `server.js` 所在服务器，多设备共享：
+
+- 每份进度有版本号。旧设备上传时服务器返回 409，网页把两边合并（完成的天、答题、复习卡、算法、投递等取并集，删除的记录不会被带回来）后再上传，不会互相覆盖。合并规则在 `web/state.js`。
+- 服务器每天第一次覆盖前在 `DATA_DIR/snapshots/` 留一份快照，每个口令保留 7 份。恢复：把快照复制回 `DATA_DIR/<口令哈希>.json`。
 
 ## 在 VS Code 里练（推荐）
 
@@ -79,12 +81,16 @@ node practice/day.js 25 check     # 运行你的代码，和课程真实输出�
 ## 开发
 
 - 课程：放在 `web/data/days/wXX.js`（XX 是该文件最后一周，每个文件两周），网页打开某天时才按需下载。生成规范见 `web/data/days/SPEC.md`。
-- 其他数据：`data/plan.js` 365 天总表，`data/project.js` 项目里程碑，`data/algo.js` Hot 100，`data/interview.js` 面试提示词；`server.js` 是同步接口。
-- 改了课程后：`node scripts/build-index.js` 重建索引。
+- 其他数据：`data/plan.js` 365 天总表，`data/project.js` 项目里程碑，`data/algo.js` Hot 100，`data/interview.js` 面试提示词，`data/visuals.js` 今天页和计划页的大图（计划页大图由 plan / project 数据生成）；`server.js` 是同步接口，`state.js` 是进度结构和多设备合并。
+- 改了课程后：`npm run build:index` 重建索引（索引里带每个课程文件的内容哈希，浏览器按哈希长期缓存）。
 - 检查：
-  - `node tests/validate-days.js`：校验 365 天结构，并实际运行所有标记为已验证的代码（Python 代码用 uv 安装固定版本依赖，约 1 分钟）；加 `--no-run` 只查结构。
-  - `node tests/audit-content.js`：HTML 标签闭合、答案位置、AI 腔用词。
-  - `node --test tests/*.test.js`：数据一致性和服务端接口。
+  - `npm run check`：结构校验 + 全部测试 + 内容审计（提交前跑这个，约 10 秒）。
+  - `npm run validate`：校验 365 天结构，并实际运行所有标记为已验证的代码（Python 代码用 uv 安装固定版本依赖，约 1 分钟）。
+  - `npm test`：数据一致性、多设备合并、服务端接口、发布包、部署脚本、练习命令。
   - `node scripts/exam.js make` / `grade`：把课程生成闭卷考卷给模拟学员作答，再评分。
-- 部署：先 `cp deploy.env.example deploy.env` 填写服务器信息，再 `bash deploy.sh`。会先自动跑索引、结构校验、测试和审计，任何一项失败都不部署。
+- 部署：先 `cp deploy.env.example deploy.env` 填写服务器信息，再 `npm run deploy`：
+  - 先跑索引、结构校验、测试和审计，任何一项失败都不部署。
+  - `scripts/release.js` 出发布包：首页引用的资源加 `?v=<内容哈希>`，Nginx 对带版本号的资源长期缓存、首页每次回源；统一加 CSP 等安全响应头（`web/security-headers.json`，本地开发服务器用同一份）；只放行首页和 js / css。
+  - 只上传和服务器不同的文件；服务器按 sha256 清单逐个校验完整版本后才切换，Nginx 配置测试不过不切换，切换后健康检查失败自动回滚。服务器端脚本在 `scripts/remote/`，`tests/deploy.test.js` 用假的 nginx / pm2 在本地跑过。
+  - `npm run rollback`：线上和上一个版本互换，再执行一次换回来。
 - `dashboard.html` 和 `chapters/` 是第一版 Java 路线的内容，保留作参考。

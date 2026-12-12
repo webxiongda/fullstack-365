@@ -4,7 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0f1117">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="前端 / 全栈工程师转 AI Agent 开发的 365 天学习站：每天 1 小时课、可运行代码、间隔复习、项目里程碑和模拟面试。">
 <title>Fullstack 365 · AI 全栈到 AI Agent 开发</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%236c8cff'/%3E%3Ctext x='32' y='42' font-family='Arial,sans-serif' font-size='25' font-weight='700' text-anchor='middle' fill='white'%3E365%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -27,7 +30,7 @@
   </div>
 </header>
 <main class="wrap" id="app"></main>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="data/plan.js"></script>
 <script src="data/project.js"></script>
 <script src="data/days.js"></script>
@@ -36,6 +39,7 @@
 <script src="data/algo.js"></script>
 <script src="data/interview.js"></script>
 <script src="data/days/index.js"></script>
+<script src="state.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -85,3 +85,25 @@ test('按需加载索引和课程文件一致，回忆卡相同', () => {
   assert.deepStrictEqual([...covered].sort((a, b) => a - b), Object.keys(DAYS).map(Number).sort((a, b) => a - b), '索引覆盖范围和课程不一致，请运行 node scripts/build-index.js');
   for (const n of covered) assert.deepStrictEqual(DAY_INDEX.recall[n], DAYS[n].recall, `第 ${n} 天回忆卡和索引不一致，请运行 node scripts/build-index.js`);
 });
+
+test('索引里的内容哈希和课程文件一致（浏览器按哈希长期缓存，哈希旧了用户会看到旧课程）', () => {
+  const crypto = require('node:crypto');
+  for (const [f, , , hash] of DAY_INDEX.files) {
+    const real = crypto.createHash('sha256').update(fs.readFileSync(path.join(DAY_DIR, f + '.js'))).digest('hex').slice(0, 10);
+    assert.strictEqual(hash, real, `${f}.js 改过但索引没更新，请运行 node scripts/build-index.js`);
+  }
+});
+
+test('今天页和计划页的大图存在，只用 app.css 里定义过的类名', () => {
+  const css = fs.readFileSync(path.join(__dirname, '../web/app.css'), 'utf8');
+  const classes = new Set((css.match(/\.[a-zA-Z][\w-]*/g) || []).map(s => s.slice(1)));
+  for (const k of ['hour', 'plan']) {
+    const h = VISUALS[k];
+    assert.ok(typeof h === 'string' && h.length > 200, `缺少大图 VISUALS.${k}`);
+    assert.strictEqual((h.match(/<div\b/g) || []).length, (h.match(/<\/div>/g) || []).length, `大图 ${k} 的 div 不平衡`);
+    const used = [...new Set((h.match(/class="([^"]+)"/g) || []).flatMap(m => m.slice(7, -1).split(/\s+/)))];
+    assert.deepStrictEqual(used.filter(c => !classes.has(c)), [], `大图 ${k} 用了未定义的类名`);
+  }
+  for (const p of PLAN.PHASES) assert.ok(VISUALS.plan.includes(p.name), '计划大图缺少阶段 ' + p.name);
+  for (const s of PROJECT.STAGES) assert.ok(VISUALS.plan.includes(s.name), '计划大图缺少项目阶段 ' + s.name);
+});

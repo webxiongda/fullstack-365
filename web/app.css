@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0f1117; --panel: #171a23; --panel2: #1e2230; --line: #2a2f40;
   --text: #e6e8ef; --sub: #8b91a5; --accent: #6c8cff; --green: #3ecf8e;
   --yellow: #f5b94a; --red: #ff6b6b; --purple: #b18cff;
@@ -33,6 +34,9 @@ li { margin: 4px 0; }
 .logo b { color: var(--accent); }
 nav { display: flex; gap: 4px; overflow-x: auto; flex: 1; scrollbar-width: none; }
 nav::-webkit-scrollbar { display: none; }
+nav.fade-r { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 32px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 32px), transparent); }
+nav.fade-l { -webkit-mask-image: linear-gradient(90deg, transparent, #000 32px); mask-image: linear-gradient(90deg, transparent, #000 32px); }
+nav.fade-l.fade-r { -webkit-mask-image: linear-gradient(90deg, transparent, #000 32px, #000 calc(100% - 32px), transparent); mask-image: linear-gradient(90deg, transparent, #000 32px, #000 calc(100% - 32px), transparent); }
 nav a { color: var(--sub); padding: 6px 10px; border-radius: 6px; white-space: nowrap; font-size: 14px; }
 nav a.on { color: var(--text); background: var(--panel2); }
 .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; }
@@ -55,6 +59,9 @@ button:hover, .btn:hover { border-color: var(--accent); }
 button.primary, .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button.green { background: var(--green); border-color: var(--green); color: #0b0d13; }
 button:disabled { opacity: .45; cursor: not-allowed; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input:focus-visible, textarea:focus-visible, select:focus-visible { outline: none; border-color: var(--accent); }
+.explain:focus { outline: none; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 4px; background: var(--panel2); color: var(--sub); }
 .tag.learn { color: var(--accent); background: #6c8cff1f; }
@@ -92,6 +99,7 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); }
   display: block; }
 .cell:hover { border-color: var(--accent); }
 .cell .dn { font-weight: 600; color: var(--text); }
+.cell.learn { background: #6c8cff14; }
 .cell.practice { background: #f5b94a14; } .cell.review { background: #3ecf8e12; }
 .cell.done { border-color: var(--green); }
 .cell.done .dn::after { content: " ✓"; color: var(--green); }
@@ -356,7 +364,7 @@ details.ag summary { cursor: pointer; display: flex; gap: 12px; align-items: bas
 .arow .rbs .rb { font-size: 12px; padding: 3px 8px; }
 
 /* 项目 */
-.stgs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 14px; }
+.stgs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 14px; }
 .stg { border: 2px solid var(--c); border-radius: 12px; padding: 12px; background: color-mix(in srgb, var(--c) 8%, transparent); }
 .stg b { display: block; color: var(--c); } .stg > i { font-style: normal; font-size: 13px; }
 details.mile { border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px; background: var(--panel2); }

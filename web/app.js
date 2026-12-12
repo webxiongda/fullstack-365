@@ -3,14 +3,16 @@
   const DAYS = window.DAYS, METHOD = window.METHOD, VIS = window.VISUALS || {};
   const ALGO = window.ALGO, PROJ = window.PROJECT, IV = window.INTERVIEW;
   const IDX = window.DAY_INDEX || { files: [], recall: {} };
+  const FS = window.FS365_STATE;   // web/state.js：空状态、类型修正、多设备合并
 
-  // 课程按需加载：打开某天时才下载对应的 wXX.js
+  // 课程按需加载：打开某天时才下载对应的 wXX.js；索引里带内容哈希，文件一变地址就变，浏览器可以长期缓存
   const fileFor = n => (IDX.files.find(([, a, b]) => n >= a && n <= b) || [])[0];
+  const hashOf = f => (IDX.files.find(x => x[0] === f) || [])[3];
   const loading = {};
   function loadFile(f) {
     if (!loading[f]) loading[f] = new Promise((ok, fail) => {
       const s = document.createElement('script');
-      s.src = `data/days/${f}.js`;
+      s.src = `data/days/${f}.js` + (hashOf(f) ? '?v=' + hashOf(f) : '');
       s.onload = ok;
       s.onerror = () => { delete loading[f]; s.remove(); fail(new Error('load ' + f)); };
       document.head.appendChild(s);
@@ -75,7 +77,6 @@
   }
 
   // ---------- 状态 ----------
-  const blank = () => ({ done: {}, quiz: {}, wrongCards: {}, reviewLog: [], quizOk: {}, notes: {}, cards: {}, custom: {}, checkins: [], algo: {}, proj: {}, projDesc: '', iv: [], ivCur: null, jobs: [], updatedAt: 0 });
   // 2026-12-12 路线从 Java 改为 Python + Agent：旧的课程、项目进度归档到 state.archive，不串到新课程；算法、求职、面试记录保留
   const ROUTE = 'agent-v2';
   function migrate(s) {
@@ -92,11 +93,12 @@
     s.route = ROUTE; if (old) s.updatedAt = Date.now();  // 有旧数据才算一次修改，空状态不覆盖服务器
     return s;
   }
-  const load = x => migrate(Object.assign(blank(), x));
+  const load = x => migrate(FS.normalize(x));
   let state;
   try { state = load(JSON.parse(localStorage.getItem(KEY) || '{}')); } catch { state = load({}); }
-  localStorage.setItem(KEY, JSON.stringify(state));
-  function save() { state.updatedAt = Date.now(); localStorage.setItem(KEY, JSON.stringify(state)); Sync.push(); }
+  const persist = () => localStorage.setItem(KEY, JSON.stringify(state));
+  persist();
+  function save() { state.updatedAt = Date.now(); persist(); Sync.push(); }
   const checkin = () => { if (!state.checkins.includes(today())) state.checkins.push(today()); };
 
   const curDay = () => { for (let n = 1; n <= 365; n++) if (!state.done[n]) return n; return 365; };
@@ -149,34 +151,68 @@
   const ivThisWeek = () => state.iv.filter(x => diff(today(), x.at.slice(0, 10)) < 7).length;
 
   // ---------- 同步 ----------
+  // 服务器给每份进度一个版本号 rev。上传时带上本机最后见过的 rev：别的设备先改过（409）就把两边合并后再传，
+  // 旧设备不会覆盖新进度。dirty = 本机有还没传上去的修改（存在 localStorage，关掉页面也不丢）。
+  const SYNC_ERR = { 400: '数据格式不对，请刷新页面后重试', 413: '进度超过 2MB，请先在设置页导出备份', 429: '请求太频繁，稍后会自动重试', 507: '服务器上的同步口令已满' };
   const Sync = {
-    cfg() { try { return JSON.parse(localStorage.getItem(CFG) || 'null'); } catch { return null; } },
+    seq: 0, last: 0, q: Promise.resolve(),
+    cfg() { try { const c = JSON.parse(localStorage.getItem(CFG) || 'null'); return c && typeof c.key === 'string' ? c : null; } catch { return null; } },
+    set(patch) { const c = this.cfg(); if (c) localStorage.setItem(CFG, JSON.stringify({ ...c, ...patch })); },
     dot(cls, title) { const d = $('#syncDot'); d.className = 'sync-dot ' + cls; d.title = title; },
+    ok() { this.dot('ok', '已同步 ' + new Date().toLocaleTimeString()); },
+    fail(e) { this.dot('err', '同步失败：' + e.message); },
     async req(method, body) {
-      const c = this.cfg(); if (!c) throw new Error('未配置');
+      const c = this.cfg(); if (!c) throw new Error('未开启同步');
       const r = await fetch('api/state', { method, headers: { 'Content-Type': 'application/json', 'X-Sync-Key': c.key }, body: body && JSON.stringify(body) });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.json();
+      if (!r.ok && r.status !== 409) throw new Error(SYNC_ERR[r.status] || 'HTTP ' + r.status);
+      return { status: r.status, data: await r.json() };
     },
-    async pull() {
-      if (!this.cfg()) return this.dot('', '未开启同步');
-      if (Chat.busy) return;
-      this.dot('ing', '同步中');
-      try {
-        const { state: remote } = await this.req('GET');
-        if (remote && remote.updatedAt > state.updatedAt) {
-          state = load(remote); localStorage.setItem(KEY, JSON.stringify(state)); route(true);
-        } else if (state.updatedAt > (remote?.updatedAt || 0)) await this.req('PUT', { state });
-        this.dot('ok', '已同步 ' + new Date().toLocaleTimeString());
-      } catch (e) { this.dot('err', '同步失败：' + e.message); }
+    // 同步操作排队执行，拉取和上传不会同时进行
+    run(fn) { const p = this.q.then(fn); this.q = p.catch(() => {}); return p; },
+    // 收下服务器的进度：本机没有未上传的修改就直接用，有就合并（合并结果要再传上去）；内容变了才重绘页面
+    absorb(remote) {
+      if (!remote) return;
+      const c = this.cfg(), mergeIt = !!c.dirty || c.rev === undefined;   // 旧版本的同步配置没有 rev，按"有未上传修改"处理
+      const before = JSON.stringify(state);
+      state = mergeIt ? FS.merge(state, load(remote)) : load(remote);
+      if (mergeIt) this.set({ dirty: true });
+      if (JSON.stringify(state) !== before) { persist(); route(true); }
     },
+    async put() {
+      for (let i = 0; i < 4; i++) {
+        const seq = this.seq;
+        const { status, data } = await this.req('PUT', { state, rev: this.cfg().rev || 0 });
+        if (status === 200) { this.set({ rev: data.rev, ...(seq === this.seq ? { dirty: false } : {}) }); return; }
+        this.absorb(data.state); this.set({ rev: data.rev });      // 409：别的设备先改过，合并后用新版本号重试
+      }
+      throw new Error('冲突重试次数过多，稍后再试');
+    },
+    // 拉取：页面打开、切回前台、窗口获得焦点、网络恢复时调用；3 秒内不重复拉。返回是否成功
+    pull(force) {
+      if (!this.cfg()) { this.dot('', '未开启同步'); return Promise.resolve(false); }
+      if (!force && Date.now() - this.last < 3000) return Promise.resolve(true);
+      this.last = Date.now();
+      return this.run(async () => {
+        if (Chat.busy) return true;
+        this.dot('ing', '同步中');
+        try {
+          const { data } = await this.req('GET');
+          const c = this.cfg();
+          if (data.rev !== c.rev) {
+            if (data.state) this.absorb(data.state);
+            this.set({ rev: data.rev, ...(data.state ? {} : { dirty: !FS.isBlank(state) }) });   // 服务器上没有：把本机进度传上去
+          }
+          if (this.cfg().dirty) await this.put();
+          this.ok(); return true;
+        } catch (e) { this.fail(e); return false; }
+      });
+    },
+    // 本机有修改：标记 dirty，800ms 内的连续修改合成一次上传
     push() {
       if (!this.cfg()) return;
-      clearTimeout(this.t); this.dot('ing', '待同步');
-      this.t = setTimeout(async () => {
-        try { await this.req('PUT', { state }); this.dot('ok', '已同步 ' + new Date().toLocaleTimeString()); }
-        catch (e) { this.dot('err', '同步失败：' + e.message); }
-      }, 800);
+      this.seq++; this.set({ dirty: true }); this.dot('ing', '待同步');
+      clearTimeout(this.t);
+      this.t = setTimeout(() => this.run(async () => { try { await this.put(); this.ok(); } catch (e) { this.fail(e); } }), 800);
     },
   };
 
@@ -366,6 +402,11 @@
   };
 
   // ===== 某一天 =====
+  // 一道猜输出题。选项按固定种子打乱；答题后只替换这一块（见 views.day.bind）
+  const quizItem = (n, q, i, a) => `<div class="q"><b>${i + 1}.</b><pre>${esc(q.code)}</pre><div class="opts">${perm(n, i, q.opts.length).map(j => {
+    const cls = a === undefined ? '' : j === q.ans ? 'right' : j === a ? 'wrong' : '';
+    return `<button class="opt ${cls}" data-q="${i}" data-o="${j}" ${a !== undefined ? 'disabled' : ''}>${esc(q.opts[j])}</button>`;
+  }).join('')}</div>${a !== undefined ? `<div class="explain" tabindex="-1">${a === q.ans ? '✓ 正确。' : '✗ 错了。'}${esc(q.explain)}</div>` : ''}</div>`;
   views.day = {
     html(arg) {
       const n = Math.min(365, Math.max(1, parseInt(arg, 10) || curDay()));
@@ -379,28 +420,22 @@
       let body = '';
       if (L) {
         const qs = state.quiz[n] || {};
-        const quiz = (L.quiz || []).map((q, i) => {
-          const a = qs[i];
-          return `<div class="q"><b>${i + 1}.</b><pre>${esc(q.code)}</pre><div class="opts">${perm(n, i, q.opts.length).map(j => { const o = q.opts[j];
-            const cls = a === undefined ? '' : j === q.ans ? 'right' : j === a ? 'wrong' : '';
-            return `<button class="opt ${cls}" data-q="${i}" data-o="${j}" ${a !== undefined ? 'disabled' : ''}>${esc(o)}</button>`;
-          }).join('')}</div>${a !== undefined ? `<div class="explain">${a === q.ans ? '✓ 正确。' : '✗ 错了。'}${esc(q.explain)}</div>` : ''}</div>`;
-        }).join('');
+        const quiz = (L.quiz || []).map((q, i) => quizItem(n, q, i, qs[i])).join('');
         const code = L.code ? `<div class="card"><h3>③ 代码 Demo · ${esc(L.code.file)}（先看懂，再去 VS Code 自己敲）</h3>
-          ${L.hideCode ? `<div class="out hide" id="codeBox"><pre><code>${esc(L.code.src)}</code></pre><div class="reveal"><button id="revealCode">先自己写 20 分钟，写不出来再看参考代码</button></div></div>` : `<pre><code>${esc(L.code.src)}</code></pre>`}
+          ${L.hideCode ? `<div class="out hide" id="codeBox" data-keep="code"><pre><code>${esc(L.code.src)}</code></pre><div class="reveal"><button id="revealCode">先自己写 20 分钟，写不出来再看参考代码</button></div></div>` : `<pre><code>${esc(L.code.src)}</code></pre>`}
           <div class="sub">运行：</div><pre>${esc(L.code.run)}</pre>
           ${L.code.verified === false ? `<div class="vwarn">⚠️ 这段代码需要：${esc(L.code.env || '额外环境')}。下面是<b>预期输出</b>，请自己运行确认。</div>` : '<div class="vok">✅ 已在 Python 3.12 / Node 实际运行，下面是真实输出</div>'}
           <div class="vsc"><b>💻 在 VS Code 里敲一遍</b>（在仓库根目录的终端里运行）
             <div class="row"><code>node practice/day.js ${n}</code><span class="sub">建好练习文件并打开 VS Code</span><button data-copy="node practice/day.js ${n}">复制</button></div>
             <div class="row"><code>node practice/day.js ${n} check</code><span class="sub">运行你的代码，和真实输出逐行比对</span><button data-copy="node practice/day.js ${n} check">复制</button></div>
-            <details><summary class="sub">第一次用？</summary><pre>git clone https://github.com/webxiongda/fullstack-365.git
+            <details data-keep="vsc"><summary class="sub">第一次用？</summary><pre>git clone https://github.com/webxiongda/fullstack-365.git
 cd fullstack-365/practice &amp;&amp; uv sync   # 装好和课程同版本的库，VS Code 补全用
 cd ..                                # 之后的命令都在仓库根目录运行</pre>
             <div class="sub">练习代码放在 practice/my/，不进 Git。check 通过后才能看 <code>node practice/day.js ${n} answer</code> 参考答案。</div></details></div>
           <div class="sub">先猜输出，再点开：</div>
-          <div class="out hide" id="outBox"><pre>${esc(L.code.output)}</pre><div class="reveal"><button id="revealOut">我猜好了，看真实输出</button></div></div></div>` : '';
+          <div class="out hide" id="outBox" data-keep="out"><pre>${esc(L.code.output)}</pre><div class="reveal"><button id="revealOut">我猜好了，看真实输出</button></div></div></div>` : '';
         body = `${VIS[n] ? `<div class="card"><h3>① 一张图看懂（先看这里）</h3><div class="vis">${VIS[n]}</div></div>` : ''}
-          <div class="card"><details class="detail" ${VIS[n] ? '' : 'open'}><summary>② 详细讲解（看懂大图后再展开）</summary><div class="section">${L.theory}</div></details></div>
+          <div class="card"><details class="detail" data-keep="theory" ${VIS[n] ? '' : 'open'}><summary>② 详细讲解（看懂大图后再展开）</summary><div class="section">${L.theory}</div></details></div>
           ${code}
           <div class="card"><h3>④ 猜输出（检索练习）</h3>${quiz}</div>
           <div class="card"><h3>⑤ 动手任务</h3><div>${L.task}</div>${d.type === 'project' ? `<p><a class="btn" href="#/project/${d.week}">去项目页提交 M${d.week} →</a></p>` : ''}${d.type === 'review' ? `<p><a class="btn" href="#/interview">去做模拟面试 →</a></p>` : ''}</div>
@@ -437,7 +472,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
       return `<div class="card ${done ? 'done-box' : ''}"><h3>⑦ 闭卷总结（不看上面内容）</h3>
         <textarea id="note" placeholder="${ph}">${esc(state.notes[n] || '')}</textarea>
         <div class="row" style="margin-top:10px">${done ? `<button id="undo">撤销完成</button><span class="sub">完成于 ${state.done[n]}</span>`
-          : `<button class="green" id="finish">完成第 ${n} 天</button><span class="sub">${qTotal ? `猜输出 ${qDone}/${qTotal} · ` : ''}总结至少 20 字</span>`}</div>
+          : `<button class="green" id="finish">完成第 ${n} 天</button><span class="sub">${qTotal ? `猜输出 <span id="qDone">${qDone}</span>/${qTotal} · ` : ''}总结至少 20 字</span>`}</div>
         ${L && L.recall ? `<div class="sub" style="margin-top:10px">完成后，这 ${L.recall.length} 张回忆卡会按 1 / 3 / 7 / 14 / 30 / 60 天间隔出现在"复习"里。</div>` : ''}</div>`;
     },
     bind(arg) {
@@ -456,7 +491,14 @@ cd ..                                # 之后的命令都在仓库根目录运�
           state.wrongCards[`${n}:${i}`] = id;
           toast('答错了，这道题已加入复习卡，明天再考你一次');
         }
-        save(); route(true);
+        save();
+        // 只替换这一道题：整页重绘会收起"详细讲解"、重新模糊已揭晓的输出，页面还会跳走
+        const box = b.closest('.q'), top = box.getBoundingClientRect().top, tmp = document.createElement('div');
+        tmp.innerHTML = quizItem(n, q, i, state.quiz[n][i]);
+        const fresh = tmp.firstElementChild; box.replaceWith(fresh);
+        window.scrollBy(0, fresh.getBoundingClientRect().top - top);       // 抵消浏览器滚动锚定带来的偏移，题目停在原位
+        fresh.querySelector('.explain').focus({ preventScroll: true });   // 读屏软件能读到对错和解析
+        const qd = $('#qDone'); if (qd) qd.textContent = Object.keys(state.quiz[n]).length;
       }));
       const ro = $('#revealOut'); if (ro) ro.onclick = () => $('#outBox').classList.remove('hide');
       const rc = $('#revealCode'); if (rc) rc.onclick = () => $('#codeBox').classList.remove('hide');
@@ -547,7 +589,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
       ${PROJ.STAGES.map(s => `<div class="phase-head"><h2 style="color:${s.color}">${esc(s.name)}</h2><span class="sub">${esc(s.desc)}</span></div><div class="card">
         ${PROJ.M.slice(s.weeks[0] - 1, s.weeks[1]).map((m, i) => {
           const w = s.weeks[0] + i, ps = projOf(w), link = safeUrl(ps.link);
-          return `<details class="mile ${ps.status}" id="m${w}" ${w === open ? 'open' : ''} data-w="${w}"><summary>
+          return `<details class="mile ${ps.status}" id="m${w}" ${w === open ? 'open' : ''} data-w="${w}" data-keep="m${w}"><summary>
             <span class="mw">M${w}</span><b>${esc(m.t)}</b><span class="sub">${esc(m.s)}</span><span class="chip ${ps.status === 'done' ? 'ok' : ''}">${{ todo: '未开始', doing: '进行中', done: '✓ 已完成' }[ps.status]}</span>${w === cur ? '<span class="chip cur">当前</span>' : ''}</summary>
             <div class="mile-b">
               <p><b>交付物：</b>${esc(m.g)}</p>
@@ -614,7 +656,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
             <button id="mSave" style="margin-top:8px">保存记录</button></div>`}</div>`}
       <div class="card"><h3>面试记录 · 共 ${state.iv.length} 轮${ivAvg() !== null ? ` · 近 5 轮均分 ${ivAvg()}` : ''}</h3>
         ${scores.length ? `<div class="sbars">${scores.map(s => `<div class="sb" title="${s.at.slice(0, 10)} ${tName(s.type)}"><i style="height:${s.score}%;background:${s.score >= 80 ? 'var(--green)' : s.score >= 60 ? 'var(--yellow)' : 'var(--red)'}"></i><span>${s.score}</span></div>`).join('')}</div>` : '<p class="sub">还没有记录。</p>'}
-        ${hist.map(h => `<details class="ivh"><summary><b>${h.at.slice(0, 10)}</b> ${tName(h.type)} · ${rName(h.round)} · ${esc(h.company || '')}<span class="chip" style="--c:${h.score >= 80 ? 'var(--green)' : h.score >= 60 ? 'var(--yellow)' : 'var(--red)'}">${h.score ?? '—'} 分</span>${h.verdict ? `<span class="sub">${esc(h.verdict)}</span>` : ''}</summary>
+        ${hist.map(h => `<details class="ivh" data-keep="iv-${esc(h.id)}"><summary><b>${h.at.slice(0, 10)}</b> ${tName(h.type)} · ${rName(h.round)} · ${esc(h.company || '')}<span class="chip" style="--c:${h.score >= 80 ? 'var(--green)' : h.score >= 60 ? 'var(--yellow)' : 'var(--red)'}">${h.score ?? '—'} 分</span>${h.verdict ? `<span class="sub">${esc(h.verdict)}</span>` : ''}</summary>
           <div class="md">${md(h.report || '')}</div>
           <div class="row"><button class="ivCards" data-id="${h.id}" ${h.carded ? 'disabled' : ''}>${h.carded ? '薄弱点已加入复习卡' : '把"需要复习的知识点"加入复习卡'}</button><button class="ivDel" data-id="${h.id}">删除</button></div></details>`).join('')}</div>`;
     },
@@ -662,7 +704,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
         items.forEach(([q, a]) => addCard(q, a, '模拟面试 ' + h.at.slice(0, 10)));
         h.carded = true; save(); toast(`已加入 ${items.length} 张复习卡`); route(true);
       }));
-      $$('.ivDel').forEach(b => (b.onclick = () => { if (!confirm('删除这条面试记录？')) return; state.iv = state.iv.filter(x => x.id !== b.dataset.id); save(); route(true); }));
+      $$('.ivDel').forEach(b => (b.onclick = () => { if (!confirm('删除这条面试记录？')) return; state.iv = state.iv.filter(x => x.id !== b.dataset.id); state.deleted[b.dataset.id] = today(); save(); route(true); }));
     },
   };
 
@@ -680,7 +722,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
           <button class="primary" id="jAdd">添加</button></div>
         ${curWeek() < 26 ? '<p class="sub">计划第 26 周先投 2～3 家拿反馈，第 40 周正式投递。现在可以先把小米、金山办公、金山云等目标公司记成"准备中"，每周研究几个岗位要求。</p>' : ''}</div>
       ${S.filter(s => count(s.id)).map(s => `<div class="phase-head"><h2 style="color:${s.color}">${s.name} · ${count(s.id)}</h2></div><div class="card">
-        ${state.jobs.filter(j => j.stage === s.id).map(j => `<details class="job"><summary><b>${esc(j.company)}</b><span>${esc(j.pos || '')}</span><span class="sub">${esc(j.channel)} · ${j.date}</span></summary>
+        ${state.jobs.filter(j => j.stage === s.id).map(j => `<details class="job" data-keep="job-${esc(j.id)}"><summary><b>${esc(j.company)}</b><span>${esc(j.pos || '')}</span><span class="sub">${esc(j.channel)} · ${j.date}</span></summary>
           <div class="row" style="margin:8px 0"><label>阶段 <select class="jStage" data-id="${j.id}">${S.map(x => `<option value="${x.id}" ${x.id === j.stage ? 'selected' : ''}>${x.name}</option>`).join('')}</select></label>
             <button class="jDel" data-id="${j.id}">删除</button></div>
           <textarea class="jNote" data-id="${j.id}" placeholder="面试问了什么、答得怎么样、面试官反馈">${esc(j.note || '')}</textarea>
@@ -696,7 +738,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
       const find = id => state.jobs.find(j => j.id === id);
       $$('.jStage').forEach(s => (s.onchange = () => { find(s.dataset.id).stage = s.value; find(s.dataset.id).date = today(); save(); route(true); }));
       $$('.jNote').forEach(t => (t.oninput = () => { clearTimeout(t.t); t.t = setTimeout(() => { find(t.dataset.id).note = t.value; save(); }, 600); }));
-      $$('.jDel').forEach(b => (b.onclick = () => { const j = find(b.dataset.id); if (!confirm(`删除 ${j.company} 的记录？`)) return; state.jobs = state.jobs.filter(x => x !== j); save(); route(true); }));
+      $$('.jDel').forEach(b => (b.onclick = () => { const j = find(b.dataset.id); if (!confirm(`删除 ${j.company} 的记录？`)) return; state.jobs = state.jobs.filter(x => x !== j); state.deleted[j.id] = today(); save(); route(true); }));
       $$('.jCard').forEach(b => (b.onclick = () => {
         const q = $(`.jQ[data-id="${b.dataset.id}"]`), a = $(`.jA[data-id="${b.dataset.id}"]`);
         if (!q.value.trim() || !a.value.trim()) return toast('题目和答案都要填');
@@ -727,7 +769,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
       const s = $('#show'); if (s) s.onclick = show;
       const grade = ok => () => {
         const c = state.cards[curCard];
-        state.reviewLog.push({ d: today(), ok, box: c.box });
+        state.reviewLog.push({ d: today(), ok, box: c.box, c: curCard });   // c = 卡片 id，多设备合并时用来去重
         if (state.reviewLog.length > 2000) state.reviewLog = state.reviewLog.slice(-2000);
         c.box = ok ? Math.min(c.box + 1, INTERVALS.length - 1) : 0;
         c.due = addDays(today(), ok ? INTERVALS[c.box] : 1);
@@ -831,7 +873,8 @@ cd ..                                # 之后的命令都在仓库根目录运�
         ${c ? `<p>已开启同步。口令：<code>${esc(c.key.slice(0, 2))}${'*'.repeat(Math.max(0, c.key.length - 2))}</code></p>
           <div class="row"><button class="primary" id="syncNow">立即同步</button><button id="syncOff">在本设备关闭同步</button></div>`
         : `<div class="row" style="align-items:stretch"><input type="password" id="syncKey" placeholder="至少 8 位，自己记住" style="flex:1;min-width:220px"><button class="primary" id="syncOn">开启同步</button></div>
-          <p class="sub">第一台设备：设置口令后上传本地进度。其他设备：输入同一口令拉取服务器进度。</p>`}
+          <p class="sub">第一台设备：设置口令后上传本地进度。其他设备：输入同一口令，服务器和本设备的进度会自动合并，不会丢任何一边的记录。</p>`}
+        <p class="sub">多台设备同时改也没关系：上传时发现服务器上有更新，会先合并再上传。服务器每天留一份快照，保留 7 天。</p>
         <p class="sub">当前站点是 HTTP，口令以明文传输，不要使用你在其他地方用过的密码。</p></div>
       ${AI.enabled ? `<div class="card"><h2>站内 AI</h2>
         <p>服务器状态：<span class="chip ok">已开启</span> 模型 <code>${esc(AI.model)}</code></p>
@@ -844,18 +887,23 @@ cd ..                                # 之后的命令都在仓库根目录运�
       if (on) on.onclick = async () => {
         const key = $('#syncKey').value.trim();
         if (key.length < 8) return toast('口令至少 8 位');
-        on.disabled = true; localStorage.setItem(CFG, JSON.stringify({ key }));
+        on.disabled = true; localStorage.setItem(CFG, JSON.stringify({ key, rev: 0, dirty: false }));
         try {
-          const { state: remote } = await Sync.req('GET');
-          if (remote && remote.updatedAt) {
-            if (confirm('服务器上已有这个口令的进度。用服务器进度覆盖本设备？（取消 = 用本设备进度覆盖服务器）')) { state = load(remote); localStorage.setItem(KEY, JSON.stringify(state)); }
-            else { state.updatedAt = Date.now(); await Sync.req('PUT', { state }); }
-          } else { state.updatedAt = state.updatedAt || Date.now(); await Sync.req('PUT', { state }); }
-          Sync.dot('ok', '已同步'); toast('同步已开启'); route();
-        } catch (e) { localStorage.removeItem(CFG); on.disabled = false; Sync.dot('err', e.message); toast('连接服务器失败：' + e.message); }
+          const { data } = await Sync.req('GET');
+          const remote = data.state && !FS.isBlank(data.state) ? data.state : null;
+          let msg = '同步已开启';
+          if (remote && !FS.isBlank(state)) {
+            // 两边都有进度：合并，不覆盖任何一边；点取消什么都不改
+            if (!confirm('服务器上已有这个口令的进度，本设备也有进度。\n确定 = 合并两边的进度（两边的记录都保留）\n取消 = 不开启同步，什么都不改')) { localStorage.removeItem(CFG); on.disabled = false; return; }
+            state = FS.merge(state, load(remote)); persist(); Sync.set({ rev: data.rev, dirty: true }); msg = '同步已开启，已合并服务器上的进度';
+          } else if (remote) { state = load(remote); persist(); Sync.set({ rev: data.rev }); msg = '同步已开启，已拉取服务器上的进度'; }
+          else Sync.set({ rev: data.rev, dirty: !FS.isBlank(state) });
+          await Sync.run(async () => { if (Sync.cfg().dirty) await Sync.put(); });
+          Sync.ok(); toast(msg); route();
+        } catch (e) { localStorage.removeItem(CFG); on.disabled = false; Sync.fail(e); toast('连接服务器失败：' + e.message); }
       };
-      const now = $('#syncNow'); if (now) now.onclick = async () => { await Sync.pull(); toast('同步完成'); };
-      const off = $('#syncOff'); if (off) off.onclick = () => { localStorage.removeItem(CFG); Sync.dot('', '未开启同步'); route(); };
+      const now = $('#syncNow'); if (now) now.onclick = async () => { toast((await Sync.pull(true)) ? '同步完成' : $('#syncDot').title); };
+      const off = $('#syncOff'); if (off) off.onclick = () => { clearTimeout(Sync.t); localStorage.removeItem(CFG); Sync.dot('', '未开启同步'); route(); };
       const as = $('#aiSave');
       if (as) as.onclick = async () => {
         localStorage.setItem(AICFG, JSON.stringify({ code: $('#aiCode').value.trim() }));
@@ -882,6 +930,26 @@ cd ..                                # 之后的命令都在仓库根目录运�
   // ---------- 路由 ----------
   const NAV = { day: 'plan', sync: 'settings' };
   function bindCopy() { $$('[data-copy]').forEach(b => (b.onclick = () => copy(b.dataset.copy))); }
+  // 同一页重绘时（同步拉到新进度、撤销完成等）保留用户展开 / 揭晓过的内容：带 data-keep 的 details 和 .out
+  const keepState = () => Object.fromEntries($$('#app [data-keep]').map(el => [el.dataset.keep, el.tagName === 'DETAILS' ? el.open : !el.classList.contains('hide')]));
+  const restoreKeep = k => $$('#app [data-keep]').forEach(el => {
+    const v = k[el.dataset.keep]; if (v === undefined) return;
+    if (el.tagName === 'DETAILS') el.open = v; else el.classList.toggle('hide', !v);
+  });
+  // 手机上导航放不下：当前页滚到可见位置，两侧还有内容时渐隐提示可以横滑
+  const nav = $('#nav');
+  const navFade = () => { const max = nav.scrollWidth - nav.clientWidth; nav.classList.toggle('fade-l', nav.scrollLeft > 4); nav.classList.toggle('fade-r', nav.scrollLeft < max - 4); };
+  nav.addEventListener('scroll', navFade, { passive: true });
+  window.addEventListener('resize', navFade);
+  function showNav() {
+    const on = nav.querySelector('a.on');
+    if (on && nav.scrollWidth > nav.clientWidth) {
+      const off = on.getBoundingClientRect().left - nav.getBoundingClientRect().left;
+      nav.scrollTo({ left: nav.scrollLeft + off - (nav.clientWidth - on.offsetWidth) / 2, behavior: 'smooth' });
+    }
+    navFade();
+  }
+  let lastHash = null;
   function route(keepScroll) {
     if (Chat.busy && keepScroll === true && document.querySelector('.chat')) return;  // AI 回答中不重绘，避免打断
     const h = (location.hash || '#/today').slice(2).split('/');
@@ -896,18 +964,23 @@ cd ..                                # 之后的命令都在仓库根目录运�
         return;
       }
     }
-    const y = window.scrollY;
+    const y = window.scrollY, same = location.hash === lastHash, kept = same ? keepState() : {};
     document.onkeydown = null;
     $('#app').innerHTML = v.html(arg);
+    if (same) restoreKeep(kept);
+    lastHash = location.hash;
     $$('#nav a').forEach(a => a.classList.toggle('on', a.dataset.r === (NAV[name] || name)));
     const due = dueCards().length; $('#dueBadge').textContent = due || '';
     const ad = algoTodayCount() ? '' : (algoToday().p ? '1' : ''); $('#algoBadge').textContent = ad;
     bindCopy();
     v.bind && v.bind(arg);
     window.scrollTo(0, keepScroll ? y : 0);
+    if (!same) showNav();
   }
   window.addEventListener('hashchange', () => { if (Chat.busy && !confirm('AI 还在回答，离开会中断，确定离开？')) return; Chat.busy = false; route(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) Sync.pull(); });
+  window.addEventListener('focus', () => Sync.pull());          // 桌面上切换窗口不一定触发 visibilitychange
+  window.addEventListener('online', () => Sync.pull(true));
   window.addEventListener('beforeunload', e => { if (Chat.busy) { e.preventDefault(); e.returnValue = ''; } });
   route();
   AI.status().then(() => { if (AI.enabled) route(true); });
