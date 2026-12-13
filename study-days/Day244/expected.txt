@@ -1,0 +1,9 @@
+search: ['calc.py:1:def total(prices, discount):']
+read: 越界路径 ../repo/calc.py
+测试(修改前): failed: test_it
+patch#1: 冲突: calc.py:1
+patch#2: ok
+测试(修改后): passed
+ calc.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+main 未受影响: True

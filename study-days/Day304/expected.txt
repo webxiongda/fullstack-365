@@ -1,0 +1,13 @@
+[正常修复] -> green
+    第 1 轮：改 ['app/users.py']，失败 ['test_delete_requires_admin']
+    第 2 轮：改 ['app/deps.py']，失败 无
+[改测试过关] -> green
+    第 1 轮：拒绝补丁，试图修改 ['tests/test_users.py']
+    第 2 轮：改 ['app/users.py']，失败 ['test_page_size']
+    第 3 轮：改 ['app/users.py']，失败 无
+[原地打转] -> stuck：连续两轮失败相同，提前停并转人工
+    第 1 轮：改 ['app/users.py']，失败 ['test_page_size']
+    第 2 轮：改 ['app/users.py']，失败 ['test_page_size']
+拒绝合并 yokedev/user-crud：需要人类审批令牌
+拒绝合并 yokedev/user-crud：还有 1 条高危 Review 意见未处理
+已合并 yokedev/user-crud，审批人 polarbear

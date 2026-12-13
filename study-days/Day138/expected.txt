@@ -1,0 +1,7 @@
+工具 Schema: get_order {'order_id': {'title': 'Order Id', 'type': 'string'}}
+[model] 调用 [('get_order', {'order_id': 'A100'}), ('get_order', {'order_id': 'A999'})]
+[tools] c1 status=success -> A100 已发货
+[tools] c2 status=error -> 工具报错：订单 A999 不存在。请换个参数或告诉用户。
+[model] 调用 [('refund', {'order_id': 'A100', 'amount': 2990})]
+[tools] c3 status=success -> A100 退款 29.90 元已受理
+[model] 回答: A100 已退款 29.90 元；A999 查无此单，请核对单号。

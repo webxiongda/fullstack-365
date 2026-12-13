@@ -1,0 +1,4 @@
+[正常完成] completed: steps=3 tokens=1900 elapsed=6s partial=2 answer=找到 3 篇相关文档，结论是……
+[步数上限] max_steps: steps=8 tokens=6400 elapsed=16s partial=8 answer=None
+[token 预算] token_budget: steps=3 tokens=2400 elapsed=6s partial=3 answer=None
+[总超时] timeout: steps=5 tokens=3200 elapsed=30s partial=4 answer=None

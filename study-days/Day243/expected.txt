@@ -1,0 +1,17 @@
+main   status: ''
+task-1 status: ' M app.py\n'
+task-2 status: '?? notes.md\n'
+task-1 diff:
+--- a/app.py
++++ b/app.py
+@@ -1 +1 @@
+-TIMEOUT = 30
++TIMEOUT = 60
+同一分支再开 worktree: 拒绝 | already used
+删除有改动的 worktree: 拒绝
+worktree 数: 2
+分支: ['agent/task-1', 'main']
+main..task-1 提交: agent: timeout 60
+ app.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+main 上的 app.py: TIMEOUT = 30

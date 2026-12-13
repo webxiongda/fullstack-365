@@ -1,0 +1,9 @@
+system            你是电商客服 Agent
+user              我的 A1001 和 A1002 到哪了？
+assistant         调用 get_order#call_1
+tool      call_1  {"order_id": "A1001", "status": "已发货", "carrier": "顺丰"}
+assistant         调用 track#call_2, get_order#call_3
+tool      call_2  {"location": "武汉转运中心", "eta": "明天"}
+tool      call_3  {"order_id": "A1002", "status": "已发货", "carrier": "顺丰"}
+assistant         A1001 已到武汉转运中心，预计明天送达；A1002 也已发货。
+模型调用次数: 3 | 每次输入的消息条数: [2, 4, 7]

@@ -1,0 +1,12 @@
+'coder' 8 int
+{'name': 'coder', 'model': 'deepseek-chat', 'max_steps': 8, 'budget_usd': 0.5, 'tools': [{'name': 'search', 'timeout_s': 10.0}]}
+{"name":"coder","max_steps":8,"budgetUsd":0.5,"tools":[{"name":"search"}]}
+5 个错误
+  model | literal_error
+  max_steps | less_than_equal
+  tools.0.name | string_pattern_mismatch
+  tools.0.timeout_s | greater_than
+  foo | extra_forbidden
+Value error, 工具名重复
+int_type
+['name'] {'default': 10.0, 'exclusiveMinimum': 0, 'maximum': 60, 'title': 'Timeout S', 'type': 'number'}

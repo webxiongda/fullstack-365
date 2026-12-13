@@ -1,0 +1,10 @@
+API 返回: {'task_id': 't1', 'status': 'pending'}
+API 返回: {'task_id': 't2', 'status': 'pending'}
+API 返回: {'task_id': 't3', 'status': 'pending'}
+API 返回: {'task_id': 't4', 'status': 'pending'}
+投递后队列长度: 4 t1 状态: pending
+完成顺序: ['t2', 't1', 't4', 't3']
+t1 解析 PDF succeeded by w1
+t2 生成周报 succeeded by w2
+t3 跑 Agent succeeded by w2
+t4 发通知 succeeded by w1

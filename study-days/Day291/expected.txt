@@ -1,0 +1,7 @@
+Q1 5 个 run 逐条查明细: 6 条 SQL；改成 JOIN: 1 条
+Q2 WHERE tenant_id=? AND status=? -> SEARCH runs USING COVERING INDEX idx_runs (tenant_id=? AND status=?)
+   WHERE status=?（跳过最左列）  -> SCAN runs
+   WHERE tenant_id=? ORDER BY created_at -> SEARCH runs USING COVERING INDEX idx_runs (tenant_id=?) | USE TEMP B-TREE FOR ORDER BY
+Q3 先删缓存再写库: 库=v2 缓存=v1 <- 旧值被回填，长期不一致
+   先写库再删缓存: 库=v2 缓存=v2 <- 这种交错下一致
+   先写库再删缓存: 库=v2 缓存=v1 <- 读比"写库+删缓存"还慢才会出现，概率低，靠延迟双删或 TTL 兜底

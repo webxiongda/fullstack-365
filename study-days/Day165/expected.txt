@@ -1,0 +1,6 @@
+错误写法: InvalidUpdateError - At key 'notes': Can receive only one value per step. Use an Annotated key to handle multiple values.
+频道: ['coder: 原型已跑通', 'researcher: 竞品支持断点续跑']
+产物: {'coder': 'checkpoint.py', 'researcher': '调研.md'}
+报告: 综合 2 条消息、2 份产物 -> 建议上线
+A 写: 写入成功，版本 -> 2
+B 写: 冲突：你读到的是版本 1，当前是 2，请重新读取后合并

@@ -1,0 +1,11 @@
+lang {'value': 'Python', 'confidence': 0.63, 'evidence': 3}
+level {'value': 'senior', 'confidence': 1.0, 'evidence': 1}
+style {'value': '先结论后细节', 'confidence': 0.72, 'evidence': 1}
+--- 个性化 system prompt ---
+你是 YokeAgent 助手。
+示例代码默认用 Python。
+用户水平：senior，跳过入门解释。
+回答风格：先结论后细节。
+--- 用户纠正：'还是用 TS 写' ---
+lang -> {'value': 'TypeScript', 'confidence': 0.63, 'evidence': 2}
+示例代码默认用 TypeScript。

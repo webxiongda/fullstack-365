@@ -1,0 +1,18 @@
+金额 300
+  手写: ['classify', 'refund', 'refund']
+  图  : ['classify', 'refund', 'refund']
+金额 5000
+  手写: ['classify', 'review', 'refund', 'refund']
+  图  : ['classify', 'review', 'refund', 'refund']
+图的结构（Mermaid 边，实线=固定边，虚线=条件边）:
+  __start__ --> classify;
+  classify -.-> refund;
+  classify -.-> review;
+  refund -.-> __end__;
+  review --> refund;
+  refund -.-> refund;
+图能逐步观察每个节点的输出（stream_mode='updates'）:
+  classify 更新了 ['trace']
+  review   更新了 ['trace']
+  refund   更新了 ['trace', 'tries']
+  refund   更新了 ['trace', 'tries']

@@ -1,0 +1,11 @@
+总耗时 P50=11240ms  P95=13156ms  最大=13222ms
+  llm_answer.decode  平均  8000ms  占比 69.7%
+  llm_plan.decode    平均  1200ms  占比 10.5%
+  tool               平均  1031ms  占比  9.0%
+  llm_answer.ttft    平均   550ms  占比  4.8%
+  llm_plan.ttft      平均   450ms  占比  3.9%
+  queue              平均   120ms  占比  1.0%
+  retrieval          平均   120ms  占比  1.0%
+最慢 run13 比中位 run1 多 1982ms，主要来自: ('tool', 1982)
+用户看到第一个字 P50=3240ms  P95=5156ms
+假时钟总共走了 229420 ms

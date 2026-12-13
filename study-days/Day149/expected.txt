@@ -1,0 +1,9 @@
+query: 部署又失败了，端口好像被占用
+  semantic: [(0.291, '用户偏好 TypeScript，回答里的代码用 TS 写')]
+  episodic: [(0.476, '12-20 部署 YokeAgent 失败：8000 端口被占用，换 8001 解决')]
+procedural: [(0.382, '部署前先跑 lsof -i 检查端口，再 docker compose up')]
+--- system prompt ---
+[用户事实] 用户偏好 TypeScript，回答里的代码用 TS 写
+[相关经历] 12-20 部署 YokeAgent 失败：8000 端口被占用，换 8001 解决
+[操作规程] 部署前先跑 lsof -i 检查端口，再 docker compose up
+别的用户查不到: []

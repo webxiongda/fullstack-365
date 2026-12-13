@@ -1,0 +1,6 @@
+挂载后 hook 链表: state -> ref -> effect
+setCount(count + 1) 调 3 次 -> 1
+setCount(c => c + 1) 调 3 次 -> 4
+定时器回调：闭包里 count=0，ref.current=4
+Bad 首次渲染 b = B
+Bad 第二次渲染 b = A （顺序错位，读到了第 1 个 Hook 的值）

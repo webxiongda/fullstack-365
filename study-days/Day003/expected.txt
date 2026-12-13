@@ -1,0 +1,12 @@
+['search', 'read'] ['search', 'answer'] ['answer', 'search'] []
+6 5
+None 0
+KeyError: 'shell'
+{'plan': 1, 'search': 2, 'read': 1, 'answer': 1, 'done': 1}
+[4, 6, 4, 6, 6] {'plan': 'PLAN', 'read': 'READ'} ['answer', 'done', 'plan', 'read', 'search']
+['answer', 'read', 'search'] ['done', 'plan']
+int tuple
+已读取
+plan ['search', 'read', 'search', 'answer'] done
+[[9, 0, 0], [9, 0, 0], [9, 0, 0]]
+[[9, 0, 0], [0, 0, 0], [0, 0, 0]]

@@ -1,0 +1,12 @@
+第 1 次运行：
+  执行 search -> 3 篇关于断点续跑的资料
+  执行 write -> 草稿（基于3 篇关于断点续跑的资料）
+  Worker 在执行 send 前崩溃
+换一个 Worker 重放：
+  重放 search -> 3 篇关于断点续跑的资料
+  重放 write -> 草稿（基于3 篇关于断点续跑的资料）
+  执行 send -> 邮件已发
+  完成：邮件已发
+Activity 实际执行次数: {'search': 1, 'write': 1, 'send': 1}
+改了代码后重放旧历史：
+  NonDeterminismError: 第 0 步历史是 Call(activity='search', arg='断点续跑')，代码现在发出 Call(activity='write', arg='断点续跑')

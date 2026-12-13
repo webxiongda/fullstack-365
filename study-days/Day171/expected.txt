@@ -1,0 +1,6 @@
+A 自研 第一次: {'status': 'waiting_approval', 'tool': 'refund'}
+A 自研 存下的状态: {"step": 1, "log": ["订单 1024 已支付 199 元"]}
+A 自研 恢复后: {'status': 'done', 'log': ['订单 1024 已支付 199 元', '订单 1024 已退款']}
+B LangGraph 第一次: {'tool': 'refund'} next = ('approve',)
+B LangGraph 恢复后: ['订单 1024 已支付 199 元', '订单 1024 已退款']
+B LangGraph 历史快照数: 5

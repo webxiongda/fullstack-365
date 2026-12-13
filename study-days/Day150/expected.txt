@@ -1,0 +1,12 @@
+今天天气不错哈哈 -> 跳过：闲聊，没有稳定事实
+我喜欢用TypeScript -> 新增：pref.lang = TypeScript
+我的手机号是13800138000 -> 跳过：含敏感信息
+我在武汉工作 -> 新增：profile.city = 武汉
+我喜欢用TypeScript -> 去重：pref.lang 重要度升到 0.9
+记住周报每周五发 -> 新增：note = 周报每周五发
+我更喜欢用Python -> 覆盖：pref.lang = Python
+60 天后 note score=0.23 pinned=True
+60 天后 pref.lang score=0.20 pinned=False
+60 天后 profile.city score=0.61 pinned=False
+遗忘: ['pref.lang']
+剩下: ['note', 'profile.city']

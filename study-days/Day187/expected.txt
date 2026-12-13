@@ -1,0 +1,5 @@
+当前状态: ({'status': 'succeeded', 'goal': '写周报', 'steps': 3, 'tokens': 2500, 'approver': 'polarBear'}, 7)
+回到 seq=3: ({'status': 'running', 'goal': '写周报', 'steps': 2, 'tokens': 2300}, 3)
+快照与全量重放一致: True
+并发追加冲突：seq=7 已存在，需要重新读取再决定
+按工具的 token 投影: {'search': 800, 'write': 1500, 'send_email': 200}

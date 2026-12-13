@@ -1,0 +1,7 @@
+主模型超时+503: 200 backup | 退避等待: [0.23]
+主模型恢复: 200 primary
+参数错误不切换: 400 primary 400
+全部挂掉: 503 upstream_unavailable
+max_tokens=2000 超配额: 429 quota_exceeded | u1 已用: 2000
+用量记录: ('u1', 'backup', 800, 200) ¥0.0016
+用量记录: ('u1', 'primary', 800, 200) ¥0.0160

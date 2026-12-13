@@ -1,0 +1,8 @@
+[RC] T1 第一次读: 100
+[RC] T1 第二次读: 80
+[RC] T1 更新成功，最终余额: 30
+[RC] 版本链: 30(xmin=101,xmax=None) -> 80(xmin=102,xmax=101) -> 100(xmin=100,xmax=102)
+[RR] T1 第一次读: 100
+[RR] T1 第二次读: 100
+[RR] T1 更新失败: could not serialize access due to concurrent update
+[RR] 版本链: 80(xmin=102,xmax=None) -> 100(xmin=100,xmax=102)

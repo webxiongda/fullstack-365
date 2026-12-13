@@ -1,0 +1,8 @@
+Workflow: LLM 调用 2 次，约 800 token，步骤固定
+Agent   : LLM 调用 4 次，约 3420 token，步骤由模型决定
+Agent 成本是 Workflow 的 4.3 倍
+退款工单分类回复 -> Workflow
+每日日报汇总 -> Workflow
+排查线上告警根因 -> Agent
+自动修改生产配置 -> Agent + 人工审批
+合同字段抽取 + 规则校验 -> Workflow + 局部 LLM 节点

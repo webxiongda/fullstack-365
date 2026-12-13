@@ -1,0 +1,6 @@
+生成的 Schema: {"additionalProperties": false, "description": "工单分诊结果", "properties": {"label": {"enum": ["bug", "feature", "question"], "title": "Label", "type": "string"}, "priority": {"description": "1 最低，5 最高", "maximum": 5, "minimum": 1, "title": "Priority", "type": "integer"}, "summary": {"maxLength": 30, "title": "Summary", "type": "string"}}, "required": ["label", "priority", "summary"], "title": "Triage", "type": "object"}
+tool 参数里的必填字段: ['label', 'priority', 'summary']
+第 1 次: 失败 1 处 -> (root): json_invalid
+第 2 次: 失败 3 处 -> label: literal_error; priority: less_than_equal; confidence: extra_forbidden
+第 3 次: 通过 -> {'label': 'bug', 'priority': 4, 'summary': '登录接口报 500'}
+最终 priority: 4

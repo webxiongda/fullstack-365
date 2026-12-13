@@ -1,0 +1,5 @@
+创建 {'name': 'planner', 'max_steps': 10, 'id': 1}
+详情 {'name': 'planner', 'max_steps': 10, 'id': 1}
+不存在 {'code': 'NOT_FOUND', 'message': 'agent 9 不存在'}
+非法 {'code': 'VALIDATION_ERROR', 'message': 'body.name'}
+测试存储 1 条；真实存储 0 条

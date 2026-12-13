@@ -1,0 +1,7 @@
+完整状态: {'question': '我要退款', 'intent': 'refund', 'answer': '退款 7 天内原路返回', 'steps': 2}
+对外接口: {'answer': '你好，我是 YokeAgent'}
+逐步更新:
+   {'classify': {'intent': 'refund', 'steps': 1}}
+   {'answer': {'answer': '退款 7 天内原路返回', 'steps': 2}}
+原地修改: {'question': 'q', 'answer': '原值', 'steps': 1}
+compile 报错: Found edge ending at unknown node `clasify`

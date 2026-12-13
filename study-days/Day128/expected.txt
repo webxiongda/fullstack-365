@@ -1,0 +1,10 @@
+tool  search_docs  只读=True 危险=None
+tool  delete_doc   只读=None 危险=True
+res   kb://stats  (application/json)
+tmpl  kb://docs/{doc_id}
+prompt summarize 参数=['doc_id']
+---- 使用 ----
+call_tool   -> {'result': ['d1']}
+read d1     -> MCP 用 JSON-RPC 2.0 通信
+read stats  -> {'docs': 2}
+get_prompt  -> user 请用 3 句话总结文档 d2，并标出引用。

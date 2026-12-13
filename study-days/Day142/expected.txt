@@ -1,0 +1,7 @@
+t-yes 暂停，等待审批: drop_table {'table': 'orders_2023'}
+t-yes next = ('approve',)
+t-no 暂停，等待审批: drop_table {'table': 'orders_2023'}
+t-no next = ('approve',)
+t-yes 结果: 已执行 drop_table(orders_2023)
+t-no 结果: 已拒绝：生产表不能删
+approve 节点进入次数: 4

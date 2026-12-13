@@ -1,0 +1,6 @@
+step 1 run    -> exit=1 AssertionError: add(2, 3) 得到 -1
+step 2 read   ->     return a - b
+step 3 edit   -> 编辑成功
+step 4 edit   -> 编辑失败：'a - b' 出现 0 次，必须恰好 1 次
+step 5 run    -> exit=0 测试通过
+第 6 步提交：add 里把减号改成加号，测试通过（共 13 条消息）

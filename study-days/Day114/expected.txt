@@ -1,0 +1,14 @@
+--- 第 1 轮模型输出 ---
+Thought: 需要先知道 YokeAgent 有几个付费租户
+Action: search
+Action Input: {"query": "付费租户数"}
+Observation: 付费租户 12 个，月费 2999 元/租户
+--- 第 2 轮模型输出 ---
+Thought: 有 12 个租户，每个月费 2999 元，算一下月收入
+Action: calc
+Action Input: {"expr": "12 * 2999"}
+Observation: 35988
+--- 第 3 轮模型输出 ---
+Thought: 已经算出来了
+Final Answer: 月收入 35988 元
+答案: 月收入 35988 元

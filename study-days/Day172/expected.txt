@@ -1,0 +1,5 @@
+发现 Agent: invoice-agent 技能: ['issue_invoice']
+第 1 次委托: task-1 input-required
+第 2 次委托: task-2 completed {'invoice_no': 'FP-0001', 'amount': 199}
+查询任务: {'state': 'input-required'}
+未知方法: {'code': -32601, 'message': 'Method not found'}

@@ -1,0 +1,8 @@
+3 空
+42 -1 'timeout'
+[search] 搜索结果：1+2
+[calc] 3
+True False
+dict {'role': 'user', 'content': '你好'}
+['content', 'role'] ['name']
+{'messages': [{'role': 'user', 'content': '你好'}], 'stream': True}

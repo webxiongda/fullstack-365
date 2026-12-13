@@ -1,0 +1,11 @@
+run          4.0s
+  plan         2.0s
+    llm.big      2.0s in=3000 out=400
+  tool.search  0.8s
+  answer       1.2s
+    llm.small    1.2s in=6000 out=800
+成本归因: {'llm.big': 0.0092, 'llm.small': 0.00138} 合计 0.01058
+退款查询: pass@3=1.00 pass^3=1.00
+改配置: pass@3=1.00 pass^3=0.10
+写周报: pass@3=1.00 pass^3=0.40
+成功率 100% -> 75%，退化用例 ['改配置']，门禁 FAIL

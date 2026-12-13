@@ -1,0 +1,6 @@
+串行           耗时 1300ms  结果 ['get_weather:ok', 'get_calendar:ok', 'search_kb:ok']
+并行 limit=3   耗时  600ms  结果 ['get_weather:ok', 'get_calendar:ok', 'search_kb:ok']
+并行 limit=2   耗时  900ms  结果 ['get_weather:ok', 'get_calendar:ok', 'search_kb:ok']
+不推测      耗时 1400ms  实际发起的调用 ['search_kb']
+推测对了     耗时  800ms  实际发起的调用 ['search_kb']
+推测错了     耗时 1400ms  实际发起的调用 ['get_weather', 'search_kb']

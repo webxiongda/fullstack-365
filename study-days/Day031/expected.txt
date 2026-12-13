@@ -1,0 +1,14 @@
+1) 带 token：
+  打开数据库会话
+  处理请求 user=bear session=session-1
+  关闭数据库会话
+  200 {'user': 'bear', 'agents': ['planner', 'coder']}
+2) 不带 token：
+  打开数据库会话
+  关闭数据库会话
+  401 {'detail': '未登录'}
+3) 测试里替换依赖：
+  打开数据库会话
+  处理请求 user=test-user session=session-1
+  关闭数据库会话
+  200 {'user': 'test-user', 'agents': ['fake-agent']}

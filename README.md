@@ -24,9 +24,23 @@ npm run dev
 - 每份进度有版本号。旧设备上传时服务器返回 409，网页把两边合并（完成的天、答题、复习卡、算法、投递等取并集，删除的记录不会被带回来）后再上传，不会互相覆盖。合并规则在 `web/state.js`。
 - 服务器每天第一次覆盖前在 `DATA_DIR/snapshots/` 留一份快照，每个口令保留 7 份。恢复：把快照复制回 `DATA_DIR/<口令哈希>.json`。
 
-## 在 VS Code 里练（推荐）
+## 365 天本地文件夹（每个 Day 自带例子）
 
-网页负责看懂，`practice/` 负责敲会。详见 [practice/README.md](practice/README.md)。
+网页负责看懂，`study-days/` 负责一行一行敲会。365 天每天一个文件夹，里面直接放好讲解、完整例子、空白练习文件和期望输出：
+
+```bash
+node study-days/day.js 25        # 打开 Day025：README + 练习文件
+node study-days/day.js 25 check  # 跑你的代码，和课程真实输出逐行比对
+node study-days/day.js 25 done   # 无代码的复盘日 / 项目日，做完标记完成
+node study-days/day.js next      # 下一个还没完成的日子
+node study-days/day.js status    # 总进度 + 各阶段进度
+```
+
+从 [study-days/README.md](study-days/README.md) 开始；365 天清单在 [study-days/INDEX.md](study-days/INDEX.md)。课程更新后运行 `node scripts/build-study-days.js` 重新生成，不会覆盖已经写过的练习文件。
+
+## 在 VS Code 里练（旧版练习区）
+
+`practice/` 是早期的按天建文件命令，仍然可用。详见 [practice/README.md](practice/README.md)。
 
 ```bash
 cd practice && uv sync && cd ..   # 第一次：装好和课程同版本的库
@@ -84,6 +98,7 @@ node practice/day.js 25 check     # 运行你的代码，和课程真实输出�
 
 - 课程：放在 `web/data/days/wXX.js`（XX 是该文件最后一周，每个文件两周），网页打开某天时才按需下载。生成规范见 `web/data/days/SPEC.md`。
 - 其他数据：`data/plan.js` 365 天总表，`data/project.js` 项目里程碑，`data/algo.js` Hot 100，`data/interview.js` 面试提示词，`data/visuals.js` 今天页和计划页的大图（计划页大图由 plan / project 数据生成）；`server.js` 是同步接口，`state.js` 是进度结构和多设备合并。
+- 365 天本地文件夹：`node scripts/build-study-days.js` 从课程数据生成 `study-days/`（每天 README + example + practice + expected）；`node --test tests/study-days.test.js` 校验结构和 CLI。
 - 改了课程后：`npm run build:index` 重建索引（索引里带每个课程文件的内容哈希，浏览器按哈希长期缓存）。
 - 检查：
   - `npm run check`：结构校验 + 全部测试 + 内容审计（提交前跑这个，约 10 秒）。

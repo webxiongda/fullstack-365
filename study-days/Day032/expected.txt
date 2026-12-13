@@ -1,0 +1,28 @@
+GET /agents/1
+  → 进入 request_id /agents/1
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 200
+  200 {'id': 1} req-001
+GET /agents/404
+  → 进入 request_id /agents/404
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 404
+  404 {'code': 'AGENT_NOT_FOUND', 'message': 'agent 不存在'} req-001
+GET /agents/abc
+  → 进入 request_id /agents/abc
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 422
+  422 {'code': 'VALIDATION_ERROR', 'message': 'path.agent_id: int_parsing'} req-001
+GET /nope
+  → 进入 request_id /nope
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 404
+  404 {'code': 'HTTP_404', 'message': 'Not Found'} req-001
+GET /agents/500
+  → 进入 request_id /agents/500
+    → 进入 inner
+  500 {'code': 'INTERNAL_ERROR', 'message': '服务器内部错误'} None

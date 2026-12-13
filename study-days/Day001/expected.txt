@@ -1,0 +1,7 @@
+Python 版本够新吗？ True
+两边解析出来都是： dict dict
+名字      yoke-agent           | yoke-agent
+运行时    >=3.12               | node >=24
+依赖      httpx>=0.29          | httpx ^0.29
+命令入口  yoke_agent.cli:main  | ./dist/cli.js
+开发依赖  2 个                 | 2 个

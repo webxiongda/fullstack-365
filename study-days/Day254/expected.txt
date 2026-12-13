@@ -1,0 +1,4 @@
+重复提交返回同一个 run: True | 队列: ['run-1', 'run-2']
+run-1 waiting | run-2 succeeded
+run-1 succeeded ['pending->running', 'step:plan', 'step:search', 'running->waiting', 'approved', 'waiting->running', 'step:send_mail', 'running->succeeded']
+拒绝: run-2: 非法流转 succeeded -> running

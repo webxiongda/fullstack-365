@@ -1,0 +1,11 @@
+== 1. 单个工具超时 ==
+search 超时，标记 timeout，Agent 继续下一步
+['search 被取消', 'search 释放连接']
+== 2. TaskGroup：一个失败，兄弟任务一起取消 ==
+捕获： ['lint 参数错误']
+['read_file 完成', 'read_file 释放连接', 'lint 释放连接', 'run_tests 被取消', 'run_tests 释放连接']
+== 3. 用户点停止：取消整个 run ==
+run 状态：cancelled = True
+['deploy 被取消', 'deploy 释放连接']
+== 4. 反例：吞掉 CancelledError ==
+结果： 吞掉了取消 | cancelled = False

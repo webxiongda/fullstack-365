@@ -1,0 +1,9 @@
+ok coder steps=10
+ok coder steps=30
+max_steps: greater_than_equal
+budget_usd: greater_than
+model: literal_error
+tools.0.name: string_pattern_mismatch
+temperature: extra_forbidden
+<root>: value_error
+pytest: 9 passed

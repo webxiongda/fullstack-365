@@ -9,6 +9,9 @@
     "check": "node tests/validate-days.js --no-run && node --test tests/*.test.js && node tests/audit-content.js",
     "validate": "node tests/validate-days.js",
     "build:index": "node scripts/build-index.js",
+    "build:study": "node scripts/build-study-days.js",
+    "study": "node study-days/day.js",
+    "check:study": "node scripts/build-study-days.js --check",
     "deploy": "bash deploy.sh",
     "rollback": "bash deploy.sh --rollback"
   }

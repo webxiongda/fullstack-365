@@ -1,0 +1,6 @@
+3 次读取: {'hit': 2, 'miss': 1} TTL: 300
+301 秒后 TTL: -2
+过期后再读: {'hit': 2, 'miss': 2}
+Hash: {'status': 'running', 'step': '3'}
+List 队列先进先出: task1 task2
+ZSet 排行: [('a2', 9), ('a1', 5)]

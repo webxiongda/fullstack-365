@@ -1,0 +1,10 @@
+线上运行: 数据源被拦截，结论不可信
+  #1 llm  in=a3093585 out=call:search
+  #2 tool in=7dfa76fc out=12 条岗位
+  #3 llm  in=80b1deac out=call:fetch
+  #4 tool in=65138d4b out=403 被拦截
+  #5 llm  in=5564e8a3 out=final:数据源被拦截，结论不可信
+原样回放: 数据源被拦截，结论不可信
+改提示词后回放: 第 1 步走偏：录制时 llm(a3093585)，现在 llm(4b840643)
+从第 4 步分叉: 月薪 30-40K
+分叉后的事件: ['#4 官网 JD 8 份', '#5 final:月薪 30-40K']

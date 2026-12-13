@@ -1,0 +1,11 @@
+✓ 已创建工单《退款接口 500》 priority=medium assignee=7
+✓ 已创建工单《退款接口 500》 priority=medium assignee=7
+✗ 参数校验失败，请修正后重新调用 create_ticket：
+- title: String should have at least 4 characters（收到 "坏了"）
+- priority: Input should be 'low', 'medium' or 'high'（收到 "urgent"）
+- assignee_id: Input should be greater than 0（收到 0）
+✗ 参数校验失败，请修正后重新调用 create_ticket：
+- notify_ceo: Extra inputs are not permitted（收到 true）
+✗ 参数校验失败，请修正后重新调用 create_ticket：
+- (整体): Invalid JSON: EOF while parsing an object at line 1 column 46（收到 "{\"title\": \"退款接口 500\", \"assignee_id）
+strict: Input should be a valid integer

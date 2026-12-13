@@ -1,0 +1,8 @@
+A 缺字段: 不通过
+   - 结构 $: 'citations' is a required property
+   - 结构 $.skills: ['Python'] is too short
+B 编造引用: 不通过
+   - 规则: 引用了不存在的来源 ['jd_99']
+C 空洞: 不通过
+   - 评分: 2/5，低于阈值 3，摘要没有提到核心框架
+D 合格: 通过

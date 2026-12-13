@@ -1,0 +1,17 @@
+提交: mail-1 已入队
+提交: llm-1 已入队
+提交: pay-1 已入队
+提交: pdf-1 已入队
+t= 0s send_email#1 成功
+t= 0s call_llm#1 失败：上游 503，2s 后重试
+t= 0s charge#1 执行完但 ack 前崩溃 → 消息重新投递
+t= 0s bad_pdf#1 失败：上游 503，2s 后重试
+t= 0s charge#1 重复消息，跳过
+t= 2s call_llm#2 失败：上游 503，4s 后重试
+t= 2s bad_pdf#2 失败：上游 503，4s 后重试
+t= 6s call_llm#3 成功
+t= 6s bad_pdf#3 失败：上游 503，8s 后重试
+t=14s bad_pdf#4 失败，超过重试次数 → 死信
+提交: mail-1 已处理过，直接返回
+副作用: ['mail-1', 'pay-1', 'llm-1']
+死信: [('pdf-1', 4, '上游 503')]

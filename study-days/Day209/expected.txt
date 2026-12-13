@@ -1,0 +1,7 @@
+agent.run run.id=run-42 tokens=2820 cost=$0.0102
+  llm.plan          OK tokens=900+120 cost=$0.00345 input={"q": "查武汉 Agent 岗位", "api_key": "***"}
+  tool.search_jobs  OK input={"city": "武汉", "phone": "***"}
+  tool.fetch_jd     ERROR(403 Forbidden) event:exception input={"url": "https://site-a.example/jd"}
+  llm.answer        OK tokens=1500+300 cost=$0.00675 input={"q": "总结 JD"}
+Run -> Trace -> Run 能互查: True
+导出数据含明文密钥或手机号: False

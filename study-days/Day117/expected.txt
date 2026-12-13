@@ -1,0 +1,11 @@
+第 1 步 ✗ get_wether -> 错误：不存在工具 get_wether，可用工具：['get_weather', 'search_news']
+第 2 步 ✗ get_weather -> 错误：arguments 不是合法 JSON（Expecting value，第 9 个字符），请重新生成
+第 3 步 ✗ get_weather -> 错误：参数不匹配（missing a required argument: 'city'），get_weather 的参数是 ['city']
+第 4 步 ✓ get_weather -> 武汉：小雨 12 度
+第 5 步 ✓ search_news -> 暂无相关新闻
+第 6 步 ✓ search_news -> 暂无相关新闻
+停止：死循环（search_news 相同参数连续调用 3 次），第 7 步
+--- 把连续错误上限调成 2 ---
+第 1 步 ✗ get_wether -> 错误：不存在工具 get_wether，可用工具：['get_weather', 'search_news']
+第 2 步 ✗ get_weather -> 错误：arguments 不是合法 JSON（Expecting value，第 9 个字符），请重新生成
+停止：连续 2 次工具错误

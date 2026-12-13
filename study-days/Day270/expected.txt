@@ -1,0 +1,12 @@
+run-1:
+  结果: succeeded
+  配额=800 沙箱=['run-1'] 已部署=['run-1']
+run-2:
+  deploy 失败: 部署失败：镜像拉取超时，开始补偿
+  补偿 create_sandbox 第 1 次失败: sandbox 服务超时
+  补偿 create_sandbox 成功（第 2 次）
+  补偿 freeze_quota 成功（第 1 次）
+  结果: compensated
+  配额=800 沙箱=['run-1'] 已部署=['run-1']
+重复补偿后配额: 800
+Saga 日志: ['freeze_quota:run-1', 'create_sandbox:run-1', 'deploy:run-1', 'freeze_quota:run-2', 'create_sandbox:run-2', 'comp_create_sandbox:run-2', 'comp_freeze_quota:run-2']

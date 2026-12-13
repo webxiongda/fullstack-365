@@ -1,0 +1,6 @@
+Content-Type: text/event-stream; charset=utf-8
+收到 retry = 3000 毫秒
+id=1 event=step.started data='{"step": "search"}'
+id=2 event=llm.delta data='第一行\n第二行'
+id=3 event=message data='没写 event 就是 message'
+id=4 event=run.finished data='{"status": "ok"}'

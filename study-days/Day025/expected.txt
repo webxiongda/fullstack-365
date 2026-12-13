@@ -1,0 +1,21 @@
+  llm 收到取消，清理中
+  llm finally 释放资源
+1. 超时 → TimeoutError
+  tool 收到取消，清理中
+  tool finally 释放资源
+2. wait_for 超时
+  job 收到取消，清理中
+  job finally 释放资源
+3. 任务已取消: True
+  A 收到取消，清理中
+  A finally 释放资源
+  B finally 释放资源
+  C 收到取消，清理中
+  C finally 释放资源
+4. TaskGroup 失败: ['B 参数错误']
+  X finally 释放资源
+  Y finally 释放资源
+5. 全部完成: X:ok Y:ok
+6. 外层超时，save 还在跑: True
+  save finally 释放资源
+   save 结果: save:ok

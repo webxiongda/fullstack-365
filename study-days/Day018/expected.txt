@@ -1,0 +1,10 @@
+PASSED test_ask_strips_answer
+PASSED test_llm_error_bubbles
+PASSED test_parse_budget_ok[1.5-1.5]
+PASSED test_parse_budget_ok[$2-2.0]
+PASSED test_parse_budget_ok[10-10.0]
+PASSED test_parse_budget_bad[0]
+PASSED test_parse_budget_bad[-1]
+PASSED test_parse_budget_bad[abc]
+PASSED test_monkeypatch_env
+共 9 个用例，退出码 0

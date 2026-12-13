@@ -1,0 +1,11 @@
+[planner] 第 1 版计划: ['search:武汉 Agent 岗位', 'fetch:site_a', 'summarize:技能要求']
+[executor] search:武汉 Agent 岗位 -> 找到 12 条「武汉 Agent 岗位」
+[executor] fetch:site_a 失败: 403 被反爬拦截
+[planner] 第 2 版计划: ['fetch:site_b', 'summarize:技能要求']
+[executor] fetch:site_b -> site_b 抓到 12 份 JD
+[executor] summarize:技能要求 -> Python、LangGraph、RAG 出现最多
+规划次数: 2
+完成步骤: 3
+ - search:武汉 Agent 岗位 => 找到 12 条「武汉 Agent 岗位」
+ - fetch:site_b => site_b 抓到 12 份 JD
+ - summarize:技能要求 => Python、LangGraph、RAG 出现最多

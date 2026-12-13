@@ -1,0 +1,10 @@
+新建 planner: OK
+重名: UNIQUE constraint failed: agents.name
+缺 name: NOT NULL constraint failed: agents.name
+步数 99: CHECK constraint failed: max_steps BETWEEN 1 AND 50
+不存在的 agent: FOREIGN KEY constraint failed
+非法状态: CHECK constraint failed: status IN ('pending', 'running', 'succeeded', 'failed')
+非法 JSON: CHECK constraint failed: json_valid(meta)
+高优先级 run: [(1, 'deepseek-chat', 2)]
+status 走默认值: ('pending', '{"model": "deepseek-chat", "priority": "high", "tools": ["search", "sql"]}')
+删除 agent 后剩余 runs: 0

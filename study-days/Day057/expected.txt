@@ -1,0 +1,9 @@
+学到的合并规则: ['st', 'est', 'ow', 'low', 'west', 'ne']
+newest  -> ['ne', 'west']  共 2 个 token
+lowest  -> ['low', 'est']  共 2 个 token
+slow    -> ['s', 'low']  共 2 个 token
+zoo     -> ['z', 'o', 'o']  共 3 个 token
+agent: 5 个字符, 5 个 UTF-8 字节
+智能体: 3 个字符, 9 个 UTF-8 字节
+裁剪前 4 条，估算 52 token
+裁剪后 2 条: ['你是 Yok', '接入 Red']

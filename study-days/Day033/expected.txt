@@ -1,0 +1,9 @@
+创建 TestClient 之前
+[启动] 创建连接池
+GET /pool {'size': 5, 'in_use': 0}
+预检(允许的源) 200 http://localhost:5173
+预检(陌生的源) 400 None
+简单请求(陌生的源) 200 None
+OpenAPI 3.1.0 {'title': 'YokeAgent API', 'version': '0.1.0'} ['system'] 连接池状态
+[关闭] 释放连接池
+TestClient 已退出

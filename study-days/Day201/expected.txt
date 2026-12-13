@@ -1,0 +1,5 @@
+1 agent:yoke-dev git_push 使用 secret://github_token，Authorization: Bearer ghp_*** | ok | 7d0c1b534720
+2 agent:yoke-dev web_fetch 申请 secret://github_token | denied: web_fetch 无权使用 github_token | 9a8d3db733f2
+3 user:polarbear 审批通过 run-42 的 send_email | ok | 9b25dd1785eb
+校验: 完整，共 3 条
+篡改后校验: 第 2 条被篡改

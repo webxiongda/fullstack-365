@@ -1,0 +1,17 @@
+--- a/retry.py
++++ b/retry.py
+@@ -3,5 +3,5 @@
+         try:
+             return fn()
+-        except Exception:
+-            pass
+-    return None
++        except TimeoutError as e:
++            last = e
++    raise last
+--- 原样应用 ---
+True
+--- 文件顶部多了 2 行（行号偏移）---
+True
+--- 别人先改了同一段（冲突）---
+冲突 @ 第 6 行：期望 '            pass'，实际 '            log()'

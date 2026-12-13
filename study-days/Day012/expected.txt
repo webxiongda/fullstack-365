@@ -1,0 +1,14 @@
+  else：没出错才执行，结果 2
+  finally：无论如何都执行
+  except：除数为 0
+  finally：无论如何都执行
+ToolError | 工具 shell 未注册 | 原因： KeyError('shell')
+  创建沙箱 a
+  在沙箱里运行 a
+  销毁沙箱 a，异常：None
+  创建沙箱 b
+  销毁沙箱 b，异常：BudgetExceeded
+BudgetExceeded 被吞掉，程序继续
+  run_scope 日志： ['open r1', 'step 1', 'close r1']
+KeyboardInterrupt 是 Exception 子类吗？ False
+CancelledError 是 Exception 子类吗？ False

@@ -1,0 +1,16 @@
+== 幂等键：关 ==
+  step 0 plan -> ok
+  step 1 send_email -> sent#1
+  💥 在 step 1 之后、写 Checkpoint 之前崩溃，Checkpoint 记录下次从 step 1 开始
+  -- Worker 重启，从 Checkpoint 恢复 --
+  step 1 send_email -> sent#2
+  step 2 summarize -> ok
+  邮件实际发出 2 封
+== 幂等键：开 ==
+  step 0 plan -> ok
+  step 1 send_email -> sent#1
+  💥 在 step 1 之后、写 Checkpoint 之前崩溃，Checkpoint 记录下次从 step 1 开始
+  -- Worker 重启，从 Checkpoint 恢复 --
+  step 1 send_email -> sent#1（幂等命中，未重发）
+  step 2 summarize -> ok
+  邮件实际发出 1 封

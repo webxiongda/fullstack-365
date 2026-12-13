@@ -1,0 +1,12 @@
+Q1 temperature 怎么影响分布？
+  T=0.5: 武汉=0.84 北京=0.11 上海=0.04 火星=0.00
+  T=1.0: 武汉=0.61 北京=0.22 上海=0.14 火星=0.03
+  T=2.0: 武汉=0.43 北京=0.26 上海=0.21 火星=0.10
+  top_p=0.9 (T=1.0) 保留: ['武汉', '北京', '上海']
+Q2 自回归生成与 finish_reason
+  max_tokens=10: 'YokeAgent是多Agent平台' finish_reason=stop
+  max_tokens=3: 'YokeAgent是多' finish_reason=length
+Q3 一次调用多少钱？（用 usage 和 Decimal 算）
+  无缓存   : 0.030400 元
+  命中 10k : 0.015400 元
+  5 轮 Agent 累计输入 token: 25000

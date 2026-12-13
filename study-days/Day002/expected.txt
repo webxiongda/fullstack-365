@@ -1,0 +1,20 @@
+     0 -> False
+   0.0 -> False
+    '' -> False
+   '0' -> True
+    [] -> False
+    {} -> False
+  None -> False
+   [0] -> True
+   ' ' -> True
+TypeError: can only concatenate str (not "int") to str
+11 2 ababab
+3.5 3 -4 2
+18446744073709551616 100000000000000000001
+0.30000000000000004 False
+0.3
+2 4 0.12
+2 True
+True False True
+True True
+str

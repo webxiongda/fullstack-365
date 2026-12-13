@@ -1,0 +1,6 @@
+{"level": "ERROR", "msg": "tool failed", "run_id": "run-42", "tool": "search", "error": "429"}
+{"level": "WARNING", "msg": "llm slow", "run_id": "run-42", "latency_ms": 6100}
+工具调用: {('fetch', 'ok'): 2, ('search', 'error'): 2, ('search', 'ok'): 6}
+延迟桶: [('<=100', 1), ('<=500', 3), ('<=1000', 2), ('<=3000', 2), ('>3000', 2)] count 10
+search 错误率 25%，LLM p95 >3000ms
+错误率告警（>10% 持续 3 个窗口）: ['OK', 'PENDING', 'OK', 'PENDING', 'PENDING', 'FIRING', 'OK']

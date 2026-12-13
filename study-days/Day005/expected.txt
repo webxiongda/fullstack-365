@@ -1,0 +1,10 @@
+--- 第一次 import ---
+执行 yoke/__init__.py
+执行 search.py，__name__ = yoke.tools.search
+执行 config.py
+搜索 uv，最多 3 条
+--- 第二次 import ---
+True 0.1.0
+['search']
+True 3
+当前文件 __name__ = __main__

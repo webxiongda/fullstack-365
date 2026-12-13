@@ -128,3 +128,25 @@
   第 10/11/23/26/32/43/65/89/115/185 天课程页动画在总结图之前；1280 / 390 宽度无横向溢出；
   键盘 ←/→、预测闸门、自动播放、reduced-motion（自动播放按钮禁用）、刷新后已看状态持久化、
   key 路由离开时自动播放被停止，均已实际验证。
+
+## 第九轮：365 天本地文件夹 + 逐行练习（2026-12-13）
+
+用户要求：把每天的学习列成 Day1～Day365，每个文件夹自身带例子，方便一行一行敲，预备工作全部做好，直接打开就能快速掌握。
+
+| # | 步骤 | 验证方式 | 状态 |
+|---|------|---------|------|
+| 1 | 新增 `scripts/lib/html2md.js`：课程 `theory` / `task` 的受限 HTML → Markdown，保护 `<pre>` 里的 `<2`、表格、列表、实体 | `node --test tests/study-days.test.js`：pre / 表格 / 列表 / `<T>` 反例 | ✅ |
+| 2 | 新增 `scripts/build-study-days.js`：从 `web/data` 生成 365 个 `study-days/DayNNN/`，每天 README + example + 空白练习 + expected；项目日附里程碑，复盘日说明无代码 | 生成 365 天；`--check` 和课程数据一致 | ✅ |
+| 3 | 新增 `study-days/day.js`：打开、check 逐行比对、answer、next、status；进度单独存 `.progress.json` | CLI 正例 / 反例 / 空文件 / 无代码日 / status | ✅ |
+| 4 | 新增 `study-days/INDEX.md`：365 天按阶段 / 周排好，带本地勾选框和 README 链接 | 365 行、链接全部存在 | ✅ |
+| 5 | 接入文档与命令：根 README、practice README、`npm run build:study` / `study` / `check:study` | 命令实际运行 | ✅ |
+| 6 | 全量自测：365 天结构、313 天代码与真实输出、CLI、HTML 转换、生成物无漂移 | `node --test tests/study-days.test.js`；`npm test`；`npm run validate` | ✅ |
+
+自测记录（2026-12-13）：
+- `node --test tests/study-days.test.js`：9 个通过（365 天结构、313 天 example/expected 与课程数据一致、52 天无代码、Markdown 转换、365 行索引、生成物 `--check`、CLI 正反例）。
+- `npm test`：66 个测试通过。
+- `npm run check`：365 天结构校验 + 66 个测试 + 内容审计通过（HTML 结构问题 0）。
+- `npm run validate`：313 段课程代码本次实际运行，输出全部一致。
+- 抽查生成后的文件夹：Day001、Day017（pydantic 依赖）、Day103（.mjs）、Day365 用 `study-days/day.js N check` 全部通过。
+- 反例验证：手动改坏 Day001 的 `expected.txt` 后，结构测试和 `--check` 都按预期失败；恢复后重新通过。
+- 全局规则自测：`python3 -m unittest discover -s ~/.agents/tests -v` 46 个中 45 个通过；唯一失败是 `test_06_effective_agents_use_max`（检查本机 OpenCode 全局 agent 配置，与本仓库改动无关）。

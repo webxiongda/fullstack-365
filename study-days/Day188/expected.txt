@@ -1,0 +1,13 @@
+A: search ok | 提交 True
+A: send_email ok | 然后卡死（GC 停顿 / 网络分区），没来得及提交
+t=20 B 尝试领取: None
+B: send_email ok（幂等命中，未重复执行） | 提交 True
+B: summarize ok | 提交 True
+t=50 A 醒来提交第 1 步: False
+拒绝: 非法转换 succeeded -> running
+邮件实际发送: 1 封
+  event (1, 0, 'pending -> running')
+  event (2, 0, 'worker-a 领取 version=1 从第 0 步开始')
+  event (3, 45, '租约过期，原 Worker 视为失联')
+  event (4, 45, 'worker-b 领取 version=2 从第 1 步开始')
+  event (5, 48, 'running -> succeeded')

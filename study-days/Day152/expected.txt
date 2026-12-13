@@ -1,0 +1,7 @@
+bear 看到: ['m1:我的手机 [手机号]，邮箱 [邮箱]', 'm2:偏好 TypeScript，key 是 [密钥]']
+eve 删 bear 的 m1: 404
+cat 删 bear 的 m1: 404
+bear 删 m1: 204 | 向量还在吗: False
+admin 统计: {'rows': 2}
+bear 一键遗忘: 1 | 剩下: ['m3']
+审计: ['bear write m1', 'bear write m2', 'cat write m3', 'eve delete m1 DENIED', 'cat delete m1 DENIED', 'bear delete m1', 'bear forget_me 1']

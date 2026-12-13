@@ -1,0 +1,9 @@
+worker-1 抢 t_ok: True
+worker-2 抢 t_ok: False
+t_ok: ('succeeded', 0, 0)
+重放已完成任务: 非法流转 succeeded -> running
+t= 0 第 1 次失败，2s 后重试 -> ('retrying', 1, 2)
+t= 2 第 2 次失败，4s 后重试 -> ('retrying', 2, 6)
+t= 6 第 3 次失败，8s 后重试 -> ('retrying', 3, 14)
+t=14 超过重试次数 -> ('failed', 4, 14)
+死信表: [('t_bad', 'LLM 超时')]

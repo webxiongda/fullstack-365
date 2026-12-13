@@ -1,0 +1,20 @@
+  完成 search
+  完成 db
+顺序: ['search:ok', 'db:ok'] 超过 0.18 秒: True
+  完成 search
+  完成 db
+并发: ['search:ok', 'db:ok'] 小于 0.2 秒: True
+  完成 fast
+  完成 mid
+  完成 slow
+gather: ['slow:ok', 'fast:ok', 'mid:ok']
+gather 抛出: bad 挂了
+  完成 ok
+  完成 a
+allSettled 风格: ['a:ok', '错误(b 挂了)']
+  完成 y
+  完成 x
+完成顺序: ['y:ok', 'x:ok']
+Task 状态: False
+  完成 bg
+Task 状态: True bg:ok

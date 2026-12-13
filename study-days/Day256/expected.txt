@@ -1,0 +1,9 @@
+[worker-1] draft: draft ok -> checkpoint v1
+[worker-1] 到达审批点，状态 waiting，Worker 释放
+审批通过，重新入队
+worker-2 卡住，租约过期，worker-3 接管
+[worker-3] send_mail: 幂等键已存在，跳过发送 -> checkpoint v4
+[worker-3] archive: archive ok -> checkpoint v5
+[worker-2] send_mail: 真的发出 1 封邮件 -> 写回被拒绝（版本已变）
+最终: succeeded v5 | 邮件账本: 1 条
+state: {'draft': 'draft ok', 'approved_by': '王经理', 'send_mail': '幂等键已存在，跳过发送', 'archive': 'archive ok'}

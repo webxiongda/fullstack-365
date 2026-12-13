@@ -1,0 +1,9 @@
+GET /health 200 {'status': 'ok'}
+GET /agents [{'id': 1, 'name': 'planner'}, {'id': 2, 'name': 'coder'}]
+GET /agents/me {'id': 0, 'name': 'me'}
+GET /agents/2 {'id': 2, 'name': 'coder'}
+GET /agents/abc 422 int_parsing
+POST /agents 201 {'id': 3, 'name': 'reviewer'}
+DELETE /agents/1 405
+GET /nope 404 {'detail': 'Not Found'}
+文档里的路径: ['/agents', '/agents/me', '/agents/{agent_id}', '/health']

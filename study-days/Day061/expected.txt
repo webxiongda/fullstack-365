@@ -1,0 +1,9 @@
+总字节 246 分成 36 个包
+逐包 decode 失败: unexpected end of data
+事件 1: '你好' -> 当前屏幕: 你好
+事件 2: '，我是' -> 当前屏幕: 你好，我是
+事件 3: ' YokeAgent' -> 当前屏幕: 你好，我是 YokeAgent
+事件 4: '。' -> 当前屏幕: 你好，我是 YokeAgent。
+收到 [DONE]，结束
+最终文本: 你好，我是 YokeAgent。
+缓冲区剩余: ''

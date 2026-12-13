@@ -1,0 +1,7 @@
+创建 201 {'id': 3, 'name': 'planner', 'model': 'deepseek-chat', 'max_steps': 10}
+非法请求体 422 [(['body', 'name'], 'string_too_short'), (['body', 'max_steps'], 'less_than_equal'), (['body', 'api_key'], 'missing')]
+查询参数 [{'id': 2, 'name': 'coach', 'model': 'deepseek-chat', 'max_steps': 10}]
+page=0 422 ['query', 'page']
+路径参数 coach
+id=0 422 greater_than_equal
+id=9 404 {'detail': 'agent 不存在'}

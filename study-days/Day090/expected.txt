@@ -1,0 +1,8 @@
+202 {'job_id': 'job1'}
+进度: {'status': 'queued', 'progress': 0}
+进度: {'status': 'parsing', 'progress': 30}
+进度: {'status': 'indexing', 'progress': 70}
+进度: {'status': 'done', 'progress': 100} 切片数: 3
+415
+{'answer': 'VIP 用户 30 天内可退款[1]。', 'sources': [{'n': 1, 'doc': 'guide.md', 'loc': '退款'}]}
+{'answer': '不知道：知识库里没有相关内容。', 'sources': []}

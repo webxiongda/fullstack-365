@@ -1,0 +1,8 @@
+AOF 命令数: 33 重放结果: {'quota:t1': 700}
+重写后命令数: 1 内容: [['SET', 'quota:t1', '700']]
+宕机前 runs = 7 RDB 恢复后 runs = 6 丢失 1 次写入
+CRC16('123456789') = 0x31c3
+run:1001           slot=11144 -> node-C
+run:1002           slot=7147  -> node-B
+{tenant:7}:quota   slot=2624  -> node-A
+{tenant:7}:runs    slot=2624  -> node-A

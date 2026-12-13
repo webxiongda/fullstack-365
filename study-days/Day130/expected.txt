@@ -1,0 +1,5 @@
+可用工具: ['kb__search', 'calc__add']
+step 1 kb__search({"query": "MCP"}) -> YokeAgent 第 19 周学 MCP，共 5 节课
+step 2 calc__add({"a": 5, "b": "两"}) -> [工具错误] Error executing tool add: 1 validation error for addArguments
+step 3 calc__add({"a": 5, "b": 2}) -> 7
+step 4 最终回答: MCP 一共 5 节课，加上 2 天项目和复盘，第 19 周共 7 天。

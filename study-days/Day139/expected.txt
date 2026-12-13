@@ -1,0 +1,17 @@
+== 写一份 MCP 周报 ==
+plan ['search', 'write']
+act search -> 找到 3 篇关于MCP的文档
+observe cursor=1
+act write -> 已写入报告《MCP 周报》
+observe cursor=2
+finish
+== 调用不稳定的接口 ==
+plan ['flaky']
+act flaky -> TimeoutError: 超时
+observe cursor=0
+act flaky -> TimeoutError: 超时
+observe cursor=0
+act flaky -> TimeoutError: 超时
+observe cursor=0
+stop: 超过 max_steps=3
+PASSED test_runtime

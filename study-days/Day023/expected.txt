@@ -1,0 +1,24 @@
+1. 调用 greet() 不会执行
+   拿到: coroutine
+   A: 函数体开始执行
+   A: await 之后继续
+   await 之后才执行: hi A
+2. create_task
+   任务已创建，还没开始
+   B: 函数体开始执行
+   主协程让出一次后，B 跑到了第一个 await
+   B: await 之后继续
+   结果: hi B
+3. 回调顺序
+   同步代码先跑完
+   call_soon（下一轮就跑）
+   call_later 10ms
+   call_later 20ms
+4. 两个协程同时等待
+   快 醒了
+   慢 醒了
+   结果: ['慢', '快']
+   总耗时接近 0.2 秒而不是 0.3 秒: True
+5. 阻塞调用
+   time.sleep 结束时 ticker 完成了吗: False
+   ticker 醒了

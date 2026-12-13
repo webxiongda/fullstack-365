@@ -1,0 +1,6 @@
+第一次运行失败: 进程被 kill（模拟）
+重启后读到的进度: ['search: 查到 3 篇关于 LangGraph 的资料']
+下一个要跑的节点: ('write',)
+最终日志: ['search: 查到 3 篇关于 LangGraph 的资料', 'write: 报告已生成']
+节点执行次数: {'search': 1, 'write': 2}
+task-42 的 checkpoint 步号（新→旧）: [2, 1, 0, -1]

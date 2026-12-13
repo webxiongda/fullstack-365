@@ -1,0 +1,7 @@
+[2 条入参] 你好，记住了。 | finish=stop | tokens 15+7=22
+[4 条入参] 你叫polarBear。 | finish=stop | tokens 27+12=39
+历史角色: ['system', 'user', 'assistant', 'user', 'assistant']
+--- 新开一个会话（不带历史）
+[2 条入参] 我不知道你叫什么，你还没告诉我。 | finish=stop | tokens 9+16=25
+--- max_tokens 太小
+[6 条入参] 你叫po | finish=length | tokens 44+4=48

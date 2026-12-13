@@ -1,0 +1,9 @@
+A 暂停在: ('review',) 等待审核: {'draft': 'v2'}
+B 还没开始: {}
+A 完成 logs: ['write v1', 'check v1', 'write v2', 'check v2', '人工审核：通过']
+A draft（被覆盖）: v2 tries: 2
+A 快照数: 7
+分叉后 A 最新暂停在: ('review',) draft: v2
+分叉 logs: ['write v1', 'check v1-人工改', 'write v2', 'check v2']
+原来那条线的结果还在: 人工审核：通过
+A 快照数（分叉后）: 11

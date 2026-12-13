@@ -1,0 +1,8 @@
+精确匹配: [True, False, False, False]
+按数值判: [True, True, True, False]
+轨迹 A: 与参考一致=True 最终状态正确=True
+轨迹 B: 与参考一致=False 最终状态正确=True
+轨迹 C: 与参考一致=False 最终状态正确=False
+退款: 成功 5/5  pass@1=1.00  pass@3=1.00  pass^3=1.00
+改签: 成功 3/5  pass@1=0.60  pass@3=1.00  pass^3=0.10
+开发票: 成功 1/5  pass@1=0.20  pass@3=0.60  pass^3=0.00

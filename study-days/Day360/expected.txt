@@ -1,0 +1,9 @@
+采用 Adopt   FastAPI、pgvector + 混合检索、LangGraph
+试用 Trial   SQLAlchemy 2.0 异步、Celery、MCP、OpenTelemetry Trace、Docker 沙箱
+评估 Assess  OpenAI Agents SDK
+暂缓 Hold    Temporal
+== 提醒 ==
+· Celery：能写但证据只有 1 个，补测试或数据
+· MCP：能写但证据只有 2 个，补测试或数据
+⚠ OpenAI Agents SDK：28 周没用，JD 高频，下一年第一季度补一个小 Demo
+· Docker 沙箱：能写但证据只有 2 个，补测试或数据

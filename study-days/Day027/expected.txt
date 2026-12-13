@@ -1,0 +1,13 @@
+start t0 running=1 | start t1 running=2 | start t2 running=3 | start t3 running=3 | start t4 running=3 | start t5 running=3 | start t6 running=3 | start t7 running=3 | start t8 running=3 | start t9 running=3
+t0: succeeded
+t1: failed 工具参数错误
+t2: timeout >0.3s
+t3: succeeded
+t4: succeeded
+t5: succeeded
+t6: succeeded
+t7: timeout >0.3s
+t8: succeeded
+t9: succeeded
+最大并发: 3 | 结束后 running: 0
+整体取消完成，running = 0

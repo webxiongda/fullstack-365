@@ -1,0 +1,9 @@
+年假怎么结转：Recall@3=1.00 RR=0.50
+报销发票抬头：Recall@3=0.50 RR=1.00
+试用期多久：Recall@3=0.00 RR=0.00
+平均 Recall@3=0.50
+MRR=0.50
+常见错答：跳过没命中的问题再平均 = 0.75（偏高）
+call_a search_kb {'query': '年假结转'}
+call_b get_user {'uid': 42}
+常见错答：不按 index 拼接 → JSONDecodeError: Expecting ',' delimiter

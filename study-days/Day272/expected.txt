@@ -1,0 +1,17 @@
+第 1 轮 Review:
+  R3 等级 'critical' 非法，按 high 处理
+  [high] R1 users/repo.py: SQL 字符串拼接，存在注入风险
+  [high] R3 users/api.py: 删除用户接口没有校验管理员角色
+  [low] R2 users/api.py: 变量名 d 不清晰
+  阻止合并：高危意见未处理 ['R1', 'R3']
+第 2 轮 Review:
+  [low] R4 users/api.py: 建议补充分页参数说明
+  等待人工确认：Agent 没有合并权限
+  已合并到 main
+## 变更说明
+### 新功能
+- 新增用户管理 CRUD 接口
+- 用户列表支持分页
+### 修复
+- 用户查询改为参数化 SQL
+- 删除用户接口增加管理员校验

@@ -1,0 +1,5 @@
+Q1 先注册 /runs/{run_id} 时 GET /runs/latest -> 422 int_parsing
+   固定路径先注册 -> {'run_id': 'latest'}
+Q2 /me 依赖了两次 get_tenant -> {'tenant': 't1', 'quota': 100} 实际执行次数: 1
+Q3 max_steps=100 -> 422 [(['body', 'max_steps'], 'less_than_equal')]
+   合法请求 -> 201

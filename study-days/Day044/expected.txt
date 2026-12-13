@@ -1,0 +1,8 @@
+alice 列表: 200 ['客服助手', '周报助手']
+eve 列表: 200 ['合同审查']
+alice 看 a2: 200 周报助手
+alice 删 a2: 403 member 没有 agent:delete
+eve 看 a1（跨租户）: 404 找不到 a1
+eve 删 a1（跨租户）: 404 找不到 a1
+boss 删 a2: 204 已删除
+alice 再列表: 200 ['客服助手']

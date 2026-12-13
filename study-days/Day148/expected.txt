@@ -1,0 +1,9 @@
+   system | 你是 YokeAgent 助手
+   system | 之前对话摘要：我叫熊，在做
+assistant | 好的，记住了
+     user | 查一下北京天气
+assistant | [tool_call get_weather]
+     tool | 晴 3 度
+     user | 那明天呢
+s1 窗口剩余消息数: 5
+s2 看不到 s1: ['你是 YokeAgent 助手', '另一个会话']

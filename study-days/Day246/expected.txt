@@ -1,0 +1,19 @@
+第 1 次执行:
+  worker-A: pending -> running 成功
+  plan: plan ok
+  search: search ok
+  send_email: 已发送 msg-1
+  崩溃: 进程被 kill
+  recovery: running -> interrupted 成功
+两个 worker 同时抢恢复:
+  worker-B: 抢到
+  worker-C: 没抢到
+worker-B 续跑:
+  plan: 跳过（检查点已有）
+  search: 跳过（检查点已有）
+  send_email: 重复请求，返回上次结果（msg-1）
+  summarize: summarize ok
+  worker-B: running -> succeeded 成功
+  worker-C: 非法迁移 succeeded -> running，拒绝
+邮件实际发送次数: 1
+最终: ('succeeded', 4) ['plan', 'search', 'send_email', 'summarize']

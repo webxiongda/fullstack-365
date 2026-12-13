@@ -1,0 +1,10 @@
+状态码: {'200': 4, '401': 1, '429': 1, '502': 1, '504': 1}
+请求最多的 IP: [('1.2.3.4', 4)]
+5xx: [('/api/runs', '502'), ('/api/runs/r1/events', '504')]
+最慢请求: /api/runs/r1/events p95 耗时: 60.002
+/health                -> location = /health
+/static/logo.png       -> location ^~ /static/
+/api/avatar.png        -> location ~ \.(png|jpg)$
+/api/runs/r1/events    -> location /api/runs/
+/api/agents            -> location /api/
+/about                 -> location /

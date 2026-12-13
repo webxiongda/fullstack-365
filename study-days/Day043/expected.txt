@@ -1,0 +1,8 @@
+段数: 3
+header: {"alg":"HS256","typ":"JWT"}
+payload: {"sub":"u_1","tid":"t_acme","role":"member","iat":1700000000,"exp":1700000900}
+校验通过: u_1
+篡改角色 -> 签名不匹配
+alg=none -> 不接受的算法 none
+过期 16 分钟后 -> token 已过期
+乱传字符串 -> 格式错误：必须是三段

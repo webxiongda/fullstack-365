@@ -1,0 +1,9 @@
+升级 agentkit 1.4.2 -> 2.1.0，跨 1 个大版本（semver：大版本号变化 = 可能有破坏性变更）
+  🔴 必须改 2.0.0 removed    Runner.stream: 已移除
+  🟠 要验证 2.0.0 changed    tool: 参数 schema 默认开启 strict
+  🟡 尽早迁移 1.5.0 deprecated Runner.stream: 改用 Runner.stream_events，2.0 移除
+  🟢 收益 1.6.1 fixed      Checkpointer.put: 修复并发写丢失
+  🟢 收益 2.1.0 added      Handoff.filter: 交接时可过滤历史消息
+  与我们无关，跳过： ['Agent.run_async', 'Memory.search']
+升级风险： 高（有删除）
+动作：开分支 -> 改掉 🔴 -> 跑单测和 Agent 评测集 -> 对比轨迹 -> 灰度 -> 合并

@@ -1,0 +1,6 @@
+hits: ['cache:旧结果', 'kb:退款规则', 'web:消费者权益法']
+cost: {'llm': 1, 'kb': 3, 'web': 8}
+messages: [('h1', '怎么退款'), ('a1', '找到 3 条')]
+同 id 替换: ['怎么退款', '找到 3 条']
+删除 h1  : ['a1']
+InvalidUpdateError: At key 'query': Can receive only one value per step. Use an Annotated key to handle multiple values.

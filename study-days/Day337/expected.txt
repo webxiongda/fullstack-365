@@ -1,0 +1,4 @@
+[正常] steps=3 tokens=1100 stop=done | search(退款政策) -> search(订单 1001) -> final
+[重复调用] steps=3 tokens=1200 stop=repeat | search(订单 1001) -> search(订单 1001)
+[乱逛] steps=6 tokens=2400 stop=max_steps | search(第0页) -> search(第1页) -> search(第2页) -> search(第3页) -> search(第4页) -> search(第5页)
+[超预算] steps=3 tokens=3600 stop=budget | search(全文) -> search(附件)

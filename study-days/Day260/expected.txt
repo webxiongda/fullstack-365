@@ -1,0 +1,10 @@
+t= 0s acme   -> 200 gpt-4o-mini
+t= 1s acme   -> 200 deepseek-chat（openai超时）
+t= 2s acme   -> 200 deepseek-chat（openai超时）
+t= 3s globex -> 200 deepseek-chat（openai熔断中）
+t= 4s globex -> 429 租户配额不足（没打到厂商）
+t= 5s acme   -> 200 deepseek-chat（openai熔断中）
+t=16s acme   -> 200 deepseek-chat（openai试探超时）
+t=61s globex -> 200 gpt-4o-mini
+openai 熔断器: closed | 厂商调用次数: {'deepseek': 5, 'openai': 5}
+租户账单(分): {'acme': 1.65, 'globex': 0.75}

@@ -1,0 +1,4 @@
+最多 3 次: ['write#1', 'check:fail', 'write#2', 'check:fail', 'write#3', 'check:ok']
+最多 2 次: ['write#1', 'check:fail', 'write#2', 'check:fail', 'give_up']
+recursion_limit=6 -> GraphRecursionError
+Command 跳转: ['triage', 'write#1']

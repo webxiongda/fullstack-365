@@ -1,0 +1,8 @@
+迁移到 2: version=b2_add_model 列=['id', 'name', 'model']
+迁移到 1: version=a1_create_agents 列=['id', 'name']
+迁移到 2: version=b2_add_model 列=['id', 'name', 'model']
+事务失败已回滚
+回滚后行数: 0
+保存点回滚，外层事务继续
+提交前行数: 1
+最终数据: [('planner', 'deepseek-chat')]

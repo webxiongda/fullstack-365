@@ -1,0 +1,15 @@
+t-internal  -> model-new 命中灰度（内部白名单）
+t-bank      -> model-a   名单排除（合规要求先不切）
+t-001       -> model-a   桶 35 不在灰度 20% 内
+t-002       -> model-a   桶 61 不在灰度 20% 内
+t-003       -> model-a   桶 67 不在灰度 20% 内
+t-004       -> model-a   桶 36 不在灰度 20% 内
+t-005       -> model-new 命中灰度（桶 18）
+t-006       -> model-a   桶 62 不在灰度 20% 内
+t-007       -> model-a   桶 68 不在灰度 20% 内
+t-008       -> model-new 命中灰度（桶 4）
+t-009       -> model-a   桶 64 不在灰度 20% 内
+t-010       -> model-a   桶 74 不在灰度 20% 内
+切到新模型的租户：3/12
+需要音频输入时： ('model-a', "新模型缺能力 ['audio_input']，回退")
+回滚后： ('model-a', '开关已关闭（一键回滚）') model-a

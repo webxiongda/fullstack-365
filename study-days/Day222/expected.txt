@@ -1,0 +1,6 @@
+① 没输确认文字: 422 {'detail': '高风险操作请输入「退款 4999 元」确认'}
+② 输对确认文字: 200 {'approval_id': 'a1', 'status': 'approved', 'version': 2}
+③ 连点两次（同一幂等键）: 200 {'approval_id': 'a1', 'status': 'approved', 'version': 2}
+④ 另一个标签页点了拒绝: 409 {'detail': '已被处理：approved（v2），请刷新'}
+⑤ 处理已过期的审批: 410 {'detail': '审批已过期，Agent 已按超时策略处理'}
+推给前端的事件: [{'type': 'approval.resolved', 'approval_id': 'a1', 'status': 'approved'}]

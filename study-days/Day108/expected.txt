@@ -1,0 +1,12 @@
+一切正常：[gpt-main] 发票 30 天内提交
+  降级=False 路径=[]
+主模型超时：[qwen-backup] 发票 30 天内提交
+  降级=True 路径=['gpt-main:timeout']
+两家都限流，命中缓存：[缓存] 发票 30 天内提交
+  降级=True 路径=['gpt-main:rate_limit', 'qwen-backup:rate_limit', 'cache:hit']
+两家都挂，没有缓存：模型繁忙，先给你相关原文：《报销制度》第 3 条：发票应在开具后 30 天内提交
+  降级=True 路径=['gpt-main:timeout', 'qwen-backup:timeout', 'retrieval_only']
+内容被拦截：CONTENT_BLOCKED / 这个问题暂时无法回答 / 按钮=none
+  降级=False 路径=['gpt-main:content_filter']
+限流提示: 请求太多，请 8 秒后再试
+Key 失效时用户看到: 服务暂时不可用，我们已收到告警

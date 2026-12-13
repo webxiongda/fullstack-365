@@ -1,0 +1,4 @@
+[stdio] 协议版本 2026-07-28 | stdio, KB_KEY=local-demo
+[http] 无 token         -> 401 invalid_token
+[http] bob(缺 kb:read)  -> 403 insufficient_scope
+[http] alice           -> user=alice scopes=['kb:read']

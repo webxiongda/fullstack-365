@@ -1,0 +1,9 @@
+[2, 2, 2] [0, 1, 2]
+→ 调用 web_search，参数 ('uv 是什么',)
+  第 1 次失败：网络抖动
+  第 2 次失败：网络抖动
+关于 uv 是什么 的 5 条结果
+['web_search'] web_search 搜索网页
+  第 1 次失败：服务挂了
+  第 2 次失败：服务挂了
+RuntimeError: always_fail 重试 2 次仍失败

@@ -1,0 +1,11 @@
+seq=1 RunStarted ok
+seq=2 StepStarted ok
+seq=3 LlmDelta ok
+seq=4 LlmDelta ok
+seq=5 跳过未知类型 step.usage
+⚠ 序号跳跃 5 -> 7，需要按 Last-Event-ID 补发
+seq=7 ToolCalled ok
+seq=8 校验失败 ('approval.requested', 'risk') literal_error
+seq=9 RunFinished ok
+拼好的文本: 先查订单
+JSON Schema 里的类型: ['approval.requested', 'llm.delta', 'run.finished', 'run.started', 'step.started', 'tool.called']

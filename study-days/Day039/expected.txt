@@ -1,0 +1,4 @@
+懒加载被拦截: 'Run.steps' is not available
+预加载: 写周报 [(1, 'search'), (2, 'write')]
+每个 run 的步数: [('写周报', 2), ('查数据', 1)]
+更新后: succeeded

@@ -1,0 +1,9 @@
+PLAN_SCHEMA strict 检查: 通过
+loose strict 检查: ['$ 没写 additionalProperties: false', "$ 有字段不在 required 里: ['b']"]
+[合格] 通过 -> steps=['加依赖', '写缓存']
+[多字段+枚举错] 位置 $ 规则 additionalProperties: Additional properties are not allowed ('eta' was unexpected)
+[多字段+枚举错] 位置 $.priority 规则 enum: 'urgent' is not one of ['low', 'medium', 'high']
+[缺字段+空数组+超长] 位置 $ 规则 required: 'owner' is a required property
+[缺字段+空数组+超长] 位置 $.steps 规则 minItems: [] should be non-empty
+[缺字段+空数组+超长] 位置 $.title 规则 maxLength: '一个超级超级超级超级超级超级超级超级长的标题' is too long
+[不是 JSON] JSON 解析失败: 第 1 列
