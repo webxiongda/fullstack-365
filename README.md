@@ -67,7 +67,7 @@ node practice/day.js 25 check     # 运行你的代码，和课程真实输出�
 
 ## B 站配套课程
 
-按 52 周路线整理了 6 个收藏夹、53 个免费视频，每周只看指定 P：见 [bilibili-courses.md](bilibili-courses.md)。
+B 站收藏夹已重整为 3 个：01 Java 全栈、02 AI Agent、03 前端归档，共 184 个视频；Java 12 周快速落地 + AI 52 周路线见 [bilibili-courses.md](bilibili-courses.md)。
 
 旧的 Java 全栈路线（2026-12-09 版）备份在 git tag `v1-java-route`。
 

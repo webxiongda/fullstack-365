@@ -1,37 +1,55 @@
-# B 站配套视频课学习计划（2026-12-14 → 2027-12-12）
+# B 站双路线学习计划（Java 全栈 / AI Agent）
 
-> 配套路线：`learning-goal.md` 的 52 周 AI Agent 路线。
-> 已收藏到 B 站账号 `__PolarBear`：**6 个阶段收藏夹，共 53 个视频**。
-> 定位：**站内 365 天课是主线，B 站视频只负责「听不懂时有人讲、想跟敲时有人带」。**
+> 更新时间：2026-12-14
+> 已重整 B 站账号 __PolarBear 的全部收藏夹：**3 个文件夹，184 个不重复视频**。
+> 旧文件夹（365 天 6 个阶段夹、Java/前端/Python 分类夹等）已全部移除，视频已重新归类。
+> 定位：**Java 全栈冲大厂 + AI Agent 冲高薪，两条路线分开学，不混在一起。**
 
----
+## 一、收藏夹（已重整）
 
-## 一、收藏夹
-
-| 收藏夹 | 周次 | 视频数 | 链接 |
+| 收藏夹 | 定位 | 视频数 | 链接 |
 |---|---|---:|---|
-| 365天·P1 Python基础 | W1–W4 | 7 | [打开](https://space.bilibili.com/184111595/favlist?fid=48512172&ftype=create) |
-| 365天·P1 后端与数据库 | W5–W8 | 9 | [打开](https://space.bilibili.com/184111595/favlist?fid=48392250&ftype=create) |
-| 365天·P2 LLM应用 | W9–W16 | 9 | [打开](https://space.bilibili.com/184111595/favlist?fid=48302195&ftype=create) |
-| 365天·P3 Agent核心 | W17–W26 | 11 | [打开](https://space.bilibili.com/184111595/favlist?fid=48302196&ftype=create) |
-| 365天·P4 Agent工程化 | W27–W36 | 7 | [打开](https://space.bilibili.com/184111595/favlist?fid=49052032&ftype=create) |
-| 365天·P5-P6 系统设计与面试 | W37–W52 | 10 | [打开](https://space.bilibili.com/184111595/favlist?fid=48752128&ftype=create) |
+| 01 Java 全栈 · 大厂冲刺 | Java/JVM/并发/Spring/MySQL/Redis/MQ/微服务/项目/八股/算法 | 79 | [打开](https://space.bilibili.com/184111595/favlist?fid=49231903&ftype=create) |
+| 02 AI Agent · 高薪落地 | Python/FastAPI/LLM/RAG/LangChain/LangGraph/MCP/Agent/评测/面试 | 73 | [打开](https://space.bilibili.com/184111595/favlist?fid=48392267&ftype=create) |
+| 03 已掌握前端 · 归档 | 前端/浏览器/JS/CSS/Vue/React，已掌握，只归档不主学 | 41 | [打开](https://space.bilibili.com/184111595/favlist?fid=48932299&ftype=create) |
 
----
+> 02 里有 9 个「共用基础设施」视频（Docker/Nginx/CI/Redis/系统设计/Hot100）同时也存在于 01；两条路线各自完整，不用来回找。
+> 默认收藏夹已清空，只剩系统占位，不再使用。
 
-## 二、使用规则（先看这 5 条）
+## 二、先选路线
 
-1. **只看当周列出的 P。** 表里写 `P1–P16` 就只看这 16 集，没写的先跳过；不需要从头刷完一门课。
-2. **视频不占主线时间。** 周一到周五每天 1 小时站内课 + 20–30 分钟视频；周六 3 小时项目日；周日 2 小时闭卷复盘。
-3. **看完立刻写。** 每看完一个知识点，在 `practice/` 或 YokeAgent 里写 10–30 行；写不出来再回看对应 P。
-4. **同一时间只开一门系统课。** 李宏毅、斯坦福这类长课只做背景参考，不和当周主线抢时间。
-5. **周日关掉视频。** 用站内闭卷周测 + AI 模拟面试检验；能讲出来才算学会，收藏不等于学会。
+| 路线 | 目标岗位 | 主文件夹 | 建议周期 | 说明 |
+|---|---|---|---|---|
+| Java 全栈 | 大厂 Java 全栈 / 后端开发 | 01 | 12–16 周快速落地 | 你有前端和全栈基础，Java 语法不用从零慢慢学，重点补 JVM/并发/Spring/MySQL/Redis/项目/八股 |
+| AI Agent | AI Agent 开发 / 平台研发 | 02 | 52 周 | Python 后端 + LLM/RAG + Agent 工程化，作品是 YokeAgent/YokeDev |
+| 前端归档 | 已掌握 | 03 | 不投入 | 面试前需要翻前端八股时再看 |
 
-> 推荐节奏：`1.25–1.5 倍速` → 只看当周 P → 暂停跟敲 → 关掉视频自己写一遍 → 写不出来再回看。
+**建议**：先集中 12–16 周把 Java 全栈打到大厂面试可投状态（01），同时保持 AI 路线每周 2–3 小时不断线；Java 能投后再把主力切回 AI Agent。
 
----
+## 三、Java 全栈 12 周快速落地
 
-## 三、52 周对照表
+> 目标：12 周后能投大厂 Java 全栈/后端，能讲清 JVM、并发、Spring、MySQL、Redis、微服务、项目、八股。
+> 你有前端/全栈经验，W1–W2 的 Java 语法只快速过，不抠细节；重点放在 W3 之后。
+
+| 周 | 主题 | 看哪些课（01 文件夹） | 本周产出 |
+|---|---|---|---|
+| W1 | Java 语法速通 | 《Java动画速讲》20 集全看；《10 分钟速成 Java》《漫画 Java》选看 | 写 20 个小 demo：集合/IO/多线程 |
+| W2 | 集合 + 新特性 | 韩顺平《Java 集合专题》；黑马《JDK 新特性》选看 | 手写 ArrayList/HashMap 简化版 |
+| W3 | 并发 + JVM | 黑马《JUC 并发编程》；尚硅谷《JVM 从入门到精通》（重点 GC/类加载/内存模型）；JVM 动画速讲 | 能画 JVM 内存图 + 讲清 GC 流程 |
+| W4 | Spring | 尚硅谷《Spring 框架》（IOC/AOP/事务）；Java 底层八股里的 Spring 题 | 手写 IoC/AOP 小例子 |
+| W5 | Spring Boot + MyBatis | 尚硅谷《SpringBoot3》；MyBatis/MyBatis-Plus 教程 | 一个带 CRUD 的 Spring Boot 服务 |
+| W6 | MySQL + Redis | 尚硅谷《MySQL 高级》（索引/EXPLAIN/锁/MVCC）；黑马《Redis 入门到实战》 | 给 W5 项目加索引、缓存、分布式锁 |
+| W7 | 微服务 + MQ | 尚硅谷《SpringCloud》；RocketMQ/Kafka；Seata 分布式事务 | 两个服务 + 一个 MQ 异步链路 |
+| W8 | 项目实战 | 黑马《学成在线》；秒杀系统 | 跑通一个微服务项目，写架构图 |
+| W9 | Java + AI 差异化 | 尚硅谷《SpringAI》；黑马《LangChain4j》；天机学堂 / RuoYi AI 项目选一个 | 给 Java 项目加一个 AI 能力 |
+| W10 | 系统设计 + 八股 | 系统设计 6 技巧；系统设计中文配音；Scott Shi 选看；Java 高频面试题 / Java 八股 | 10 个系统设计题 + 50 道八股 |
+| W11 | 算法 + 手写代码 | 力扣 Hot100（每天 2–3 题）；递归/链表/二叉树/DP 专题 | Hot100 过一遍，错题二刷 |
+| W12 | 模拟面试 + 简历 | 2026 Java 面试攻略；尚硅谷 Java 面试题；黑马 Java 面试专题；项目讲述 | 简历 v1 + 3 场模拟面试 |
+
+> Java 路线不要从《Java 基础》几百集开始刷；你有编程基础，直接用《Java 动画速讲》过语法，然后进 Spring/MySQL/Redis/项目。
+> 每周末做一次「闭卷讲给别人听」：JVM 内存、GC、HashMap、线程池、Spring IOC/AOP、MySQL 索引、Redis 缓存三兄弟、MQ 幂等。
+
+## 四、AI Agent 52 周对照表
 
 ### P1 Python 后端基本盘（W1–W8）
 
@@ -117,110 +135,35 @@
 
 ---
 
-## 四、每周怎么排（不熬夜版）
+## 五、怎么用（两条路线通用）
+
+（不熬夜版）
 
 | 时间 | 做什么 | 时长 |
 |---|---|---|
-| 周一至周五 | 站内当天课 1 小时 + 当周视频 20–30 分钟 | 约 6–7 小时 |
-| 周六 | YokeAgent 项目日：只做本周里程碑 | 3 小时 |
-| 周日 | 闭卷周测 + AI 模拟面试 + 把本周视频代码重写一遍 | 2 小时 |
+| 周一至周五 | 当天主课 1 小时 + 当周视频 20–30 分钟 | 约 6–7 小时 |
+| 周六 | 项目日：Java 路线做 Spring/微服务项目；AI 路线做 YokeAgent 里程碑 | 3 小时 |
+| 周日 | 闭卷周测 + 模拟面试（按当周路线）+ 把本周视频代码重写一遍 | 2 小时 |
 | 碎片时间 | 通勤/排队看 10 分钟概念视频，不做笔记 | 不计入 |
 
-> 如果某周只剩 3 小时：**站内课优先，视频只看标粗的主线那一门，项目日缩到 1 小时，不做新视频。**
+> 如果某周只剩 3 小时：**当天主课优先，视频只看标粗的主线那一门，项目日缩到 1 小时，不做新视频。**
 
 ---
 
-## 五、几条提醒
+## 六、几条提醒
 
 - **不要从 P1 刷到最后一 P。** 这些课加起来超过 300 小时，全看完就变成「收藏式学习」。
-- **不要同时开 3 门课。** 每周最多 1 门主线 + 1 门备选；长课（李宏毅/斯坦福）只做背景参考。
+- **不要同时开 3 门课。** 每周最多 1 门主线 + 1 门备选；长课（李宏毅/斯坦福/尚硅谷 JVM 等）只做背景参考。
 - **不要只看不写。** 每看 20 分钟，至少写 10 行代码；写不出来就回看，不要继续往下刷。
 - **不要在收藏夹里堆灰。** 每周日打开对应收藏夹，把下周要看的 2–3 个视频移到「最近观看」。
 - **视频下架是正常的。** 每个阶段开始前检查一次；下架就在同主题补一个高播放/高收藏的课。
 
 ---
 
-## 六、收藏夹里各有什么（速查）
+## 七、维护规则
 
-<details>
-<summary>365天·P1 Python基础（7）</summary>
-
-- [林粒粒《3小时超快速入门 Python》37P](https://www.bilibili.com/video/BV1Jgf6YvE8e)
-- [隔壁老王《从 pip 到 uv》15 分钟](https://www.bilibili.com/video/BV13WGHz8EEz)
-- [黑马《Python 语言进阶》162P](https://www.bilibili.com/video/BV1U2WmzfEqp)
-- [Hucci《装饰器》10 分钟](https://www.bilibili.com/video/BV1Uz421Z79L)
-- [Hucci《迭代器到生成器》12 分钟](https://www.bilibili.com/video/BV1jt421c7yN)
-- [隔壁老王《pytest 单元测试》12 分钟](https://www.bilibili.com/video/BV1KZWKz3Ek5)
-- [武沛齐《python async 异步编程》18P](https://www.bilibili.com/video/BV1cK4y1E77y)
-</details>
-
-<details>
-<summary>365天·P1 后端与数据库（9）</summary>
-
-- [黑马《FastAPI 从入门到实战》68P](https://www.bilibili.com/video/BV1zV2QBtE39)
-- [《一天学完 PostgreSQL》26P](https://www.bilibili.com/video/BV1av411r7yB)
-- [码匠 Bill《SQLAlchemy》17P](https://www.bilibili.com/video/BV1ZfSTYJEp4)
-- [《FastAPI 完整课程：JWT、SQLModel、Celery 与部署》24P](https://www.bilibili.com/video/BV19iU4BpEa8)
-- [《Redis 极简入门》32P](https://www.bilibili.com/video/BV15L411D7yo)
-- [武沛齐《Celery》7P](https://www.bilibili.com/video/BV1jg4y13718)
-- [技术爬爬虾《Docker 40 分钟》1 集](https://www.bilibili.com/video/BV1THKyzBER6)
-- [狂神《Nginx》7P](https://www.bilibili.com/video/BV1F5411J7vK)
-- [技术蛋老师《GitHub Actions》15 分钟](https://www.bilibili.com/video/BV1aT421y7Ar)
-</details>
-
-<details>
-<summary>365天·P2 LLM应用（9）</summary>
-
-- [闪客《一小时从 Transformer 到大模型》9P](https://www.bilibili.com/video/BV15z4C6SEHT)
-- [吴恩达《LLM 大模型教程》59P](https://www.bilibili.com/video/BV1sMEyzhEM3)
-- [李宏毅《生成式 AI 导论》42P](https://www.bilibili.com/video/BV1a6j1z6En9)
-- [吴恩达《提示词工程》10P](https://www.bilibili.com/video/BV1173jzNELG)
-- [马克《RAG 工作机制》17 分钟](https://www.bilibili.com/video/BV1JLN2z4EZQ)
-- [《Embedding 与向量数据库》12P](https://www.bilibili.com/video/BV1F1Yf6pE6v)
-- [尚硅谷《LangChain 教程》120P](https://www.bilibili.com/video/BV1rv7A6oEeP)
-- [黑马《RAG 与 Agent 项目实战》67P](https://www.bilibili.com/video/BV1yjz5BLEoY)
-- [青戈《AI Agent + RAG + MCP 校园助手》9P](https://www.bilibili.com/video/BV1puaw6oE6X)
-</details>
-
-<details>
-<summary>365天·P3 Agent核心（11）</summary>
-
-- [马克《从零打造简化版 Claude Code》28 分钟](https://www.bilibili.com/video/BV1TSg7zuEqR)
-- [付金权《AI Agent 开发合辑》22P](https://www.bilibili.com/video/BV1MGnB63Eib)
-- [马克《MCP 终极指南》27 分钟](https://www.bilibili.com/video/BV1uronYREWR)
-- [技术爬爬虾《从零编写 MCP》16 分钟](https://www.bilibili.com/video/BV1RNTtzMENj)
-- [青戈《MCP 入门实战》6P](https://www.bilibili.com/video/BV1N3sB62EiG)
-- [尚硅谷《LangGraph 教程》132P](https://www.bilibili.com/video/BV1z3NY66EY1)
-- [黑马《LangChain + LangGraph 实战》87P](https://www.bilibili.com/video/BV178w1z7EHQ)
-- [吴恩达《Agent 记忆》18P](https://www.bilibili.com/video/BV1Vegf6nEag)
-- [黑马《FastAPI + LangGraph 多 Agent》193P](https://www.bilibili.com/video/BV1M3Ws6LEVr)
-- [《OpenAI Agents SDK》7P](https://www.bilibili.com/video/BV1Vc7k6pEVu)
-- [吴恩达《Agent 智能体》31P](https://www.bilibili.com/video/BV1T916ztENz)
-</details>
-
-<details>
-<summary>365天·P4 Agent工程化（7）</summary>
-
-- [《FastAPI + CrewAI + Celery 工作流》28 分钟](https://www.bilibili.com/video/BV1P91tY6ELE)
-- [斯坦福《如何工程化地构建 AI 智能体》18P](https://www.bilibili.com/video/BV1LpkszXEDu)
-- [《Langfuse 企业级指南》26P](https://www.bilibili.com/video/BV1WYx16BEm7)
-- [《Agent 系统设计 05：Langfuse 评测闭环》17 分钟](https://www.bilibili.com/video/BV1B8a96PEf6)
-- [《Agent 评测全流程》20 分钟](https://www.bilibili.com/video/BV1aGyLzxEKQ)
-- [胡泊《大厂如何做 Agent 评测》65 分钟](https://www.bilibili.com/video/BV1RzYj6xEpu)
-- [《抓包拆解 Claude Code》13 分钟](https://www.bilibili.com/video/BV1AuzkBREhx)
-</details>
-
-<details>
-<summary>365天·P5-P6 系统设计与面试（10）</summary>
-
-- [系统设计中文配音 20P](https://www.bilibili.com/video/BV1175g6rEBf)
-- [Scott Shi《系统设计面试》25P](https://www.bilibili.com/video/BV1aKETzTEK3)
-- [《系统设计面试 6 个技巧》12 分钟](https://www.bilibili.com/video/BV19f4y1a7DZ)
-- [《高并发系统设计》16 分钟](https://www.bilibili.com/video/BV1BQS2YtEZ5)
-- [《Python 面试八股》74P](https://www.bilibili.com/video/BV16f4y1f7Hg)
-- [《Agent 面经》30P](https://www.bilibili.com/video/BV1aQMX6oEni)
-- [徐庶《Agent 面试 48 题》48P](https://www.bilibili.com/video/BV1HnJX6MERz)
-- [《AI 面试 100 集》109P](https://www.bilibili.com/video/BV1T5326zEyQ)
-- [《我的 AI Agent 面试复盘》36 分钟](https://www.bilibili.com/video/BV1hubZ6WEfU)
-- [《LeetCode Hot100 动画》100P](https://www.bilibili.com/video/BV1Gjy7zhEA6)
-</details>
+- 01 Java 文件夹只放 Java/后端/大厂面试相关内容；02 AI 文件夹只放 Python/LLM/Agent 相关内容；03 只放已掌握的前端，不再新增。
+- 共用基础设施（Docker/Nginx/CI/Redis/系统设计/Hot100）允许同时存在于 01 和 02，避免两条路线互相找课。
+- 每个阶段开始前检查一次视频是否下架；下架就按「同主题 + 高收藏 + 近一年」补一个。
+- 新视频先判断属于哪条路线，再放进对应文件夹；不要新建第 4 个学习文件夹。
+- 这份文档只做学习路线和课程对照，不替代 learning-goal.md / PLAN.md。
