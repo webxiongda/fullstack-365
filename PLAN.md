@@ -117,10 +117,10 @@
 | 4 | 新增"动画"页 + 导航：按阶段分组、已看进度、单独播放页；今天页有当天动画入口 | 浏览器 1280 / 390：列表、播放、导航可见、无横向溢出 | ✅ |
 | 5 | 学习闭环：`state.anim` 多设备合并、效果页显示已看数、方法页补"分段动画 + 先猜后看"依据 | state.test 新增合并用例；浏览器效果页数字、method 文案 | ✅ |
 | 6 | 文档与扩展规范：README、`web/data/anim/SPEC.md`（后续阶段照模板补） | 文档链接可点、模板能被测试识别 | ✅ |
-| 7 | 全量自测 + 推送 GitHub；部署阿里云待确认 | `npm test` / `npm run check` / 全局自测；ego-browser | ⬜ |
+| 7 | 全量自测 + 推送 GitHub；部署阿里云待确认 | `npm test` / `npm run check` / 全局自测；ego-browser | ✅ 推送 / ⏳ 部署 |
 
 自测记录（2026-12-13）：
-- `npm test`：56 个测试全过（新增 anim.test 6 个、state 合并 1 个）。
+- `npm test`：57 个测试全过（新增 anim.test 7 个、state 合并 1 个）。
 - `npm run check`：结构校验 + 56 个测试 + 内容审计全过（HTML 结构问题 0）。
 - `npm run validate`：313 段课程代码本次实际运行，输出全部一致。
 - 全局规则自测：`python3 -m unittest discover -s ~/.agents/tests -v`，46 个通过（1 skipped）。

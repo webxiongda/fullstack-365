@@ -6,6 +6,8 @@ const path = require('node:path');
 global.window = {};
 require(path.join(__dirname, '../web/data/plan.js'));
 require(path.join(__dirname, '../web/data/anims.js'));
+global.window.matchMedia = () => ({ matches: false });
+require(path.join(__dirname, '../web/anim.js'));
 const { PLAN, ANIMS } = window;
 
 const VOID = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'wbr']);
@@ -91,6 +93,15 @@ test('反例：HTML 不闭合 / data-k 重复会被检查器发现', () => {
   const dup = keysOf('<div data-k="a"></div><div data-k="a"></div>');
   assert.strictEqual(new Set(dup).size, dup.length - 1);
   assert.strictEqual(balance('<div><span></span></div>').length, 0);
+});
+
+test('播放器：id 查不到时返回 null，不会拿到 Object.prototype', () => {
+  assert.strictEqual(window.ANIM.byId('__proto__'), null);
+  assert.strictEqual(window.ANIM.byId('constructor'), null);
+  assert.strictEqual(window.ANIM.byId('toString'), null);
+  assert.strictEqual(window.ANIM.byId('event-loop').day, 23);
+  assert.strictEqual(window.ANIM.byDay(23).id, 'event-loop');
+  assert.strictEqual(window.ANIM.byDay(24), null);
 });
 
 test('首页加载了动画数据与播放器，导航有入口', () => {

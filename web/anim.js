@@ -4,7 +4,8 @@
 // 对外：window.ANIM = { list, byId, byDay, player, bind }
 (() => {
   const SCENES = (window.ANIMS || []).slice().sort((a, b) => a.day - b.day);
-  const MAP = Object.fromEntries(SCENES.map(s => [s.id, s]));
+  const MAP = Object.create(null);
+  SCENES.forEach(s => { MAP[s.id] = s; });
   const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const SPEEDS = [1, 1.5, 2];
   const BASE_MS = 2600;
