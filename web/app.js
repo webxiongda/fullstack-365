@@ -1,6 +1,7 @@
 (() => {
   const { START, PHASES, WEEKS, MILESTONES, days } = window.PLAN;
   const DAYS = window.DAYS, METHOD = window.METHOD, VIS = window.VISUALS || {};
+  const ANIM = window.ANIM || { list: [], byId: () => null, byDay: () => null, player: () => '', bind: () => {} };
   const ALGO = window.ALGO, PROJ = window.PROJECT, IV = window.INTERVIEW;
   const IDX = window.DAY_INDEX || { files: [], recall: {} };
   const FS = window.FS365_STATE;   // web/state.js：空状态、类型修正、多设备合并
@@ -335,13 +336,14 @@
   // ===== 今天 =====
   views.today = {
     html() {
-      const n = curDay(), d = days[n - 1], doneN = Object.keys(state.done).length;
+      const n = curDay(), d = days[n - 1], doneN = Object.keys(state.done).length, an = ANIM.byDay(n);
       const lag = calDay() - n, phase = PHASES.find(p => p.id === d.phase);
       const next = MILESTONES.find(m => m.day >= n) || MILESTONES.at(-1);
       const at = algoToday(), due = dueCards().length, w = projCur(), pm = PROJ.M[w - 1];
       const ck = state.checkins.includes(today()), avg = ivAvg();
       const items = [
         { ok: !!state.done[n], icon: { learn: '📘', project: '🛠️', review: '🔁' }[d.type], t: `${TYPE_LABEL[d.type]} · 第 ${n} 天：${d.title}`, s: TYPE_TIME[d.type], href: `#/day/${n}` },
+        an && { ok: !!state.anim[an.id], icon: '🎬', t: `动画：${an.title}`, s: state.anim[an.id] ? '已看过，可再看一遍' : `约 ${an.mins || 2} 分钟 · 先猜下一步再看`, href: `#/day/${n}` },
         at.p && (algoTodayCount() > 0
           ? { ok: true, icon: '🧮', t: `算法：今天已完成 ${algoTodayCount()} 道`, s: `下一道：${at.redo ? '重做 ' : ''}${at.p.id}. ${at.p.name}`, href: '#/algo' }
           : { ok: false, icon: '🧮', t: `算法：${at.redo ? '重做 ' : ''}${at.p.id}. ${at.p.name}`, s: `${at.p.group}${at.dueN > 1 ? ` · 还有 ${at.dueN - 1} 道待重做` : ''}`, href: '#/algo' }),
@@ -407,10 +409,72 @@
     const cls = a === undefined ? '' : j === q.ans ? 'right' : j === a ? 'wrong' : '';
     return `<button class="opt ${cls}" data-q="${i}" data-o="${j}" ${a !== undefined ? 'disabled' : ''}>${esc(q.opts[j])}</button>`;
   }).join('')}</div>${a !== undefined ? `<div class="explain" tabindex="-1">${a === q.ans ? '✓ 正确。' : '✗ 错了。'}${esc(q.explain)}</div>` : ''}</div>`;
+  // 机制动画：课程页和动画库共用；看完记进 state.anim，预测答错 / 复述卡进复习卡
+  function animCard(q, a, scene, msg) {
+    if (Object.values(allCards()).some(c => c.q === q)) return toast('这张卡已经在复习里了');
+    addCard(q, a, `动画：${scene.title}`); save(); toast(msg || '已加进复习卡');
+  }
+  function bindAnims() {
+    $$('#app .anim[data-anim]').forEach(el => {
+      const sc = ANIM.byId(el.dataset.anim);
+      if (!sc) return;
+      ANIM.bind(el, sc, {
+        onDone: () => { state.anim[sc.id] = today(); save(); },
+        onWrong: q => animCard(`动画预测：${q.q}`, `${q.opts[q.ans]}。${q.why}`, sc, '猜错了，这道预测已加入复习卡'),
+        addCard: (q, a) => animCard(q, a, sc),
+      });
+    });
+  }
+
+  // ===== 动画库 =====
+  views.anim = {
+    html(arg) {
+      const sc = arg && ANIM.byId(arg);
+      if (sc) {
+        const d = days[sc.day - 1];
+        return `<div class="card an-page">
+          <div class="row"><a class="btn" href="#/anim">← 动画库</a><span class="sub">第 ${sc.day} 天 · 第 ${sc.week} 周 · ${esc(d.theme)}</span></div>
+          <div style="margin-top:12px">${ANIM.player(sc, { watched: !!state.anim[sc.id] })}</div>
+          <div class="row" style="margin-top:14px"><a class="btn primary" href="#/day/${sc.day}">去第 ${sc.day} 天课程 →</a><span class="sub">动画是引子，完整讲解、代码和题目在课程页</span></div>
+        </div>`;
+      }
+      const watched = ANIM.list.filter(s => state.anim[s.id]).length;
+      const groups = PHASES.map(p => ({ p, list: ANIM.list.filter(s => s.week >= p.weeks[0] && s.week <= p.weeks[1]) })).filter(x => x.list.length);
+      const card = s => {
+        const d = days[s.day - 1];
+        return `<a class="an-card" href="#/anim/${s.id}" style="--c:${s.color || 'var(--accent)'}">
+          <span class="an-ico">▶</span>
+          <span class="an-info"><b>${s.title}</b><i>第 ${s.day} 天 · 第 ${s.week} 周 · ${esc(d.theme)}</i><span>${s.intro}</span></span>
+          <span class="an-st ${state.anim[s.id] ? 'ok' : ''}">${state.anim[s.id] ? '已看过 ✓' : `${s.steps.length} 步 · 约 ${s.mins || 2} 分钟`}</span>
+        </a>`;
+      };
+      return `<div class="card"><div class="hero"><div><h1>机制动画</h1>
+        <p class="sub" style="margin:0">把"谁先执行、状态怎么变"画成一步一步的过程。先猜下一步，再看结果，最后闭卷复述——猜错和复述都会变成复习卡。</p></div>
+        <div class="stat" style="text-align:right"><span class="sub">已看</span><b>${watched} / ${ANIM.list.length}</b></div></div>
+        <div class="vis" style="margin-top:14px"><div class="pipe an-steps">
+          <div class="pn"><div class="ring" style="--c:#6c8cff">1</div><b>先猜</b><span>下一步会发生什么</span></div><div class="pa"></div>
+          <div class="pn"><div class="ring" style="--c:#b18cff">2</div><b>再看</b><span>单步播放 / 回退</span></div><div class="pa"></div>
+          <div class="pn"><div class="ring" style="--c:#f5b94a">3</div><b>复述</b><span>闭卷讲一遍</span></div><div class="pa"></div>
+          <div class="pn"><div class="ring" style="--c:#3ecf8e">4</div><b>进复习</b><span>按间隔重复</span></div>
+        </div></div></div>
+        ${groups.map(({ p, list }) => `<div class="phase-head"><h2 style="color:${p.color}">${p.name}</h2><span class="sub">第 ${p.weeks[0]}～${p.weeks[1]} 周</span></div><div class="card">${list.map(card).join('')}</div>`).join('')}
+        <div class="card"><h3>为什么动画要"手动一步一步看"</h3>
+          <p>连续播放很容易产生"我看懂了"的错觉。这里每个动画默认停在每一步，关键步骤先让你猜，猜完再揭晓；看不懂可以回退，看完还要用自己的话复述。研究依据见<a href="#/method">方法</a>页的"分段动画 + 先猜后看"。</p>
+          <p class="sub">目前覆盖第 2～27 周最需要"看过程"的机制；后面阶段按同一套模板补，新增规范在 <code>web/data/anim/SPEC.md</code>。</p></div>`;
+    },
+    bind(arg) {
+      bindAnims();
+      if (arg && ANIM.byId(arg)) {
+        const el = $('#app .anim');
+        if (el) el.focus({ preventScroll: true });
+      }
+    },
+  };
+
   views.day = {
     html(arg) {
       const n = Math.min(365, Math.max(1, parseInt(arg, 10) || curDay()));
-      const d = days[n - 1], L = DAYS[n], done = !!state.done[n];
+      const d = days[n - 1], L = DAYS[n], done = !!state.done[n], scene = ANIM.byDay(n);
       const nav = `<div class="lesson-nav">${n > 1 ? `<a class="btn" href="#/day/${n - 1}">← 第 ${n - 1} 天</a>` : '<span></span>'}
         <a class="btn" href="#/plan">计划</a>${n < 365 ? `<a class="btn" href="#/day/${n + 1}">第 ${n + 1} 天 →</a>` : '<span></span>'}</div>`;
       const header = `<div class="card ${done ? 'done-box' : ''}">
@@ -434,7 +498,10 @@ cd ..                                # 之后的命令都在仓库根目录运�
             <div class="sub">练习代码放在 practice/my/，不进 Git。check 通过后才能看 <code>node practice/day.js ${n} answer</code> 参考答案。</div></details></div>
           <div class="sub">先猜输出，再点开：</div>
           <div class="out hide" id="outBox" data-keep="out"><pre>${esc(L.code.output)}</pre><div class="reveal"><button id="revealOut">我猜好了，看真实输出</button></div></div></div>` : '';
-        body = `${VIS[n] ? `<div class="card"><h3>① 一张图看懂（先看这里）</h3><div class="vis">${VIS[n]}</div></div>` : ''}
+        body = `${(VIS[n] || scene) ? `<div class="card"><h3>① ${scene ? '先看懂：动画 + 一张图' : '一张图看懂（先看这里）'}</h3>
+            ${scene ? `<div class="an-inline"><div class="an-first-hint">▶ 先动起来看：每一步先猜，再看结果；看完用一句话复述。</div>${ANIM.player(scene, { watched: !!state.anim[scene.id] })}</div>` : ''}
+            ${scene && VIS[n] ? `<h4 class="vt" style="margin:18px 0 10px">看完动画，再看这张总结图</h4>` : ''}
+            ${VIS[n] ? `<div class="vis">${VIS[n]}</div>` : ''}</div>` : ''}
           <div class="card"><details class="detail" data-keep="theory" ${VIS[n] ? '' : 'open'}><summary>② 详细讲解（看懂大图后再展开）</summary><div class="section">${L.theory}</div></details></div>
           ${code}
           <div class="card"><h3>④ 猜输出（检索练习）</h3>${quiz}</div>
@@ -477,6 +544,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
     },
     bind(arg) {
       const n = Math.min(365, Math.max(1, parseInt(arg, 10) || curDay())), L = DAYS[n], d = days[n - 1];
+      bindAnims();
       $$('.opt').forEach(b => (b.onclick = () => {
         const i = +b.dataset.q; state.quiz[n] = state.quiz[n] || {};
         if (state.quiz[n][i] !== undefined) return;
@@ -837,6 +905,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
           <div class="stat"><span class="sub">复习留存率（30 天）</span><b style="color:${color(ret)}">${ret === null ? '—' : ret + '%'}</b><span class="sub">复习 ${log.length} 次</span></div>
           <div class="stat"><span class="sub">错题</span><b>${wrongN}</b><span class="sub">待巩固 ${wrongPending} 道</span></div>
           <div class="stat"><span class="sub">已牢固的卡片</span><b>${mastered} / ${cards.length}</b><span class="sub">间隔达到 30 天以上</span></div></div>
+        <div class="sub" style="margin-top:10px">机制动画：已看 ${ANIM.list.filter(s => state.anim[s.id]).length} / ${ANIM.list.length} · <a href="#/anim">去动画库</a></div>
         <h3 style="margin-top:16px">建议</h3><ul class="advice">${advice.map(a => `<li>${esc(a)}</li>`).join('')}</ul></div>
       <div class="card"><h3>最近 14 天</h3><div class="actbars">${act.map(a => `<div class="ab" title="${a.d}：课程 ${a.lessons}，算法 ${a.algo}，复习 ${a.rev}"><i style="height:${(a.lessons * 3 + a.algo * 2 + a.rev) / maxAct * 100}%"></i><span>${a.d.slice(8)}</span></div>`).join('')}</div>
         <div class="sub">柱子高度 = 课程 ×3 + 算法 ×2 + 复习次数</div></div>
@@ -856,7 +925,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
           <div class="sub">来源：${m.src.map(s => `<a href="${s[1]}" target="_blank" rel="noopener">${esc(s[0])}</a>`).join('、')}</div>
           <div class="how"><b>本站怎么做：</b>${esc(m.how)}</div></div>`).join('')}</div>
         <div class="card"><h2>每周节奏（约 10～12 小时）</h2><table>
-          <tr><th>第 1～5 天 · 课程日</th><td>1 小时课（大图 + 讲解 + 猜输出 + 动手 + 闭卷总结）+ 可选 1 道 Hot 100 算法（约 20 分钟，每周至少 3 道）</td></tr>
+          <tr><th>第 1～5 天 · 课程日</th><td>1 小时课（动画 / 大图 + 讲解 + 猜输出 + 动手 + 闭卷总结）+ 可选 1 道 Hot 100 算法（约 20 分钟，每周至少 3 道）</td></tr>
           <tr><th>第 6 天 · 项目日</th><td>3 小时，完成一个项目里程碑，提交 GitHub 并让 AI review</td></tr>
           <tr><th>第 7 天 · 复盘日</th><td>2 小时，闭卷周测 + 复习卡 + 一轮 AI 模拟面试，薄弱点进复习卡</td></tr></table>
           <h2 style="margin-top:16px">为什么先打 AI 全栈基本盘，再深挖 Agent</h2>
@@ -966,6 +1035,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
     }
     const y = window.scrollY, same = location.hash === lastHash, kept = same ? keepState() : {};
     document.onkeydown = null;
+    ANIM.stopAll && ANIM.stopAll();
     $('#app').innerHTML = v.html(arg);
     if (same) restoreKeep(kept);
     lastHash = location.hash;

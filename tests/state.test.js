@@ -49,6 +49,7 @@ function lost(m, ...states) {
     for (const j of s.jobs) if (!m.jobs.some(x => x.id === j.id)) miss.push('job ' + j.id);
     for (const d of s.checkins) if (!m.checkins.includes(d)) miss.push('checkin ' + d);
     for (const n of Object.keys(s.notes)) if (s.notes[n] && !m.notes[n]) miss.push('note ' + n);
+    for (const id of Object.keys(s.anim || {})) if (!m.anim?.[id]) miss.push('anim ' + id);
     for (const e of s.reviewLog) if (!m.reviewLog.some(x => x.d === e.d && x.c === e.c)) miss.push('review ' + e.d + ' ' + e.c);
   }
   return miss;
@@ -91,6 +92,15 @@ test('冲突规则：完成日期取较早、笔记不被空值覆盖、算法�
   assert.strictEqual(m.notes[3], '旧设备写的总结');
   assert.strictEqual(m.algo[1].log.length, 2);
   assert.strictEqual(m.proj[1].status, 'done');
+});
+
+test('看过的机制动画：两台设备取并集，两边都看过取较早日期', () => {
+  const a = clone(base()), b = clone(base());
+  a.anim = { generator: '2026-12-15' }; a.updatedAt = 2000;
+  b.anim = { generator: '2026-12-17', 'event-loop': '2026-12-16' }; b.updatedAt = 3000;
+  const m = S.merge(a, b);
+  assert.deepStrictEqual(m.anim, { generator: '2026-12-15', 'event-loop': '2026-12-16' });
+  assert.deepStrictEqual(S.merge(b, a), m, '合并与顺序无关');
 });
 
 test('删除的投递记录不会被另一台设备的旧数据带回来', () => {

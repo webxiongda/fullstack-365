@@ -7,7 +7,7 @@ window.VISUALS = {};
 window.VISUALS.hour = `
 <div class="pipe">
   <div class="pn"><div class="ring" style="--c:#b18cff">5'</div><b>复习卡</b><span>先清到期的卡</span></div><div class="pa"></div>
-  <div class="pn"><div class="ring" style="--c:#6c8cff">20'</div><b>看懂</b><span>大图 → 讲解 → 猜输出</span></div><div class="pa"></div>
+  <div class="pn"><div class="ring" style="--c:#6c8cff">20'</div><b>看懂</b><span>动画 / 大图 → 讲解 → 猜输出</span></div><div class="pa"></div>
   <div class="pn"><div class="ring" style="--c:#f5b94a">25'</div><b>敲会</b><span>VS Code 里 check 到通过</span></div><div class="pa"></div>
   <div class="pn"><div class="ring" style="--c:#3ecf8e">10'</div><b>做题 + 总结</b><span>闭卷写 3 句</span></div><div class="pa"></div>
   <div class="pn"><div class="ring" style="--c:#ff7eb6">20'</div><b>1 道算法</b><span>可选，每周至少 3 道</span></div>

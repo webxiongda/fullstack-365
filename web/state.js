@@ -3,7 +3,7 @@
 // 合并规则：能并集的都并集（完成的天、答题、卡片、打卡、算法、投递……），
 // 两边改了同一项时按字段取舍。结果与参数顺序无关，合并后再和任一边合并也不会变，两台设备最终一致。
 (() => {
-  const blank = () => ({ done: {}, quiz: {}, wrongCards: {}, reviewLog: [], quizOk: {}, notes: {}, cards: {}, custom: {}, checkins: [], algo: {}, proj: {}, projDesc: '', iv: [], ivCur: null, jobs: [], deleted: {}, updatedAt: 0 });
+  const blank = () => ({ done: {}, quiz: {}, wrongCards: {}, reviewLog: [], quizOk: {}, notes: {}, cards: {}, custom: {}, checkins: [], algo: {}, proj: {}, projDesc: '', iv: [], ivCur: null, jobs: [], deleted: {}, anim: {}, updatedAt: 0 });
   const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
   const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
   const keys = (...objs) => [...new Set(objs.flatMap(o => (isObj(o) ? Object.keys(o) : [])))].sort();
@@ -24,7 +24,7 @@
 
   // 没有任何学习记录（空笔记不算）
   const filled = v => (Array.isArray(v) ? v.length > 0 : isObj(v) ? Object.values(v).some(x => x !== '' && x != null) : !!v);
-  const isBlank = s => { const n = normalize(s); return !['done', 'quiz', 'cards', 'custom', 'algo', 'proj', 'notes', 'iv', 'jobs', 'checkins', 'reviewLog', 'projDesc', 'ivCur'].some(k => filled(n[k])); };
+  const isBlank = s => { const n = normalize(s); return !['done', 'quiz', 'cards', 'custom', 'algo', 'proj', 'notes', 'iv', 'jobs', 'checkins', 'reviewLog', 'projDesc', 'ivCur', 'anim'].some(k => filled(n[k])); };
 
   // 复习记录：新记录带卡片 id，按"日期 + 卡片"去重（同一张卡一天最多复习一次）；
   // 旧记录没有 id，同样内容按两边各自的条数取多的一边
@@ -63,6 +63,8 @@
 
     // 完成的天：并集，两边都完成取较早的日期
     for (const n of keys(a.done, b.done)) out.done[n] = [a.done[n], b.done[n]].filter(Boolean).sort()[0];
+    // 看过的机制动画：并集，两边都看过取较早的日期
+    for (const id of keys(a.anim, b.anim)) out.anim[id] = [a.anim[id], b.anim[id]].filter(Boolean).sort()[0];
 
     // 答题：按（天，题）合并；quiz 和 quizOk 成对取自同一边，保证对错一致
     for (const n of keys(a.quiz, b.quiz)) {

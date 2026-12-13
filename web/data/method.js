@@ -38,6 +38,12 @@ window.METHOD = [
     how: '每周一个项目日，52 个里程碑都落在同一个项目 YokeAgent 上：第 8 周后端骨架上线，第 16 周 AI 全栈 v1 上线，第 26 周 Agent 平台 v2，第 36 周工程化完成，第 40 周 YokeDev 端到端演示。',
   },
   {
+    name: '分段动画 + 先猜后看',
+    finding: 'Mayer 的多媒体学习研究建议把连续动画切成学习者可控的小段（分段原则）；Richland 等人的"预测试"实验发现，先猜再学即使猜错，也比直接学记得更牢。',
+    src: [['Mayer《Multimedia Learning》', 'https://doi.org/10.1017/CBO9780511811678'], ['Richland et al. 2009 预测试效应', 'https://doi.org/10.1037/a0016496']],
+    how: '机制动画按 4～6 步拆开，默认手动下一步；关键步骤先让你猜"下一步会发生什么"，猜错自动进复习卡；看完用一句话复述，再进复习卡按 1 / 3 / 7 天复习。',
+  },
+  {
     name: '把 AI 当教练，不当答案机',
     finding: 'Bastani 等人在高中数学课的实验中，不受限地使用 GPT-4 练习后，撤掉 AI 时成绩比从未使用的学生低 17%；加了"只给提示"限制的 GPT Tutor 基本消除了这种负面影响。',
     src: [['Bastani et al.（PNAS 2025）', 'https://pmc.ncbi.nlm.nih.gov/articles/PMC12232635/']],
