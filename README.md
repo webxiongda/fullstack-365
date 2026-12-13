@@ -65,6 +65,10 @@ node practice/day.js 25 check     # 运行你的代码，和课程真实输出�
 | 第 6 天 · 项目日 | 3 小时，完成 YokeAgent 的一个里程碑 |
 | 第 7 天 · 复盘日 | 2 小时，闭卷周测 + AI 模拟面试 |
 
+## B 站配套课程
+
+按 52 周路线整理了 6 个收藏夹、53 个免费视频，每周只看指定 P：见 [bilibili-courses.md](bilibili-courses.md)。
+
 旧的 Java 全栈路线（2026-12-09 版）备份在 git tag `v1-java-route`。
 
 ## 主线项目
