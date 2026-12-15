@@ -2,7 +2,7 @@
 
 一个给**前端 / 全栈工程师转 AI Agent 开发**用的 365 天学习站。前 16 周用 Python 打 AI 全栈基本盘，之后 36 周深挖 Agent，目标是武汉的 AI Agent 开发 / 平台研发岗。每天 1 小时课，每周一个项目里程碑和一次模拟面试。纯静态页面 + 一个零依赖的 Node 同步服务，没有构建步骤。
 
-- 365 天课程全部完成：每天有"一张图看懂"大图、详细讲解、本课新名词、可运行代码、猜输出题、回忆卡、动手任务
+- 365 天课程全部完成：每天有"一张图看懂"大图、把讲解拆成知识点的知识流程图、详细讲解、本课新名词、可运行代码、猜输出题、回忆卡、动手任务
 - 10 个机制动画：生成器暂停恢复、装饰器、事件循环、Semaphore、FastAPI 请求、JWT、Tool Calling、Agent Loop、断点续跑、RAG 等；默认单步播放，关键步骤先猜下一步，猜错和看完复述都会进复习卡
 - 313 段代码在 Python 3.12 / Node 24 上实际运行过（大模型用本地假模型，不联网），页面上的输出就是真实输出；依赖都固定版本
 - 52 个项目里程碑、6 个阶段；Agent 相关的库（LangGraph、MCP、OpenAI Agents SDK 等）更新快，每个阶段开始前建议重跑校验并按新版本更新课程
@@ -85,6 +85,7 @@ B 站收藏夹已重整为 3 个：01 Java 全栈、02 AI Agent、03 前端归�
 | 页面 | 作用 |
 |---|---|
 | 今天 | 今日清单：课程、算法、复习卡、项目、模拟面试 |
+| 课程 | 一张图看懂 + 知识流程图（点节点展开）+ 可运行代码 + 猜输出 + 动手任务；大图可放大查看 |
 | 计划 | 365 天总表 + 阶段大图 |
 | 动画 | 机制动画库：按阶段分组、已看进度、单步播放 / 回退 / 自动播放；课程页当天有动画时置顶 |
 | 算法 | Hot 100，按"独立做出 / 看提示 / 看题解"安排重做 |
@@ -100,10 +101,10 @@ B 站收藏夹已重整为 3 个：01 Java 全栈、02 AI Agent、03 前端归�
 
 ## 开发
 
-- 课程：放在 `web/data/days/wXX.js`（XX 是该文件最后一周，每个文件两周），网页打开某天时才按需下载。生成规范见 `web/data/days/SPEC.md`。
-- 其他数据：`data/plan.js` 365 天总表，`data/project.js` 项目里程碑，`data/algo.js` Hot 100，`data/interview.js` 面试提示词，`data/visuals.js` 今天页和计划页的大图（计划页大图由 plan / project 数据生成）；`server.js` 是同步接口，`state.js` 是进度结构和多设备合并。
+- 课程：放在 `web/data/days/wXX.js`（XX 是该文件最后一周，每个文件两周），网页打开某天时才按需下载。生成规范见 `web/data/days/SPEC.md`。每天的大图会由 `web/flow.js` 自动拆成知识流程图：先扫节点，再按需展开讲解。
+- 其他数据：`data/plan.js` 365 天总表，`data/project.js` 项目里程碑，`data/algo.js` Hot 100，`data/interview.js` 面试提示词，`data/visuals.js` 今天页和计划页的大图（计划页大图由 plan / project 数据生成）；`server.js` 是同步接口，`state.js` 是进度结构、按条目时间戳的多设备合并；`flow.js` 是知识流程图。
 - 365 天本地文件夹：`node scripts/build-study-days.js` 从课程数据生成 `study-days/`（每天 README + example + practice + expected）；`node --test tests/study-days.test.js` 校验结构和 CLI。
-- 改了课程后：`npm run build:index` 重建索引（索引里带每个课程文件的内容哈希，浏览器按哈希长期缓存）。
+- 改了课程后：`npm run build:index` 重建索引（`data/days/index.js` 只放课程文件哈希，`data/days/recall.js` 放全部回忆卡，浏览器按哈希长期缓存、回忆卡按需加载）。
 - 检查：
   - `npm run check`：结构校验 + 全部测试 + 内容审计（提交前跑这个，约 10 秒）。
   - `npm run validate`：校验 365 天结构，并实际运行所有标记为已验证的代码（Python 代码用 uv 安装固定版本依赖，约 1 分钟）。

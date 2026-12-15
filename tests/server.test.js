@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 
 let upstream, app, base, lastUpstreamBody, dir;
 const PASS = 'test-pass-123';
@@ -140,6 +141,37 @@ test('损坏的进度文件：读取当作空，下一次写入能恢复', async
 test('超过 2MB 的进度返回 413，客户端能收到响应', async () => {
   const r = await put('sync-key-big', { state: { done: {}, updatedAt: 1, notes: { 1: 'x'.repeat(2.1 * 1024 * 1024) } }, rev: 0 });
   assert.strictEqual(r.status, 413);
+});
+
+const rawGet = (p, headers) => new Promise((ok, fail) => http.get(base + p, { headers }, r => {
+  const chunks = []; r.on('data', c => chunks.push(c)); r.on('end', () => ok({ status: r.statusCode, headers: r.headers, body: Buffer.concat(chunks) }));
+}).on('error', fail));
+
+test('GET 带 X-Sync-Rev：版本没变返回 204，不下载整份进度', async () => {
+  const k = 'sync-key-rev';
+  await put(k, { state: st(1, 1), rev: 0 });
+  const same = await fetch(base + '/api/state', { headers: { 'X-Sync-Key': k, 'X-Sync-Rev': '1' } });
+  assert.strictEqual(same.status, 204);
+  assert.strictEqual(await same.text(), '');
+  const changed = await fetch(base + '/api/state', { headers: { 'X-Sync-Key': k, 'X-Sync-Rev': '0' } });
+  assert.strictEqual(changed.status, 200);
+  assert.strictEqual((await changed.json()).rev, 1);
+});
+
+test('服务器还没有进度时，带 X-Sync-Rev: 0 也返回 204', async () => {
+  const empty = await fetch(base + '/api/state', { headers: { 'X-Sync-Key': 'sync-key-empty-rev', 'X-Sync-Rev': '0' } });
+  assert.strictEqual(empty.status, 204);
+});
+
+test('进度较大时按 Accept-Encoding: gzip 压缩返回，客户端能正常解开', async () => {
+  const k = 'sync-key-abc';                       // 复用已有口令，不占用新的口令配额
+  const big = { done: { 1: '2026-12-14' }, updatedAt: 1, notes: { 1: 'x'.repeat(3000) } };
+  const cur = await get(k);
+  assert.strictEqual((await put(k, { state: big, rev: cur.body.rev })).status, 200);
+  const r = await rawGet('/api/state', { 'X-Sync-Key': k, 'Accept-Encoding': 'gzip' });
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(r.headers['content-encoding'], 'gzip');
+  assert.deepStrictEqual(JSON.parse(zlib.gunzipSync(r.body).toString()), { state: big, rev: cur.body.rev + 1 });
 });
 
 test('同步口令数量有上限：满了新口令返回 507，已有口令照常写', async () => {

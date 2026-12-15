@@ -12,6 +12,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const SECURITY_HEADERS = require('./security-headers.json');
 
 const PORT = Number(process.env.PORT || 3005);
@@ -50,8 +51,13 @@ setInterval(() => aiHits.clear(), 600_000).unref();
 
 const send = (res, code, obj) => {
   if (res.headersSent) return res.end();
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-  res.end(JSON.stringify(obj));
+  const body = Buffer.from(JSON.stringify(obj));
+  const accept = String((res.req && res.req.headers['accept-encoding']) || '');
+  const gz = body.length > 1024 && /\bgzip\b/.test(accept);
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  if (gz) { headers['Content-Encoding'] = 'gzip'; headers.Vary = 'Accept-Encoding'; }
+  res.writeHead(code, headers);
+  res.end(gz ? zlib.gzipSync(body) : body);
 };
 const sha = s => crypto.createHash('sha256').update(s).digest();
 const safeEq = (a, b) => crypto.timingSafeEqual(sha(a), sha(b));
@@ -105,7 +111,14 @@ function handleState(req, res) {
   if (req.method === 'GET') {
     let cur;
     try { cur = readEntry(file); } catch { return send(res, 500, { error: 'read failed' }); }
-    return send(res, 200, { state: cur ? cur.state : null, rev: cur ? cur.rev : 0 });
+    const rev = cur ? cur.rev : 0;
+    // 客户端带上自己最后见过的版本号；服务器没变化就回 204，省掉整份进度的下载
+    const want = Number(req.headers['x-sync-rev']);
+    if (Number.isInteger(want) && want === rev && (!cur || cur.state)) {
+      res.writeHead(204, { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      return res.end();
+    }
+    return send(res, 200, { state: cur ? cur.state : null, rev });
   }
   if (req.method === 'PUT') {
     return readBody(req, res, MAX_STATE, body => {

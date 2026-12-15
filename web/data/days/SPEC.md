@@ -50,7 +50,7 @@ Object.assign(window.VISUALS, {
 |---|---|
 | `goal` | 一句话：今天学完能做到什么 |
 | `why` | 一句话：为什么重要（面试 / YokeAgent 里的用处） |
-| `theory` | HTML，详细讲解。用 `<p> <ul><li> <table> <code> <pre> <b>`，约 1000～2000 字。课程日开头放"本课新名词"表（`<table class="terms">`，见样例），**最后必须有** `<p><b>面试这样答：</b>……</p>`（30 秒标准回答） |
+| `theory` | HTML，详细讲解。用 `<p> <ul><li> <table> <code> <pre> <b>`，约 1000～2000 字。课程日开头放"本课新名词"表（`<table class="terms">`，见样例），**最后必须有** `<p><b>面试这样答：</b>……</p>`（30 秒标准回答）。**每个知识小节用 `<h4>标题</h4>` 或 `<p><b>标题</b>` 开头**，网站会自动拆成知识流程图；`标准答案`、`追问链`、`30 秒答：` 这类行内标签不要单独成段做小标题 |
 | `code` | 课程日必须有，项目日 / 复盘日可选。见第 5 节 |
 | `quiz` | 课程日、项目日 ≥ 3 道；**复盘日 ≥ 5 道，覆盖本周 5 天的内容**。格式 `{ code, opts, ans, explain }`，`code` 是题干（可以是代码或问题），`ans` 是正确选项下标，选项不能重复。猜输出题的答案必须是你实际运行得到的 |
 | `recall` | 2～3 张回忆卡 `[问题, 答案]`，答案一两句话，就是面试标准答案的浓缩 |
@@ -99,7 +99,7 @@ code: { file: 'day40_redis_lock.py', verified: false, env: '需要本地 Redis 7
 
 ## 7. 大图（VISUALS）规则
 
-每天一张，顺序固定：**一句话结论 `tldr` → 生活比喻 `meta` → 1～3 个图形块 → 名词小抄 `gloss`（最后）**。
+每天一张，顺序固定：**一句话结论 `tldr` → 生活比喻 `meta` → 1～3 个图形块 → 名词小抄 `gloss`（最后）**。这张大图负责"一眼看懂"；知识点之间的先后关系由 `web/flow.js` 从 theory 的小节标题自动生成流程图，不用在 VISUALS 里重复画。
 
 - 只能用样例里出现过的组件和类名：`tldr` `meta` `vt` `pipe`/`pn`/`ring`/`pa` `nest`/`nb`/`n1`/`n2`/`n3`/`nl` `pair`/`box`/`wrong`/`right` `duo`/`side`/`a`/`b`/`sr`/`ok`/`bad` `traps`/`trap` `cups`/`cup`/`cup-n` `mem`/`mrow`/`vars`/`var`/`ma`/`mo`/`pool`/`heap`/`zl`/`obj` `steps`/`st` `arr`/`al`/`z` `tree`/`tn`/`tk`/`top`/`shared` `gates`/`gt`/`g-in`/`g-chk`/`g-safe` `sock`/`sk-c`/`sk-p`/`sk`/`future` `rec`/`chips`/`lock` `tower`/`roof`/`fl`/`fl-l`/`fl-r`/`base` `wk`/`wd` `gloss`（以及样例里的 `tag` `say` `emo` `txt` 等子元素类名）。用了未定义的类名校验器会报错。
 - 颜色用 `style="--c:#6c8cff"` 这类变量（样例里的色值：`#6c8cff #b18cff #f5b94a #3ecf8e #ff6b6b #ff7eb6 #8b91a5`）。

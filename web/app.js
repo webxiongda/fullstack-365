@@ -3,7 +3,10 @@
   const DAYS = window.DAYS, METHOD = window.METHOD, VIS = window.VISUALS || {};
   const ANIM = window.ANIM || { list: [], byId: () => null, byDay: () => null, player: () => '', bind: () => {} };
   const ALGO = window.ALGO, PROJ = window.PROJECT, IV = window.INTERVIEW;
-  const IDX = window.DAY_INDEX || { files: [], recall: {} };
+  const IDX = window.DAY_INDEX || { files: [], recallHash: '' };
+  const FLOW = window.FLOW365 || { sections: h => [{ title: '详细讲解', brief: '', body: h || '' }], flowHtml: () => '', detailHtml: h => '' };
+  // 回忆卡数据单独放 recall.js：首屏只加载很小的 index.js，进复习页或空闲时再按需加载
+  let RECALL = window.DAY_RECALL || null;
   const FS = window.FS365_STATE;   // web/state.js：空状态、类型修正、多设备合并
 
   // 课程按需加载：打开某天时才下载对应的 wXX.js；索引里带内容哈希，文件一变地址就变，浏览器可以长期缓存
@@ -19,6 +22,18 @@
       document.head.appendChild(s);
     });
     return loading[f];
+  }
+  let recallLoading = null;
+  function loadRecall() {
+    if (RECALL) return Promise.resolve(RECALL);
+    if (!recallLoading) recallLoading = new Promise((ok, fail) => {
+      const s = document.createElement('script');
+      s.src = 'data/days/recall.js' + (IDX.recallHash ? '?v=' + IDX.recallHash : '');
+      s.onload = () => { RECALL = window.DAY_RECALL || {}; ok(RECALL); };
+      s.onerror = () => { recallLoading = null; s.remove(); fail(new Error('load recall')); };
+      document.head.appendChild(s);
+    });
+    return recallLoading;
   }
   const INTERVALS = [1, 3, 7, 14, 30, 60];
   const KEY = 'fs365-state', CFG = 'fs365-sync', AICFG = 'fs365-ai';
@@ -46,6 +61,37 @@
     const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
     try { document.execCommand('copy'); toast('已复制'); } catch { toast('复制失败，请手动选择'); }
     ta.remove();
+  }
+  // 输入框防抖保存：切页面 / 关页面时统一 flush，避免输完立刻刷新丢掉最后一段文字
+  const pendingFlushes = new Set();
+  function debounceSave(fn, ms = 600) {
+    let t = null, last;
+    const run = () => { t = null; fn(last); };
+    const f = v => { last = v; clearTimeout(t); t = setTimeout(run, ms); };
+    f.flush = () => { if (t) { clearTimeout(t); run(); } };
+    pendingFlushes.add(f);
+    return f;
+  }
+  function flushPending() { for (const f of [...pendingFlushes]) f.flush(); pendingFlushes.clear(); }
+  // 大图放大查看：手机上小图看不清时，点按钮全屏看图，Esc / 点空白 / 点关闭按钮退出
+  let closeVisZoom = null;
+  function openVisZoom(html) {
+    if (closeVisZoom) closeVisZoom();
+    const m = document.createElement('div');
+    m.id = 'visModal'; m.className = 'vis-modal on';
+    m.setAttribute('role', 'dialog'); m.setAttribute('aria-modal', 'true'); m.setAttribute('aria-label', '大图放大查看');
+    m.innerHTML = `<div class="vis-modal-box"><div class="row vis-modal-bar"><span class="sub">放大看图 · 按 Esc 或点击空白处关闭</span><button type="button" id="visModalClose">关闭 ✕</button></div><div class="vis vis-zoomed">${html}</div></div>`;
+    document.body.appendChild(m);
+    document.body.style.overflow = 'hidden';
+    const onKey = e => { if (e.key === 'Escape') close(); };
+    const close = () => {
+      document.removeEventListener('keydown', onKey);
+      m.remove(); document.body.style.overflow = ''; closeVisZoom = null;
+    };
+    closeVisZoom = close;
+    m.addEventListener('click', e => { if (e.target === m) close(); });
+    m.querySelector('#visModalClose').onclick = close;
+    document.addEventListener('keydown', onKey);
   }
 
   // 极简 Markdown（先转义再加标签，AI 输出不会注入 HTML）
@@ -95,11 +141,27 @@
     return s;
   }
   const load = x => migrate(FS.normalize(x));
-  let state;
+  let state, prevFlat = new Map();
   try { state = load(JSON.parse(localStorage.getItem(KEY) || '{}')); } catch { state = load({}); }
-  const persist = () => localStorage.setItem(KEY, JSON.stringify(state));
+  function persist() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); }
+    catch { if (!persist.warned) { persist.warned = true; toast('本地存储已满，进度可能没保存，请到设置页导出备份'); } }
+  }
+  function resetFlat() { prevFlat = FS.flat(state); }
+  resetFlat();
   persist();
-  function save() { state.updatedAt = Date.now(); persist(); Sync.push(); }
+  // 保存时自动标出这次改了哪些条目（state.stamps），多设备合并按条目时间取舍，不会用旧副本盖掉另一台设备的新修改
+  function save() {
+    const now = Date.now();
+    state.updatedAt = now;
+    const changed = FS.diffStamps(prevFlat, state, now);
+    if (Object.keys(changed).length) {
+      state.stamps = state.stamps || {};
+      for (const [k, t] of Object.entries(changed)) state.stamps[k] = Math.max(t, (state.stamps[k] || 0) + 1);
+    }
+    prevFlat = FS.flat(state);
+    persist(); Sync.push();
+  }
   const checkin = () => { if (!state.checkins.includes(today())) state.checkins.push(today()); };
 
   const curDay = () => { for (let n = 1; n <= 365; n++) if (!state.done[n]) return n; return 365; };
@@ -108,12 +170,14 @@
   const allCards = () => {
     const m = {};
     const add = (n, list) => (list || []).forEach((r, i) => { m[`${n}-${i}`] = { q: r[0], a: r[1], src: `第 ${n} 天` }; });
-    Object.entries(IDX.recall).forEach(([n, list]) => add(n, list));
+    Object.entries(RECALL || {}).forEach(([n, list]) => add(n, list));
     Object.keys(DAYS).forEach(n => add(n, DAYS[n].recall));
     Object.entries(state.custom).forEach(([id, c]) => { m['c-' + id] = c; });
     return m;
   };
   const dueCards = () => { const all = allCards(); return Object.entries(state.cards).filter(([id, c]) => c.due <= today() && all[id]); };
+  // 徽标 / 今天页只需要“今天到期几张”，不用等回忆卡内容加载完
+  const dueCount = () => Object.values(state.cards).filter(c => c && c.due <= today()).length;
   function addCard(q, a, src) {
     const id = uid();
     state.custom[id] = { q, a, src };
@@ -164,7 +228,10 @@
     fail(e) { this.dot('err', '同步失败：' + e.message); },
     async req(method, body) {
       const c = this.cfg(); if (!c) throw new Error('未开启同步');
-      const r = await fetch('api/state', { method, headers: { 'Content-Type': 'application/json', 'X-Sync-Key': c.key }, body: body && JSON.stringify(body) });
+      const headers = { 'Content-Type': 'application/json', 'X-Sync-Key': c.key };
+      if (method === 'GET' && typeof c.rev === 'number') headers['X-Sync-Rev'] = String(c.rev);
+      const r = await fetch('api/state', { method, headers, body: body && JSON.stringify(body) });
+      if (r.status === 204) return { status: 204, data: null };            // 服务器没变化，不用下载进度
       if (!r.ok && r.status !== 409) throw new Error(SYNC_ERR[r.status] || 'HTTP ' + r.status);
       return { status: r.status, data: await r.json() };
     },
@@ -176,6 +243,7 @@
       const c = this.cfg(), mergeIt = !!c.dirty || c.rev === undefined;   // 旧版本的同步配置没有 rev，按"有未上传修改"处理
       const before = JSON.stringify(state);
       state = mergeIt ? FS.merge(state, load(remote)) : load(remote);
+      resetFlat();
       if (mergeIt) this.set({ dirty: true });
       if (JSON.stringify(state) !== before) { persist(); route(true); }
     },
@@ -197,7 +265,8 @@
         if (Chat.busy) return true;
         this.dot('ing', '同步中');
         try {
-          const { data } = await this.req('GET');
+          const { status, data } = await this.req('GET');
+          if (status === 204) { if (this.cfg().dirty) await this.put(); this.ok(); return true; }
           const c = this.cfg();
           if (data.rev !== c.rev) {
             if (data.state) this.absorb(data.state);
@@ -260,16 +329,24 @@
     mount(el, o) {
       const msgs = (o.msgs || []).map(m => ({ ...m }));
       el.innerHTML = `<div class="chat"><div class="chat-log"></div><div class="chat-err" hidden></div>
-        <div class="chat-in"><textarea placeholder="${esc(o.placeholder || '输入你的回答或问题')}"></textarea>
+        <div class="chat-in"><textarea aria-label="对话输入" placeholder="${esc(o.placeholder || '输入你的回答或问题')}"></textarea>
         <div class="row"><button class="primary c-send">发送</button><button class="c-stop" hidden>停止</button>
         <span class="sub">⌘ / Ctrl + Enter 发送</span><span style="flex:1"></span>${(o.extra || []).map((b, i) => `<button class="c-x ${b.cls || ''}" data-i="${i}">${esc(b.label)}</button>`).join('')}</div></div></div>`;
       const log = el.querySelector('.chat-log'), ta = el.querySelector('textarea'), err = el.querySelector('.chat-err');
       const sendBtn = el.querySelector('.c-send'), stopBtn = el.querySelector('.c-stop');
-      let ctrl = null, raf = 0;
+      let ctrl = null, raf = 0, streaming = null;
+      const msgHtml = m => m.hidden && !m.label ? '' : `<div class="msg ${m.role}"><div class="who">${m.role === 'user' ? '我' : (o.aiName || 'AI')}</div>
+          <div class="md">${m.role === 'user' ? esc(m.label || m.content).replace(/\n/g, '<br>') : (m.content ? md(m.content) : '<span class="typing">思考中…</span>')}</div></div>`;
       const render = () => {
-        log.innerHTML = msgs.map(m => m.hidden && !m.label ? '' : `<div class="msg ${m.role}"><div class="who">${m.role === 'user' ? '我' : (o.aiName || 'AI')}</div>
-          <div class="md">${m.role === 'user' ? esc(m.label || m.content).replace(/\n/g, '<br>') : (m.content ? md(m.content) : '<span class="typing">思考中…</span>')}</div></div>`).join('');
+        log.innerHTML = msgs.map(msgHtml).join('');
         log.scrollTop = log.scrollHeight;
+      };
+      // 流式输出只更新最后一条 AI 消息，避免每个动画帧重建整个聊天记录（长对话会越来越卡）
+      const paintStream = () => {
+        raf = 0;
+        if (streaming === null) return;
+        const last = log.lastElementChild, box = last && last.querySelector('.md');
+        if (box) { box.innerHTML = md(streaming); log.scrollTop = log.scrollHeight; }
       };
       const api = {
         msgs,
@@ -283,10 +360,12 @@
           const sys = typeof o.system === 'function' ? o.system() : o.system;
           try {
             await AI.stream([{ role: 'system', content: sys }, ...msgs.slice(0, -1).map(m => ({ role: m.role, content: m.content }))],
-              full => { a.content = full; cancelAnimationFrame(raf); raf = requestAnimationFrame(render); }, ctrl.signal);
+              full => { a.content = full; streaming = full; if (!raf) raf = requestAnimationFrame(paintStream); }, ctrl.signal);
           } catch (e) {
             if (e.name !== 'AbortError') { err.textContent = e.message; err.hidden = false; }
           } finally {
+            streaming = null;
+            if (raf) { cancelAnimationFrame(raf); raf = 0; }
             Chat.busy = false; sendBtn.disabled = false; stopBtn.hidden = true; el.querySelectorAll('.c-x').forEach(b => (b.disabled = false));
             if (!a.content) { msgs.pop(); msgs.pop(); if (!opt.hidden) ta.value = text; }
             render(); o.onChange && o.onChange(msgs);
@@ -339,7 +418,7 @@
       const n = curDay(), d = days[n - 1], doneN = Object.keys(state.done).length, an = ANIM.byDay(n);
       const lag = calDay() - n, phase = PHASES.find(p => p.id === d.phase);
       const next = MILESTONES.find(m => m.day >= n) || MILESTONES.at(-1);
-      const at = algoToday(), due = dueCards().length, w = projCur(), pm = PROJ.M[w - 1];
+      const at = algoToday(), due = dueCount(), w = projCur(), pm = PROJ.M[w - 1];
       const ck = state.checkins.includes(today()), avg = ivAvg();
       const items = [
         { ok: !!state.done[n], icon: { learn: '📘', project: '🛠️', review: '🔁' }[d.type], t: `${TYPE_LABEL[d.type]} · 第 ${n} 天：${d.title}`, s: TYPE_TIME[d.type], href: `#/day/${n}` },
@@ -485,28 +564,42 @@
       if (L) {
         const qs = state.quiz[n] || {};
         const quiz = (L.quiz || []).map((q, i) => quizItem(n, q, i, qs[i])).join('');
-        const code = L.code ? `<div class="card"><h3>③ 代码 Demo · ${esc(L.code.file)}（先看懂，再去 VS Code 自己敲）</h3>
+        const pad = String(n).padStart(3, '0');
+        const ksecs = FLOW.sections(L.theory || '');
+        const flow = ksecs.length > 1
+          ? `<div class="card kflow-card">
+              <div class="kflow-top"><h3>② 知识流程图 <span class="sub">${ksecs.length} 个知识点 · 点节点展开，先扫流程再看细节</span></h3>
+                <button type="button" id="kToggle">展开全部讲解</button></div>
+              ${FLOW.flowHtml(ksecs)}
+              <h4 class="vt k-detail-title">③ 按知识点展开讲解（点标题展开）</h4>
+              <div class="kdetails">${FLOW.detailHtml(ksecs)}</div>
+            </div>`
+          : `<div class="card"><h3>② 知识流程图</h3><div class="section">${L.theory}</div></div>`;
+        const code = L.code ? `<div class="card"><h3>④ 代码 Demo · ${esc(L.code.file)}（先看懂，再去 VS Code 自己敲）</h3>
           ${L.hideCode ? `<div class="out hide" id="codeBox" data-keep="code"><pre><code>${esc(L.code.src)}</code></pre><div class="reveal"><button id="revealCode">先自己写 20 分钟，写不出来再看参考代码</button></div></div>` : `<pre><code>${esc(L.code.src)}</code></pre>`}
           <div class="sub">运行：</div><pre>${esc(L.code.run)}</pre>
           ${L.code.verified === false ? `<div class="vwarn">⚠️ 这段代码需要：${esc(L.code.env || '额外环境')}。下面是<b>预期输出</b>，请自己运行确认。</div>` : '<div class="vok">✅ 已在 Python 3.12 / Node 实际运行，下面是真实输出</div>'}
-          <div class="vsc"><b>💻 在 VS Code 里敲一遍</b>（在仓库根目录的终端里运行）
-            <div class="row"><code>node practice/day.js ${n}</code><span class="sub">建好练习文件并打开 VS Code</span><button data-copy="node practice/day.js ${n}">复制</button></div>
-            <div class="row"><code>node practice/day.js ${n} check</code><span class="sub">运行你的代码，和真实输出逐行比对</span><button data-copy="node practice/day.js ${n} check">复制</button></div>
-            <details data-keep="vsc"><summary class="sub">第一次用？</summary><pre>git clone https://github.com/webxiongda/fullstack-365.git
-cd fullstack-365/practice &amp;&amp; uv sync   # 装好和课程同版本的库，VS Code 补全用
-cd ..                                # 之后的命令都在仓库根目录运行</pre>
-            <div class="sub">练习代码放在 practice/my/，不进 Git。check 通过后才能看 <code>node practice/day.js ${n} answer</code> 参考答案。</div></details></div>
+          <div class="vsc"><b>💻 在 VS Code / 终端里敲一遍</b>（在仓库根目录运行）
+            <div class="row"><code>node study-days/day.js ${n}</code><span class="sub">打开 Day${pad} 文件夹 + 练习文件</span><button data-copy="node study-days/day.js ${n}">复制</button></div>
+            <div class="row"><code>node study-days/day.js ${n} check</code><span class="sub">运行你的代码，和 expected.txt 逐行比对</span><button data-copy="node study-days/day.js ${n} check">复制</button></div>
+            <details data-keep="vsc"><summary class="sub">第一次用 / 更多命令</summary><pre>node study-days/day.js ${n} answer   # 看参考答案（先自己写完）
+node study-days/day.js next         # 打开下一个还没完成的日子
+node study-days/day.js status       # 总进度 + 各阶段进度
+
+# 旧版 practice/ 仍可用：node practice/day.js ${n}</pre>
+            <div class="sub">每天的讲解、完整例子、练习文件和期望输出都在 <code>study-days/Day${pad}/</code>，练习进度存在 <code>study-days/.progress.json</code>（不进 Git）。</div></details></div>
           <div class="sub">先猜输出，再点开：</div>
           <div class="out hide" id="outBox" data-keep="out"><pre>${esc(L.code.output)}</pre><div class="reveal"><button id="revealOut">我猜好了，看真实输出</button></div></div></div>` : '';
-        body = `${(VIS[n] || scene) ? `<div class="card"><h3>① ${scene ? '先看懂：动画 + 一张图' : '一张图看懂（先看这里）'}</h3>
+        body = `${(VIS[n] || scene) ? `<div class="card"><div class="kvis-head"><h3>① ${scene ? '先看懂：动画 + 一张图' : '一张图看懂（先看这里）'}</h3>
+            ${VIS[n] ? '<button type="button" class="vis-zoom-btn" id="visZoom">⤢ 放大看图</button>' : ''}</div>
             ${scene ? `<div class="an-inline"><div class="an-first-hint">▶ 先动起来看：每一步先猜，再看结果；看完用一句话复述。</div>${ANIM.player(scene, { watched: !!state.anim[scene.id] })}</div>` : ''}
             ${scene && VIS[n] ? `<h4 class="vt" style="margin:18px 0 10px">看完动画，再看这张总结图</h4>` : ''}
-            ${VIS[n] ? `<div class="vis">${VIS[n]}</div>` : ''}</div>` : ''}
-          <div class="card"><details class="detail" data-keep="theory" ${VIS[n] ? '' : 'open'}><summary>② 详细讲解（看懂大图后再展开）</summary><div class="section">${L.theory}</div></details></div>
+            ${VIS[n] ? `<div class="vis" id="visMain">${VIS[n]}</div>` : ''}</div>` : ''}
+          ${flow}
           ${code}
-          <div class="card"><h3>④ 猜输出（检索练习）</h3>${quiz}</div>
-          <div class="card"><h3>⑤ 动手任务</h3><div>${L.task}</div>${d.type === 'project' ? `<p><a class="btn" href="#/project/${d.week}">去项目页提交 M${d.week} →</a></p>` : ''}${d.type === 'review' ? `<p><a class="btn" href="#/interview">去做模拟面试 →</a></p>` : ''}</div>
-          <div class="card"><h3>⑥ AI 教练（让 AI 提问和点评，不要它直接给答案）</h3>
+          <div class="card"><h3>⑤ 猜输出（检索练习）</h3>${quiz}</div>
+          <div class="card"><h3>⑥ 动手任务</h3><div>${L.task}</div>${d.type === 'project' ? `<p><a class="btn" href="#/project/${d.week}">去项目页提交 M${d.week} →</a></p>` : ''}${d.type === 'review' ? `<p><a class="btn" href="#/interview">去做模拟面试 →</a></p>` : ''}</div>
+          <div class="card"><h3>⑦ AI 教练（让 AI 提问和点评，不要它直接给答案）</h3>
             ${AI.ready() ? '<div id="coach"></div>' : Chat.fallback(L.ai)}</div>`;
       } else if (d.type === 'project') {
         const w = d.week, m = PROJ.M[w - 1], ps = projOf(w);
@@ -536,8 +629,8 @@ cd ..                                # 之后的命令都在仓库根目录运�
       const done = !!state.done[n];
       const qTotal = L ? (L.quiz || []).length : 0, qDone = Object.keys(state.quiz[n] || {}).length;
       const ph = { learn: '用自己的话写 3 句：今天学了什么、最容易错的点、和 JS / 前端的区别。', project: '写下：完成了什么、卡在哪里、下周项目日先做什么。', review: '写下：本周最薄弱的 2 个点、模拟面试得分、下周重点。' }[d.type];
-      return `<div class="card ${done ? 'done-box' : ''}"><h3>⑦ 闭卷总结（不看上面内容）</h3>
-        <textarea id="note" placeholder="${ph}">${esc(state.notes[n] || '')}</textarea>
+      return `<div class="card ${done ? 'done-box' : ''}"><h3>⑧ 闭卷总结（不看上面内容）</h3>
+        <textarea id="note" aria-label="闭卷总结" placeholder="${ph}">${esc(state.notes[n] || '')}</textarea>
         <div class="row" style="margin-top:10px">${done ? `<button id="undo">撤销完成</button><span class="sub">完成于 ${state.done[n]}</span>`
           : `<button class="green" id="finish">完成第 ${n} 天</button><span class="sub">${qTotal ? `猜输出 <span id="qDone">${qDone}</span>/${qTotal} · ` : ''}总结至少 20 字</span>`}</div>
         ${L && L.recall ? `<div class="sub" style="margin-top:10px">完成后，这 ${L.recall.length} 张回忆卡会按 1 / 3 / 7 / 14 / 30 / 60 天间隔出现在"复习"里。</div>` : ''}</div>`;
@@ -545,6 +638,23 @@ cd ..                                # 之后的命令都在仓库根目录运�
     bind(arg) {
       const n = Math.min(365, Math.max(1, parseInt(arg, 10) || curDay())), L = DAYS[n], d = days[n - 1];
       bindAnims();
+      // 知识流程图：点节点展开对应小节并滚动过去；支持展开 / 收起全部
+      const ksecs = $$('.ksec'), kToggle = $('#kToggle');
+      const syncKToggle = () => { if (!kToggle || !ksecs.length) return; kToggle.textContent = ksecs.every(x => x.open) ? '收起全部讲解' : '展开全部讲解'; };
+      if (kToggle) {
+        kToggle.onclick = () => { const openAll = !ksecs.every(x => x.open); ksecs.forEach(x => { x.open = openAll; }); syncKToggle(); };
+        ksecs.forEach(x => x.addEventListener('toggle', syncKToggle));
+        syncKToggle();
+      }
+      $$('.knode').forEach(b => (b.onclick = () => {
+        const el = $('#k-' + b.dataset.k); if (!el) return;
+        el.open = true;
+        const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+        syncKToggle();
+      }));
+      const vz = $('#visZoom'), vm = $('#visMain');
+      if (vz && vm) vz.onclick = () => openVisZoom(vm.innerHTML);
       $$('.opt').forEach(b => (b.onclick = () => {
         const i = +b.dataset.q; state.quiz[n] = state.quiz[n] || {};
         if (state.quiz[n][i] !== undefined) return;
@@ -574,7 +684,10 @@ cd ..                                # 之后的命令都在仓库根目录运�
       const st = $('#startTeach');
       if (st) st.onclick = () => Chat.mount($('#teach'), { system: P.teach(n, d), aiName: 'AI 教练', autoStart: `开始讲第 ${n} 天：${d.title}`, placeholder: '回答检验题，或继续提问' });
       const note = $('#note');
-      note.oninput = () => { state.notes[n] = note.value; clearTimeout(note.t); note.t = setTimeout(save, 600); };
+      if (note) {
+        const saveNote = debounceSave(v => { state.notes[n] = v; save(); });
+        note.oninput = () => saveNote(note.value);
+      }
       const fin = $('#finish');
       if (fin) fin.onclick = () => {
         const qTotal = L ? (L.quiz || []).length : 0, qDone = Object.keys(state.quiz[n] || {}).length;
@@ -653,7 +766,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
         <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">每个项目日完成 <b>1 个里程碑</b>，52 个里程碑 = 一个能写进简历、能现场演示的<b>真项目</b></div></div></div>
         <div class="stgs">${stages}</div>
         <h3 style="margin-top:16px">一句话项目简介（模拟面试"项目深挖"会用到）</h3>
-        <textarea id="projDesc" placeholder="例如：YokeAgent 企业级多 Agent 执行平台，React + FastAPI + LangGraph + PostgreSQL/pgvector + MCP，支持断点续跑、人工审批、全链路 Trace，评测成功率从 62% 提升到 85%">${esc(state.projDesc)}</textarea></div>
+        <textarea id="projDesc" aria-label="一句话项目简介" placeholder="例如：YokeAgent 企业级多 Agent 执行平台，React + FastAPI + LangGraph + PostgreSQL/pgvector + MCP，支持断点续跑、人工审批、全链路 Trace，评测成功率从 62% 提升到 85%">${esc(state.projDesc)}</textarea></div>
       ${PROJ.STAGES.map(s => `<div class="phase-head"><h2 style="color:${s.color}">${esc(s.name)}</h2><span class="sub">${esc(s.desc)}</span></div><div class="card">
         ${PROJ.M.slice(s.weeks[0] - 1, s.weeks[1]).map((m, i) => {
           const w = s.weeks[0] + i, ps = projOf(w), link = safeUrl(ps.link);
@@ -663,9 +776,9 @@ cd ..                                # 之后的命令都在仓库根目录运�
               <p><b>交付物：</b>${esc(m.g)}</p>
               <div><b>验收标准：</b>${m.a.map((x, j) => `<label class="acc"><input type="checkbox" data-w="${w}" data-j="${j}" ${ps.acc?.[j] ? 'checked' : ''}> ${esc(x)}</label>`).join('')}</div>
               <div class="talk"><b>🎤 面试时怎么讲：</b>${esc(m.i)}</div>
-              <div class="row" style="margin-top:10px"><input type="text" class="plink" data-w="${w}" placeholder="GitHub 仓库 / PR / commit 链接" value="${esc(ps.link)}" style="flex:1;min-width:220px">
+              <div class="row" style="margin-top:10px"><input type="text" class="plink" aria-label="里程碑仓库链接" data-w="${w}" placeholder="GitHub 仓库 / PR / commit 链接" value="${esc(ps.link)}" style="flex:1;min-width:220px">
                 ${link ? `<a class="btn" href="${esc(link)}" target="_blank" rel="noopener">打开 ↗</a>` : ''}</div>
-              <textarea class="pnote" data-w="${w}" placeholder="记录：做了什么、遇到的坑、拿到的数据（面试素材）" style="margin-top:8px">${esc(ps.note)}</textarea>
+              <textarea class="pnote" aria-label="里程碑记录" data-w="${w}" placeholder="记录：做了什么、遇到的坑、拿到的数据（面试素材）" style="margin-top:8px">${esc(ps.note)}</textarea>
               <div class="row" style="margin-top:8px">${['todo', 'doing', 'done'].map(k => `<button class="pst ${ps.status === k ? 'primary' : ''}" data-w="${w}" data-s="${k}">${{ todo: '未开始', doing: '进行中', done: '完成' }[k]}</button>`).join('')}</div>
               <h4 style="margin:16px 0 6px">AI Code Review</h4>
               ${AI.ready() ? `<div class="rv" data-w="${w}"><button class="rvStart" data-w="${w}">开始 review（把代码或 diff 贴给 AI）</button></div>` : Chat.fallback(P.review_ext(w, m, ps.link))}
@@ -676,10 +789,11 @@ cd ..                                # 之后的命令都在仓库根目录运�
       const open = parseInt(arg, 10);
       if (open) setTimeout(() => { const el = $('#m' + open); if (el) el.scrollIntoView({ block: 'start' }); }, 0);
       const set = (w, patch) => { state.proj[w] = { ...projOf(w), ...patch }; save(); };
-      const pd = $('#projDesc'); pd.oninput = () => { state.projDesc = pd.value; clearTimeout(pd.t); pd.t = setTimeout(save, 600); };
+      const pd = $('#projDesc');
+      if (pd) { const saveDesc = debounceSave(v => { state.projDesc = v; save(); }); pd.oninput = () => saveDesc(pd.value); }
       $$('.acc input').forEach(c => (c.onchange = () => { const w = +c.dataset.w, acc = [...(projOf(w).acc || [])]; acc[+c.dataset.j] = c.checked; set(w, { acc, status: projOf(w).status === 'todo' ? 'doing' : projOf(w).status }); }));
       $$('.plink').forEach(i => (i.onchange = () => { const v = i.value.trim(); if (v && !safeUrl(v)) return toast('链接要以 http:// 或 https:// 开头'); set(+i.dataset.w, { link: v }); history.replaceState(null, '', '#/project/' + i.dataset.w); route(true); }));
-      $$('.pnote').forEach(t => (t.oninput = () => { clearTimeout(t.t); t.t = setTimeout(() => set(+t.dataset.w, { note: t.value }), 600); }));
+      $$('.pnote').forEach(t => { const saveNote = debounceSave(v => set(+t.dataset.w, { note: v })); t.oninput = () => saveNote(t.value); });
       $$('.pst').forEach(b => (b.onclick = () => {
         const w = +b.dataset.w, s = b.dataset.s, m = PROJ.M[w - 1], ps = projOf(w);
         if (s === 'done') {
@@ -719,8 +833,8 @@ cd ..                                # 之后的命令都在仓库根目录运�
         : `<div class="card"><h3>选择面试类型</h3>${setup}
           <div style="margin-top:14px">${AI.ready() ? '<button class="primary" id="ivStart">开始面试</button>'
             : Chat.fallback(IV.external(opts), '复制下面的提示词，粘贴到你常用的 AI 工具里开始面试；结束后把分数和薄弱点记在下方，薄弱点会自动变成复习卡。')}</div>
-          ${AI.ready() ? '' : `<div class="manual"><h4>手动记录一轮面试</h4><div class="row"><input type="text" id="mScore" placeholder="总分 0～100" style="width:140px"></div>
-            <textarea id="mWeak" placeholder="薄弱点，每行一条，格式：知识点：正确答案（会自动变成复习卡）" style="margin-top:8px"></textarea>
+          ${AI.ready() ? '' : `<div class="manual"><h4>手动记录一轮面试</h4><div class="row"><input type="text" id="mScore" aria-label="面试总分" placeholder="总分 0～100" style="width:140px"></div>
+            <textarea id="mWeak" aria-label="面试薄弱点" placeholder="薄弱点，每行一条，格式：知识点：正确答案（会自动变成复习卡）" style="margin-top:8px"></textarea>
             <button id="mSave" style="margin-top:8px">保存记录</button></div>`}</div>`}
       <div class="card"><h3>面试记录 · 共 ${state.iv.length} 轮${ivAvg() !== null ? ` · 近 5 轮均分 ${ivAvg()}` : ''}</h3>
         ${scores.length ? `<div class="sbars">${scores.map(s => `<div class="sb" title="${s.at.slice(0, 10)} ${tName(s.type)}"><i style="height:${s.score}%;background:${s.score >= 80 ? 'var(--green)' : s.score >= 60 ? 'var(--yellow)' : 'var(--red)'}"></i><span>${s.score}</span></div>`).join('')}</div>` : '<p class="sub">还没有记录。</p>'}
@@ -747,9 +861,9 @@ cd ..                                # 之后的命令都在仓库根目录运�
             const report = await chat.send(IV.SCORE_PROMPT, { hidden: true, label: '结束面试，请给我评分。' });
             if (!report) return;
             const sm = report.match(/总分[：:]\s*(\d{1,3})/), vm = report.match(/(不通过|待定|通过)/);
+            // 历史记录只展示报告，不再保存对话原文 msgs（否则同步状态会膨胀到超过 2MB 上限）
             state.iv.push({ id: uid(), at: cur.at, type: cur.type, round: cur.round, company: cur.company,
-              score: sm ? Math.min(100, +sm[1]) : null, verdict: vm ? vm[1] : '', report,
-              msgs: chat.msgs.map(m => ({ role: m.role, content: m.content.slice(0, 3000) })).slice(-40) });
+              score: sm ? Math.min(100, +sm[1]) : null, verdict: vm ? vm[1] : '', report });
             if (state.iv.length > 30) state.iv = state.iv.slice(-30);
             state.ivCur = null; checkin(); save(); toast('评分已保存'); route();
           } }],
@@ -784,17 +898,17 @@ cd ..                                # 之后的命令都在仓库根目录运�
         <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">每次投递和面试都<b>记下来</b>，被问倒的题<b>一键变成复习卡</b></div></div></div>
         <div class="funnel">${S.map(s => `<div style="--c:${s.color}"><b>${count(s.id)}</b><span>${s.name}</span></div>`).join('')}</div>
         <h3 style="margin-top:16px">新增投递</h3>
-        <div class="jform"><input type="text" id="jCo" placeholder="公司（必填）"><input type="text" id="jPos" placeholder="岗位，例如 AI Agent 开发 / AI 应用全栈">
-          <select id="jCh">${IV.CHANNELS.map(c => `<option>${c}</option>`).join('')}</select>
-          <select id="jSt">${S.map(s => `<option value="${s.id}" ${s.id === 'applied' ? 'selected' : ''}>${s.name}</option>`).join('')}</select>
+        <div class="jform"><input type="text" id="jCo" aria-label="公司" placeholder="公司（必填）"><input type="text" id="jPos" aria-label="岗位" placeholder="岗位，例如 AI Agent 开发 / AI 应用全栈">
+          <select id="jCh" aria-label="投递渠道">${IV.CHANNELS.map(c => `<option>${c}</option>`).join('')}</select>
+          <select id="jSt" aria-label="投递阶段">${S.map(s => `<option value="${s.id}" ${s.id === 'applied' ? 'selected' : ''}>${s.name}</option>`).join('')}</select>
           <button class="primary" id="jAdd">添加</button></div>
         ${curWeek() < 26 ? '<p class="sub">计划第 26 周先投 2～3 家拿反馈，第 40 周正式投递。现在可以先把小米、金山办公、金山云等目标公司记成"准备中"，每周研究几个岗位要求。</p>' : ''}</div>
       ${S.filter(s => count(s.id)).map(s => `<div class="phase-head"><h2 style="color:${s.color}">${s.name} · ${count(s.id)}</h2></div><div class="card">
         ${state.jobs.filter(j => j.stage === s.id).map(j => `<details class="job" data-keep="job-${esc(j.id)}"><summary><b>${esc(j.company)}</b><span>${esc(j.pos || '')}</span><span class="sub">${esc(j.channel)} · ${j.date}</span></summary>
-          <div class="row" style="margin:8px 0"><label>阶段 <select class="jStage" data-id="${j.id}">${S.map(x => `<option value="${x.id}" ${x.id === j.stage ? 'selected' : ''}>${x.name}</option>`).join('')}</select></label>
+          <div class="row" style="margin:8px 0"><label>阶段 <select class="jStage" aria-label="投递阶段" data-id="${j.id}">${S.map(x => `<option value="${x.id}" ${x.id === j.stage ? 'selected' : ''}>${x.name}</option>`).join('')}</select></label>
             <button class="jDel" data-id="${j.id}">删除</button></div>
-          <textarea class="jNote" data-id="${j.id}" placeholder="面试问了什么、答得怎么样、面试官反馈">${esc(j.note || '')}</textarea>
-          <div class="row" style="margin-top:8px"><input type="text" class="jQ" data-id="${j.id}" placeholder="被问倒的题" style="flex:1;min-width:180px"><input type="text" class="jA" data-id="${j.id}" placeholder="正确答案（回去查清楚再填）" style="flex:2;min-width:200px">
+          <textarea class="jNote" aria-label="投递备注" data-id="${j.id}" placeholder="面试问了什么、答得怎么样、面试官反馈">${esc(j.note || '')}</textarea>
+          <div class="row" style="margin-top:8px"><input type="text" class="jQ" aria-label="被问倒的题" data-id="${j.id}" placeholder="被问倒的题" style="flex:1;min-width:180px"><input type="text" class="jA" aria-label="正确答案" data-id="${j.id}" placeholder="正确答案（回去查清楚再填）" style="flex:2;min-width:200px">
             <button class="jCard" data-id="${j.id}">加入复习卡</button></div></details>`).join('')}</div>`).join('')}`;
     },
     bind() {
@@ -805,7 +919,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
       };
       const find = id => state.jobs.find(j => j.id === id);
       $$('.jStage').forEach(s => (s.onchange = () => { find(s.dataset.id).stage = s.value; find(s.dataset.id).date = today(); save(); route(true); }));
-      $$('.jNote').forEach(t => (t.oninput = () => { clearTimeout(t.t); t.t = setTimeout(() => { find(t.dataset.id).note = t.value; save(); }, 600); }));
+      $$('.jNote').forEach(t => { const saveNote = debounceSave(v => { find(t.dataset.id).note = v; save(); }); t.oninput = () => saveNote(t.value); });
       $$('.jDel').forEach(b => (b.onclick = () => { const j = find(b.dataset.id); if (!confirm(`删除 ${j.company} 的记录？`)) return; state.jobs = state.jobs.filter(x => x !== j); state.deleted[j.id] = today(); save(); route(true); }));
       $$('.jCard').forEach(b => (b.onclick = () => {
         const q = $(`.jQ[data-id="${b.dataset.id}"]`), a = $(`.jA[data-id="${b.dataset.id}"]`);
@@ -821,7 +935,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
     html() {
       const due = dueCards(), all = allCards();
       const total = Object.keys(state.cards).length, upcoming = Object.values(state.cards).filter(c => c.due > today()).length;
-      const add = `<div class="card"><h3>添加复习卡</h3><div class="row"><input type="text" id="cq" placeholder="问题" style="flex:1;min-width:200px"><input type="text" id="ca" placeholder="答案" style="flex:2;min-width:200px"><button id="cadd">添加</button></div>
+      const add = `<div class="card"><h3>添加复习卡</h3><div class="row"><input type="text" id="cq" aria-label="复习卡问题" placeholder="问题" style="flex:1;min-width:200px"><input type="text" id="ca" aria-label="复习卡答案" placeholder="答案" style="flex:2;min-width:200px"><button id="cadd">添加</button></div>
         <p class="sub">模拟面试的薄弱点和求职页里被问倒的题，也会自动加到这里。</p></div>`;
       if (!due.length) return `<div class="card"><h1>复习</h1><p>今天没有到期的卡片。</p><div class="sub">已入库 ${total} 张，未来待复习 ${upcoming} 张。</div></div>` + add;
       if (!curCard || !due.some(([id]) => id === curCard)) curCard = due[Math.floor(Math.random() * due.length)][0];
@@ -941,15 +1055,15 @@ cd ..                                # 之后的命令都在仓库根目录运�
         <p class="sub">进度默认只存在当前浏览器。设置同步口令后，进度保存到你的服务器，手机、公司电脑输入同一个口令即可同步。服务器只保存口令的哈希值。</p>
         ${c ? `<p>已开启同步。口令：<code>${esc(c.key.slice(0, 2))}${'*'.repeat(Math.max(0, c.key.length - 2))}</code></p>
           <div class="row"><button class="primary" id="syncNow">立即同步</button><button id="syncOff">在本设备关闭同步</button></div>`
-        : `<div class="row" style="align-items:stretch"><input type="password" id="syncKey" placeholder="至少 8 位，自己记住" style="flex:1;min-width:220px"><button class="primary" id="syncOn">开启同步</button></div>
+        : `<div class="row" style="align-items:stretch"><input type="password" id="syncKey" aria-label="同步口令" placeholder="至少 8 位，自己记住" style="flex:1;min-width:220px"><button class="primary" id="syncOn">开启同步</button></div>
           <p class="sub">第一台设备：设置口令后上传本地进度。其他设备：输入同一口令，服务器和本设备的进度会自动合并，不会丢任何一边的记录。</p>`}
         <p class="sub">多台设备同时改也没关系：上传时发现服务器上有更新，会先合并再上传。服务器每天留一份快照，保留 7 天。</p>
         <p class="sub">当前站点是 HTTP，口令以明文传输，不要使用你在其他地方用过的密码。</p></div>
       ${AI.enabled ? `<div class="card"><h2>站内 AI</h2>
         <p>服务器状态：<span class="chip ok">已开启</span> 模型 <code>${esc(AI.model)}</code></p>
         <p class="sub">填写服务器上设置的 AI 口令后，本设备就能在站内使用 AI。口令只保存在本设备，不参与同步。</p>
-        <div class="row"><input type="password" id="aiCode" placeholder="AI 口令" value="${esc(AI.code())}" style="flex:1;min-width:220px"><button class="primary" id="aiSave">保存并测试</button></div><div id="aiTest" class="sub" style="margin-top:8px"></div></div>` : ''}
-      <div class="card"><h2>备份</h2><div class="row"><button id="exp">导出进度 JSON</button><label class="btn">导入进度 JSON<input type="file" id="imp" accept=".json" hidden></label></div></div>`;
+        <div class="row"><input type="password" id="aiCode" aria-label="AI 口令" placeholder="AI 口令" value="${esc(AI.code())}" style="flex:1;min-width:220px"><button class="primary" id="aiSave">保存并测试</button></div><div id="aiTest" class="sub" style="margin-top:8px"></div></div>` : ''}
+      <div class="card"><h2>备份</h2><div class="row"><button id="exp">导出进度 JSON</button><label class="btn">导入进度 JSON<input type="file" id="imp" aria-label="导入进度 JSON" accept=".json" hidden></label></div></div>`;
     },
     bind() {
       const on = $('#syncOn');
@@ -964,8 +1078,8 @@ cd ..                                # 之后的命令都在仓库根目录运�
           if (remote && !FS.isBlank(state)) {
             // 两边都有进度：合并，不覆盖任何一边；点取消什么都不改
             if (!confirm('服务器上已有这个口令的进度，本设备也有进度。\n确定 = 合并两边的进度（两边的记录都保留）\n取消 = 不开启同步，什么都不改')) { localStorage.removeItem(CFG); on.disabled = false; return; }
-            state = FS.merge(state, load(remote)); persist(); Sync.set({ rev: data.rev, dirty: true }); msg = '同步已开启，已合并服务器上的进度';
-          } else if (remote) { state = load(remote); persist(); Sync.set({ rev: data.rev }); msg = '同步已开启，已拉取服务器上的进度'; }
+            state = FS.merge(state, load(remote)); resetFlat(); persist(); Sync.set({ rev: data.rev, dirty: true }); msg = '同步已开启，已合并服务器上的进度';
+          } else if (remote) { state = load(remote); resetFlat(); persist(); Sync.set({ rev: data.rev }); msg = '同步已开启，已拉取服务器上的进度'; }
           else Sync.set({ rev: data.rev, dirty: !FS.isBlank(state) });
           await Sync.run(async () => { if (Sync.cfg().dirty) await Sync.put(); });
           Sync.ok(); toast(msg); route();
@@ -989,7 +1103,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
       $('#imp').onchange = e => {
         const f = e.target.files[0]; if (!f) return;
         f.text().then(t => {
-          try { const s = JSON.parse(t); if (typeof s.done !== 'object') throw 0; if (!confirm('用导入的进度覆盖当前进度？')) return; state = load(s); save(); toast('已导入'); route(); }
+          try { const s = JSON.parse(t); if (typeof s.done !== 'object') throw 0; if (!confirm('用导入的进度覆盖当前进度？')) return; state = load(s); resetFlat(); save(); toast('已导入'); route(); }
           catch { toast('文件格式不对'); }
         });
       };
@@ -1020,7 +1134,9 @@ cd ..                                # 之后的命令都在仓库根目录运�
   }
   let lastHash = null;
   function route(keepScroll) {
+    if (closeVisZoom) closeVisZoom();
     if (Chat.busy && keepScroll === true && document.querySelector('.chat')) return;  // AI 回答中不重绘，避免打断
+    flushPending();                                                                  // 切页前把还没落盘的笔记保存掉
     const h = (location.hash || '#/today').slice(2).split('/');
     let name = h[0] || 'today'; if (name === 'sync') name = 'settings';
     const v = views[name] || views.today, arg = h[1] ? decodeURIComponent(h[1]) : undefined;
@@ -1033,6 +1149,12 @@ cd ..                                # 之后的命令都在仓库根目录运�
         return;
       }
     }
+    if (v === views.review && !RECALL) {
+      $('#app').innerHTML = '<div class="card"><p class="sub">正在加载复习卡…</p></div>';
+      loadRecall().then(() => route(keepScroll))
+        .catch(() => { $('#app').innerHTML = `<div class="card"><h2>复习卡加载失败</h2><p class="sub">请检查网络后刷新页面。</p><button id="reloadBtn">刷新</button></div>`; $('#reloadBtn').onclick = () => location.reload(); });
+      return;
+    }
     const y = window.scrollY, same = location.hash === lastHash, kept = same ? keepState() : {};
     document.onkeydown = null;
     ANIM.stopAll && ANIM.stopAll();
@@ -1040,7 +1162,7 @@ cd ..                                # 之后的命令都在仓库根目录运�
     if (same) restoreKeep(kept);
     lastHash = location.hash;
     $$('#nav a').forEach(a => a.classList.toggle('on', a.dataset.r === (NAV[name] || name)));
-    const due = dueCards().length; $('#dueBadge').textContent = due || '';
+    const due = dueCount(); $('#dueBadge').textContent = due || '';
     const ad = algoTodayCount() ? '' : (algoToday().p ? '1' : ''); $('#algoBadge').textContent = ad;
     bindCopy();
     v.bind && v.bind(arg);
@@ -1048,14 +1170,18 @@ cd ..                                # 之后的命令都在仓库根目录运�
     if (!same) showNav();
   }
   window.addEventListener('hashchange', () => { if (Chat.busy && !confirm('AI 还在回答，离开会中断，确定离开？')) return; Chat.busy = false; route(); });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) Sync.pull(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushPending(); else Sync.pull(); });
   window.addEventListener('focus', () => Sync.pull());          // 桌面上切换窗口不一定触发 visibilitychange
   window.addEventListener('online', () => Sync.pull(true));
-  window.addEventListener('beforeunload', e => { if (Chat.busy) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('pagehide', flushPending);
+  window.addEventListener('beforeunload', e => { flushPending(); if (Chat.busy) { e.preventDefault(); e.returnValue = ''; } });
   route();
   AI.status().then(() => { if (AI.enabled) route(true); });
-  // 空闲时预取今天和明天的课程文件
-  const prefetch = () => [curDay(), Math.min(365, curDay() + 1)].map(fileFor).filter(Boolean).forEach(f => loadFile(f).then(() => (loading[f].done = true)).catch(() => {}));
+  // 空闲时预取今天和明天的课程文件、回忆卡数据（首屏不阻塞）
+  const prefetch = () => {
+    [curDay(), Math.min(365, curDay() + 1)].map(fileFor).filter(Boolean).forEach(f => loadFile(f).then(() => (loading[f].done = true)).catch(() => {}));
+    loadRecall().catch(() => {});
+  };
   (window.requestIdleCallback || (cb => setTimeout(cb, 1500)))(prefetch);
   Sync.pull();
 })();

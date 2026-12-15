@@ -35,7 +35,7 @@ test('发布包：清单覆盖全部文件且哈希正确，开发文件不上�
   const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
   const actual = walk(rel).map(f => './' + path.relative(rel, f)).filter(f => f !== './MANIFEST.sha256').sort();
   assert.deepStrictEqual(listed, actual);
-  for (const f of ['./server.js', './state.js', './nginx.conf', './security-headers.json', './data/days/index.js', './data/days/w52.js']) assert.ok(listed.includes(f), f);
+  for (const f of ['./server.js', './state.js', './nginx.conf', './security-headers.json', './data/days/index.js', './data/days/recall.js', './data/days/w52.js']) assert.ok(listed.includes(f), f);
   assert.ok(!listed.some(f => /SPEC\.md|data-store/.test(f)), '开发文件不应上线');
 });
 
@@ -75,4 +75,13 @@ test('变更包：只打包和服务器不同的文件，清单总在里面', ()
   assert.strictEqual(r.stdout.trim(), '2');
   const names = spawnSync('tar', ['-tzf', tgz], { encoding: 'utf8' }).stdout.trim().split('\n').sort();
   assert.deepStrictEqual(names, ['./MANIFEST.sha256', './app.css', './state.js']);
+});
+
+test('反例：回忆卡 recall.js 改了没重建索引，拒绝出包', () => {
+  const src = path.join(tmp('fs365-src-'), 'web');
+  fs.cpSync(path.join(ROOT, 'web'), src, { recursive: true, filter: f => !f.includes('data-store') });
+  fs.appendFileSync(path.join(src, 'data/days/recall.js'), '\n// 改了一下\n');
+  const r = build(path.join(tmp('fs365-rel-'), 'out'), { RELEASE_SRC: src });
+  assert.strictEqual(r.status, 1);
+  assert.match(r.stderr, /recall\.js 的哈希和课程索引不一致/);
 });

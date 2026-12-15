@@ -21,14 +21,16 @@ function sourceFiles() {
   return [...pick('', /\.(html|js|css|json)$/), ...pick('data', /\.js$/), ...pick('data/days', /\.js$/)];
 }
 
-// 课程索引里的哈希必须和课程文件一致，否则浏览器会长期缓存旧课程
+// 课程索引和回忆卡索引里的哈希必须和文件一致，否则浏览器会长期缓存旧内容
 function checkDayIndex() {
   const txt = fs.readFileSync(path.join(SRC, 'data/days/index.js'), 'utf8');
-  const files = JSON.parse(txt.slice(txt.indexOf('=') + 1).trim().replace(/;$/, '')).files;
-  for (const [f, , , hash] of files) {
+  const idx = JSON.parse(txt.slice(txt.indexOf('=') + 1).trim().replace(/;$/, ''));
+  for (const [f, , , hash] of idx.files) {
     const real = sha(fs.readFileSync(path.join(SRC, 'data/days', f + '.js'))).slice(0, 10);
     if (hash !== real) fail(`${f}.js 的哈希和课程索引不一致，请先运行 node scripts/build-index.js`);
   }
+  const recallReal = sha(fs.readFileSync(path.join(SRC, 'data/days/recall.js'))).slice(0, 10);
+  if (idx.recallHash !== recallReal) fail(`recall.js 的哈希和课程索引不一致，请先运行 node scripts/build-index.js`);
 }
 
 // 首页里的本地 js / css 引用加 ?v=<内容哈希>；引用了不存在的文件直接报错

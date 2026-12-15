@@ -186,3 +186,49 @@ test('随机 400 组两设备修改：不丢进度、与顺序无关、可重复
     assert.deepStrictEqual(S.merge(m, b), m, `第 ${t} 组再合并 b 结果变了`);
   }
 });
+
+test('按条目时间戳合并：两台设备改不同条目时，两边的修改都保留（不会用旧副本回滚）', () => {
+  const a = S.normalize({ notes: { 5: '旧笔记' }, updatedAt: 1000 });
+  const b = clone(a);
+  // A 在 10:30 改了 Day5 笔记；B 早先拉取过，11:00 才改 Day6 笔记（全局 updatedAt 更晚）
+  a.notes[5] = 'A 在 10:30 的新笔记'; a.stamps = { 'notes:5': 1030 }; a.updatedAt = 1030;
+  b.notes[6] = 'B 在 11:00 的新笔记'; b.stamps = { 'notes:5': 1000, 'notes:6': 1100 }; b.updatedAt = 1100;
+  const m = S.merge(a, b);
+  assert.strictEqual(m.notes[5], 'A 在 10:30 的新笔记', 'A 的新修改不能被 B 的旧副本盖掉');
+  assert.strictEqual(m.notes[6], 'B 在 11:00 的新笔记');
+  assert.strictEqual(m.stamps['notes:5'], 1030);
+  assert.strictEqual(m.stamps['notes:6'], 1100);
+  assert.deepStrictEqual(S.merge(b, a), m, '合并与顺序无关');
+  assert.deepStrictEqual(S.merge(m, a), m, '再合并 a 结果不变');
+  assert.deepStrictEqual(S.merge(m, b), m, '再合并 b 结果不变');
+});
+
+test('没有 stamps 的旧数据退回整份 updatedAt，行为和以前一致', () => {
+  const a = S.normalize({ notes: { 5: '旧' }, updatedAt: 1000 });
+  const b = S.normalize({ notes: { 5: '新' }, updatedAt: 2000 });
+  assert.strictEqual(S.merge(a, b).notes[5], '新');
+  assert.strictEqual(S.merge(b, a).notes[5], '新');
+});
+
+test('normalize：已完成面试记录去掉对话原文 msgs，进行中的 ivCur 保留', () => {
+  const s = S.normalize({
+    iv: [{ id: 'a1', at: '2026-12-15', report: '报告', msgs: [{ role: 'user', content: 'x' }] }],
+    ivCur: { type: 'project', msgs: [{ role: 'user', content: '进行中' }] },
+  });
+  assert.deepStrictEqual(s.iv, [{ id: 'a1', at: '2026-12-15', report: '报告' }]);
+  assert.strictEqual(s.ivCur.msgs.length, 1);
+});
+
+test('diffStamps：找出这次改了哪些条目，没改的不打时间戳', () => {
+  const s = S.normalize({ notes: { 5: '旧' }, proj: { 1: { status: 'todo' } } });
+  const prev = S.flat(s);
+  s.notes[5] = '新笔记';
+  s.proj[1] = { status: 'doing' };
+  s.quiz[2] = { 0: 1 }; s.quizOk[2] = { 0: true };
+  const changed = S.diffStamps(prev, s, 2000);
+  assert.strictEqual(changed['notes:5'], 2000);
+  assert.strictEqual(changed['proj:1'], 2000);
+  assert.strictEqual(changed['quiz:2:0'], 2000);
+  assert.strictEqual(changed['notes:6'], undefined);
+  assert.deepStrictEqual(S.diffStamps(S.flat(s), s, 3000), {}, '没有改动时返回空');
+});

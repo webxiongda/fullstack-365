@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "description": "高级全栈求职训练营学习站",
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "dev": "SERVE_STATIC=1 PORT=3905 node web/server.js",
     "test": "node --test tests/*.test.js",

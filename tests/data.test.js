@@ -8,7 +8,8 @@ const fs = require('node:fs');
 const DAY_DIR = path.join(__dirname, '../web/data/days');
 for (const f of fs.readdirSync(DAY_DIR).filter(f => /^w\d{2}\.js$/.test(f))) require(path.join(DAY_DIR, f));
 require(path.join(DAY_DIR, 'index.js'));
-const { PLAN, PROJECT, DAYS, VISUALS, ALGO, INTERVIEW, DAY_INDEX } = window;
+require(path.join(DAY_DIR, 'recall.js'));
+const { PLAN, PROJECT, DAYS, VISUALS, ALGO, INTERVIEW, DAY_INDEX, DAY_RECALL } = window;
 
 test('365 天编号连续，52 周 × (5 课 + 1 项目 + 1 复盘) + D365', () => {
   assert.strictEqual(PLAN.days.length, 365);
@@ -79,11 +80,15 @@ test('已生成的课程从第 1 天开始连续，每天都有大图', () => {
   for (const n of ns) assert.ok(VISUALS[n], `第 ${n} 天缺大图`);
 });
 
-test('按需加载索引和课程文件一致，回忆卡相同', () => {
+test('按需加载索引和课程文件一致，回忆卡单独放在 recall.js', () => {
   const covered = new Set();
   DAY_INDEX.files.forEach(([, a, b]) => { for (let n = a; n <= b; n++) covered.add(n); });
   assert.deepStrictEqual([...covered].sort((a, b) => a - b), Object.keys(DAYS).map(Number).sort((a, b) => a - b), '索引覆盖范围和课程不一致，请运行 node scripts/build-index.js');
-  for (const n of covered) assert.deepStrictEqual(DAY_INDEX.recall[n], DAYS[n].recall, `第 ${n} 天回忆卡和索引不一致，请运行 node scripts/build-index.js`);
+  for (const n of covered) assert.deepStrictEqual(DAY_RECALL[n], DAYS[n].recall, `第 ${n} 天回忆卡和 recall.js 不一致，请运行 node scripts/build-index.js`);
+  const recallTxt = fs.readFileSync(path.join(DAY_DIR, 'recall.js'));
+  const hash = require('node:crypto').createHash('sha256').update(recallTxt).digest('hex').slice(0, 10);
+  assert.strictEqual(DAY_INDEX.recallHash, hash, 'recall.js 改过但索引没更新，请运行 node scripts/build-index.js');
+  assert.ok(!('recall' in DAY_INDEX), 'index.js 不应再内嵌回忆卡，否则首屏会变大');
 });
 
 test('索引里的内容哈希和课程文件一致（浏览器按哈希长期缓存，哈希旧了用户会看到旧课程）', () => {
