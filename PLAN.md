@@ -168,3 +168,24 @@
 | 8 | 内容审计：HTML 结构、AI 腔、讲解篇幅、知识流程图 ≥2 节 | `node tests/audit-content.js` + `node --test tests/flow.test.js` | ✅ |
 | 9 | 浏览器自测：365 天按需加载、首页、计划、项目、面试、算法、复习、窄屏 | ego-browser 1280 / 390 宽度，无横向溢出 | ✅ |
 | 10 | 部署 ECS + 外网核对 | `npm run deploy`（45 个文件、168 个分片）→ 外网核对通过；curl 首页标题为新路线 | ✅ |
+
+## 第十一轮：Q2 课程 Java 化 + 主题对齐 + 部署（2026-12-17）
+
+用户要求：项目优化必须与「Java 全栈 × AI 应用研发」12 个月主题严格挂钩，课程要保姆级、图文并存、365 天快速出师，完成后部署到阿里云。
+
+| # | 问题（已复现） | 优化 | 验证方式 | 状态 |
+|---|---|---|---|---|
+| 1 | Q2 第 18～23、26 周共 34 天课程仍复用 v2 的 Python 语料（Pydantic / numpy / FastAPI），与「Q2 Java + AI」主题不符 | 新建 `route-v3-q2-weeks-{a,b,c,d}.js`：34 天全部改写为 JDK 21 单文件 Java 课（结构化输出与工具调用、模型网关、Embedding/向量检索、RAG 工程、RAG 评测、上下文工程、AI 全栈上线），第 159 天前端流式保留 .mjs | `node tests/validate-days.js` 全量实际运行 259 段代码全部一致 | ✅ |
+| 2 | 新课程代码没有 output 回填机制；build 产物与 route 源数据不一致（第 25 周 Java Agent 工程化周次错位） | `build-route-v3.js` 合并 4 个 Q2 新课程文件 + 实际运行回填 output；恢复第 25 周映射；补充被替换 v2 天数的引用映射，避免 Q3/Q4 文中「第 N 天/周」指向错误 | 重建后仅 Q2 相关 w18/w20/w22/w24/w26 变化；全量校验通过 | ✅ |
+| 3 | 第 180 天标题是「真实业务 AI 微创新验收」但内容是架构串讲 | 改写为四类验收数据（效果/体验/成本/业务）+ 灰度 5%→20%→50%→100% + 回滚开关 + TTFT Trace 拆解，代码实际运行 | 浏览器第 180 天：标题、大图（四类数据杯图）、代码、题目均更新 | ✅ |
+| 4 | 第 135 天输出依赖 `Set.of` 遍历顺序，两次运行不一致 | 改为 `TreeSet` 输出，确定性验证 | `validate-days.js` 连跑通过 | ✅ |
+| 5 | 本地练习文件夹仍是旧 Python 文件、文档重复、README 统计过期 | `build-study-days --force-practice` 重建 365 天（新 Java 练习文件）；清理 PLAN 重复的第十轮；更新 README / 注释 | `build-study-days --check` 一致；Day120 CLI check 通过 | ✅ |
+| 6 | 自测 + 部署 | `npm run check`（82 测试 + 审计）、全量 validate、浏览器 1280/390 宽度与答题交互、`npm run deploy` | 部署成功，外网核对通过 | ✅ |
+
+自测记录（2026-12-17）：
+- `node tests/validate-days.js`：第 1～365 天，259 段已验证代码本次实际运行全部通过（仅第 82 天无代码提醒）。
+- `npm run check`：82 个测试全过；HTML 结构问题 0；AI 腔 0；讲解平均 1399 字、最短 400 字；大图平均 1398 字符。
+- `node scripts/build-study-days.js --check`：365 天生成物一致；`study-days/day.js 120 check`（Java 练习路径）通过。
+- 浏览器（ego-browser，Profile 1 独立 task space）：第 120/135/141/150/158/159/176/180 天、计划页渲染正常；390px 宽度 0 横向溢出；点击第 120 天正确选项后显示解析；无 JS 报错。
+- 部署：`npm run deploy` 成功（9 个文件变化，变更包 260K），外网 `http://47.93.15.207:8090/` 首页 200、`/api/health` ok、w18/w26 为新 Java 课程、安全头正常。
+- 全局规则自测：`python3 -m unittest discover -s ~/.agents/tests -v` 46 项中 3 失败 + 1 错误，均为本机 OpenCode 全局配置断言（与本仓库改动无关）。
