@@ -1,11 +1,8 @@
-Q1 add_tag("a"); add_tag("b") 第二次返回什么？
-   实际: ['a', 'b']
-   原因: 默认值存在 add_tag.__defaults__ 里，被两次调用共享；改成 tags: list[str] | None = None
-Q2 [lambda: i for i in range(3)] 依次调用得到？
-   实际: [2, 2, 2]
-   原因: 查找发生在调用时，i 已经是 2；用 lambda i=i: i 修正后得到 [0, 1, 2]
-Q3 只定义了 __eq__ 的 Point 能放进 set 吗？
-   实际: TypeError: unhashable type: 'Point'
-   原因: 相等的对象必须哈希相同，Python 无法自动保证，干脆禁用；需要时手写 __hash__ 或用 frozen dataclass
-   对照: frozen dataclass -> [FrozenPoint(x=0, y=1), FrozenPoint(x=1, y=2)]
-   对照: 普通 @dataclass 的 __hash__ -> None
+倒排表 java → {1=1, 2=1, 4=1}
+倒排表 线程池 → {1=1, 2=2}
+搜 "Java 线程池"：
+  doc2(4.67) Java 线程池 拒绝策略 线程池 监控
+  doc1(2.98) Java 线程池 参数 详解
+搜 "React"：[doc3(2.39) React Hooks 原理]
+搜 "Vue"：[]
+词典大小：11 个词

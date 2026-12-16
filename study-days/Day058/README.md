@@ -1,21 +1,21 @@
-# Day 058 · 采样参数与幻觉
+# Day 058 · Spring Security 过滤器链
 
-> 第 9 周 · LLM 基础原理 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-02-09（周二） ｜ 类型：课程日
+> 第 9 周 · 鉴权、安全与 Redis ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-16（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能讲清 temperature、top_p、top_k 怎么改变下一个 token 的选择，知道不同任务该怎么设，以及幻觉从哪来、怎么压
+**今天学完你要能做到**：理解 Spring Security 是一条过滤器链，知道一个请求从进来到 401 / 403 / 200 经过了哪些环节
 
-**为什么值得学**：参数设错会让抽取任务输出不稳定、创作任务千篇一律；"怎么减少幻觉"几乎是 AI 应用岗必问题，YokeAgent 的工具调用和 RAG 都要靠它稳住
+**为什么值得学**：Spring Security 配置出问题时，不懂过滤器链就只能乱试；面试会问它的认证授权流程
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. temperature、top_p、top_k 分别做什么？
-2. 工具调用和 JSON 抽取的 temperature 怎么设？
-3. 怎么减少幻觉？
+1. Spring Security 的核心原理？
+2. 401 和 403 的区别？
+3. JWT 接入 Spring Security 要做哪几件事？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,61 +23,52 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| logits | 模型给词表里每个 token 打的原始分数，还不是概率 |
-| softmax | 把一组分数变成加起来等于 1 的概率 |
-| temperature | 温度：先把分数除以它再 softmax，越低越保守，越高越发散 |
-| top_k | 只在概率最高的 k 个 token 里选 |
-| top_p（核采样） | 从高到低累加概率，累计到 p 就停，只在这一小撮里选 |
-| 贪心解码 | 每一步都直接选概率最大的那个 |
-| 幻觉 | 模型一本正经地编出不存在的事实、接口、引用 |
+| ThreadLocal | 见第 38 天：每个线程各存一份的变量，请求之间互不干扰 |
+| SecurityContext | 存"当前登录用户"的地方，类似全局 store 里的 user |
+| STATELESS | 会话策略：不创建 Session，每个请求自带 Token |
 
-**结论**：采样参数不改变模型"知道什么"，只改变"从候选里怎么挑"。**要稳定就调低温度，要多样就调高**；幻觉的根源是模型只学会了"什么话听起来像对的"，压幻觉主要靠**给它真实资料、让它能说不知道、再在程序里校验**，而不是只靠调参数。
+**结论**：Spring Security 本质是一串 **Servlet 过滤器**，请求到达 Controller 之前要一关一关过。每一关只做一件事：解析身份、判断权限、把异常翻译成 401 / 403。
 
-**1. 三个参数各管什么（对照今天代码的输出）**
+前端类比：和 Express / Koa 的中间件、React / Taro 的 middleware 是一回事，每个过滤器决定"调 `next()` 放行"还是"直接返回"。
 
-| 参数 | 做法 | 代码里的效果 |
+| 顺序 | 过滤器 | 做什么 |
 | --- | --- | --- |
-| temperature | logits ÷ T 再 softmax | T=0.2 时"平台"占 0.98，T=2.0 时降到 0.40，连"香蕉"都有 0.03 |
-| top_k | 只留前 k 个，重新归一化 | k=2 只剩平台和框架 |
-| top_p | 累计概率到 p 就截断 | p=0.9 留下 3 个，长尾的"项目""香蕉"被砍掉 |
+| 1 | CorsFilter | 处理跨域预检 |
+| 2 | CsrfFilter | 校验 CSRF Token（纯 JWT 接口一般关掉） |
+| 3 | 你自定义的 JwtAuthenticationFilter | 从请求头取 Token：没带就不设置用户、放行；带了但验签失败直接返回 401；通过就把用户放进 SecurityContext |
+| 4 | ExceptionTranslationFilter | 包住排在它后面的过滤器（主要是授权），捕获它们抛的异常：未登录 → 401，没权限 → 403。它不在最外层，管不到排在前面的 JWT 过滤器 |
+| 5 | AuthorizationFilter | 按配置判断当前用户能不能访问这个路径 |
 
-- 代码最后用 100 个固定点数代替随机数做采样，可以看到 T=0.2 时 100 次里 98 次选"平台"，T=2.0 时 3 次选到了"香蕉"。**高温度下胡说八道的概率是真实存在的。**
-- OpenAI 接口有 temperature 和 top_p，没有 top_k；很多开源模型和国内厂商都支持 top_k。官方建议**两个参数只调一个**。
-- temperature=0 近似贪心，但**不保证每次完全一样**：GPU 浮点运算顺序、批处理、MoE 路由都会带来微小差异。`seed` 参数也只是"尽量"可复现。需要确定性的地方（测试）用假模型，就像这门课一样。
-- 部分推理模型不支持调 temperature，以厂商文档为准。
+**几个核心概念**：
 
-**2. 其他常见参数**
+- **SecurityContextHolder**：存当前登录用户，默认用 ThreadLocal，所以同一个请求线程里任何地方都能取到。
+- **认证（Authentication）**：你是谁。**授权（Authorization）**：你能做什么。401 是没认证，403 是认证了但没权限。
+- **无状态**：JWT 方案要设置 `SessionCreationPolicy.STATELESS`，不创建 Session。
 
-- `max_tokens`（新接口叫 `max_completion_tokens`）：输出上限，兼顾成本和防止跑飞。
-- `stop`：遇到指定字符串就停。
-- `frequency_penalty` / `presence_penalty`：惩罚已经出现过的 token，减少车轱辘话。
+```
+@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
+    @Bean
+    SecurityFilterChain chain(HttpSecurity http, JwtAuthenticationFilter jwt) throws Exception {
+        return http
+            .csrf(c -> c.disable())                       // 纯 Header 传 Token 的 API
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authorizeHttpRequests(a -> a
+                .requestMatchers("/public/**", "/auth/login").permitAll()
+                .requestMatchers("/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated())
+            .addFilterBefore(jwt, UsernamePasswordAuthenticationFilter.class)
+            .build();
+    }
+}
+```
 
-**3. 不同任务怎么设**
+- **常见坑 1**：自定义 JWT 过滤器在 Token 无效时直接抛异常，结果返回 500，因为 JWT 过滤器排在 ExceptionTranslationFilter 前面，异常没人翻译。正确做法分两种情况：**请求没带 Token**，不设置用户、继续放行，白名单接口照常访问，受保护接口由授权环节返回 401；**带了 Token 但验签失败或过期**，在过滤器里直接写 401 响应、不再往后走，前端拦截器看到 401 就去续期。这和 Spring 官方的 BearerTokenAuthenticationFilter 行为一致。
+- **常见坑 2**：`requestMatchers` 按顺序匹配，`anyRequest()` 必须放最后。
+- **常见坑 3**：`hasRole("ADMIN")` 实际匹配的是权限字符串 `ROLE_ADMIN`。
 
-| 任务 | 建议 | 原因 |
-| --- | --- | --- |
-| 分类、抽取、工具调用、生成 JSON | temperature 0～0.2 | 答案只有一个对的，越稳越好 |
-| 客服问答、RAG 回答 | 0.2～0.5 | 要忠于资料，措辞略自然 |
-| 写文案、头脑风暴 | 0.7～1.0 | 需要多样性 |
-
-**4. 幻觉从哪来**
-
-- 训练目标是"预测最像的下一个词"，不是"说真话"，没见过的事实也会编得很流畅。
-- 知识有截止日期，私有数据（公司文档、你的数据库）它根本没见过。
-- 问题本身带错误前提（"YokeAgent 的 v5 版本有哪些功能"），模型倾向于顺着你说。
-- 上下文太长、关键信息埋在中间，或者高温度采样选中了长尾 token。
-
-**5. 怎么压（按效果排序）**
-
-1. **给资料**：RAG 检索真实文档、用工具查数据库，让模型"开卷考试"。
-2. **允许说不知道**：prompt 写明"资料里没有就回答不知道"，并要求附上引用来源。
-3. **程序校验**：结构化输出用 Schema 校验，工具名和参数在代码里白名单检查，引用的片段 id 必须真实存在。
-4. **降低温度**、缩短上下文、把关键约束放在开头和结尾。
-5. **评测**：建测试集统计幻觉率，每次改 prompt 都回归（第 14 周）。
-
-**在 YokeAgent 里**：Agent 决定调哪个工具时用低温度；工具名不在注册表里、参数不合法都在代码里拦下来，这就是"幻觉工具"的防线（第 17 周会专门讲）。
-
-**面试这样答：**模型每一步输出的是下一个 token 的概率分布，temperature 先缩放 logits，越低分布越尖越稳定；top_p 按累计概率截掉长尾，top_k 只保留前 k 个，一般只调一个。抽取、工具调用、JSON 输出我用 0 到 0.2，创作类用 0.7 以上；temperature 为 0 也不保证完全确定，测试里用假模型。幻觉的根源是模型只学到"像对的"，我主要靠 RAG 和工具提供真实资料、允许回答不知道并附引用、用 Schema 和白名单在程序里校验，最后用评测集量化幻觉率。
+**面试这样答：**Spring Security 是一条过滤器链，请求在到达 Controller 之前依次经过 CORS、CSRF、认证、异常翻译、授权等过滤器。JWT 方案里我自定义一个过滤器，从 Authorization 头取 Token 验签，成功就把用户放进 SecurityContextHolder；没带 Token 就不设置用户继续放行，带了但验签失败直接返回 401。后面的 AuthorizationFilter 按路径规则判断，排在它前面的 ExceptionTranslationFilter 把它抛的未登录转成 401、无权限转成 403。会话策略设成 STATELESS。
 
 ## 代码：一行一行敲
 
@@ -86,8 +77,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day58_sampling.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `FilterChainDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,220 +89,209 @@ node study-days/day.js 58 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day58_sampling.py
+java FilterChainDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 8 | `def softmax()` |
-| 17 | `def top_k()` |
-| 23 | `def top_p()` |
-| 34 | `def show()` |
-| 45 | `def sample()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 采样参数：temperature / top_k / top_p 是怎么改变"下一个 token"的
-import math
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 4～5 行
+#### 第 2 段 · 原文件第 3～6 行
 
-```python
-# 模型对"YokeAgent 是一个___"的下一个词打出的原始分数（logits），数字是虚构的
-LOGITS = {"平台": 4.0, "框架": 3.2, "工具": 2.5, "项目": 1.5, "香蕉": -1.0}
+```java
+public class FilterChainDemo {
+    record Request(String path, String token) {}
+    static class Response { int status = 200; String body = ""; }
+    static class AuthException extends RuntimeException { AuthException(String m) { super(m); } }
 ```
 
-#### 第 3 段 · 原文件第 8～14 行
+#### 第 3 段 · 原文件第 8 行
 
-```python
-def softmax(logits: dict[str, float], temperature: float) -> dict[str, float]:
-    # 先除以温度再做 softmax：温度低 → 差距放大，温度高 → 差距缩小
-    scaled = {k: v / temperature for k, v in logits.items()}
-    m = max(scaled.values())  # 减去最大值，防止 exp 溢出
-    exps = {k: math.exp(v - m) for k, v in scaled.items()}
-    total = sum(exps.values())
-    return {k: v / total for k, v in exps.items()}
+```java
+    interface Filter { void doFilter(Request req, Response res, Chain chain); }
 ```
 
-#### 第 4 段 · 原文件第 17～20 行
+#### 第 4 段 · 原文件第 10～19 行
 
-```python
-def top_k(probs: dict[str, float], k: int) -> dict[str, float]:
-    kept = dict(sorted(probs.items(), key=lambda kv: -kv[1])[:k])
-    s = sum(kept.values())
-    return {t: p / s for t, p in kept.items()}  # 留下的重新归一化
+```java
+    // 责任链：每个过滤器决定"放行给下一个"还是"直接拦下"
+    static class Chain {
+        private final List<Filter> filters; private int pos = 0;
+        private final Map<String, Object> context = new HashMap<>();   // 模拟 SecurityContextHolder
+        Chain(List<Filter> filters) { this.filters = filters; }
+        void next(Request req, Response res) {
+            if (pos < filters.size()) filters.get(pos++).doFilter(req, res, this);
+            else { res.body = "Controller 处理 " + req.path() + "，当前用户 " + context.get("user"); }
+        }
+    }
 ```
 
-#### 第 5 段 · 原文件第 23～31 行
+#### 第 5 段 · 原文件第 21～29 行
 
-```python
-def top_p(probs: dict[str, float], p: float) -> dict[str, float]:
-    kept, acc = {}, 0.0
-    for tok, pr in sorted(probs.items(), key=lambda kv: -kv[1]):
-        kept[tok] = pr
-        acc += pr
-        if acc >= p:  # 累计概率够 p 就停，后面的长尾全部丢掉
-            break
-    s = sum(kept.values())
-    return {t: v / s for t, v in kept.items()}
+```java
+    // ① 解析 Token（对应自定义 JwtAuthenticationFilter，排在最前）
+    static final Map<String, String> TOKENS = Map.of("Bearer token-bear", "bear", "Bearer token-admin", "admin"); // 模拟验签结果
+    static Filter jwtFilter = (req, res, chain) -> {
+        if (req.token() == null) { chain.next(req, res); return; }   // 没带 Token：不设置用户，放行，由授权决定
+        String user = TOKENS.get(req.token());
+        if (user == null) { res.status = 401; res.body = "Token 无效或已过期"; return; } // 带了但验签失败：直接 401
+        chain.context.put("user", user);                              // 验签通过：放进上下文
+        chain.next(req, res);
+    };
 ```
 
-#### 第 6 段 · 原文件第 34～35 行
+#### 第 6 段 · 原文件第 31～35 行
 
-```python
-def show(name: str, probs: dict[str, float]) -> None:
-    print(f"{name:<16}", "  ".join(f"{t}={p:.2f}" for t, p in probs.items()))
+```java
+    // ② 异常翻译（对应 ExceptionTranslationFilter）：只兜住排在它后面的授权过滤器抛出的异常
+    static Filter exceptionFilter = (req, res, chain) -> {
+        try { chain.next(req, res); }
+        catch (AuthException e) { res.status = e.getMessage().equals("未登录") ? 401 : 403; res.body = e.getMessage(); }
+    };
 ```
 
-#### 第 7 段 · 原文件第 38～42 行
+#### 第 7 段 · 原文件第 37～44 行
 
-```python
-for t in (0.2, 1.0, 2.0):
-    show(f"temperature={t}", softmax(LOGITS, t))
-base = softmax(LOGITS, 1.0)
-show("top_k=2", top_k(base, 2))
-show("top_p=0.9", top_p(base, 0.9))
+```java
+    // ③ 授权：白名单直接放行；/admin/** 只允许 admin；其余要求已登录
+    static Filter authorizationFilter = (req, res, chain) -> {
+        Object user = chain.context.get("user");
+        boolean isPublic = req.path().startsWith("/public");
+        if (!isPublic && user == null) throw new AuthException("未登录");
+        if (req.path().startsWith("/admin") && !"admin".equals(user)) throw new AuthException("无权限");
+        chain.next(req, res);
+    };
 ```
 
-#### 第 8 段 · 原文件第 45～52 行
+#### 第 8 段 · 原文件第 46～51 行
 
-```python
-def sample(probs: dict[str, float], u: float) -> str:
-    # 按累计概率区间取词；u 是 0～1 之间的"骰子点数"
-    acc = 0.0
-    for tok, pr in probs.items():
-        acc += pr
-        if u < acc:
-            return tok
-    return tok
+```java
+    static void handle(Request req) {
+        Response res = new Response();
+        // 每个请求一条新链，顺序和 Spring Security 一致：认证 → 异常翻译 → 授权
+        new Chain(List.of(jwtFilter, exceptionFilter, authorizationFilter)).next(req, res);
+        System.out.println(req.path() + " token=" + req.token() + " → " + res.status + " " + res.body);
+    }
 ```
 
-#### 第 9 段 · 原文件第 55～59 行
+#### 第 9 段 · 原文件第 53～61 行
 
-```python
-# 用 100 个均匀分布的固定点数代替随机数，输出可复现：看每个词大约被选中几次
-for t in (0.2, 1.0, 2.0):
-    probs = softmax(LOGITS, t)
-    picks = [sample(probs, (i + 0.5) / 100) for i in range(100)]
-    print(f"T={t} 100 次采样:", {tok: picks.count(tok) for tok in LOGITS if picks.count(tok)})
-```
-
-#### 第 10 段 · 原文件第 61～62 行
-
-```python
-# temperature=0 时各家 API 都退化成贪心：永远取概率最大的那个
-print("贪心解码:", max(LOGITS, key=LOGITS.__getitem__))
+```java
+    public static void main(String[] args) {
+        handle(new Request("/public/login", null));
+        handle(new Request("/api/orders", null));
+        handle(new Request("/api/orders", "Bearer forged"));
+        handle(new Request("/api/orders", "Bearer token-bear"));
+        handle(new Request("/admin/users", "Bearer token-bear"));
+        handle(new Request("/admin/users", "Bearer token-admin"));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-temperature=0.2  平台=0.98  框架=0.02  工具=0.00  项目=0.00  香蕉=0.00
-temperature=1.0  平台=0.57  框架=0.26  工具=0.13  项目=0.05  香蕉=0.00
-temperature=2.0  平台=0.40  框架=0.27  工具=0.19  项目=0.11  香蕉=0.03
-top_k=2          平台=0.69  框架=0.31
-top_p=0.9        平台=0.60  框架=0.27  工具=0.13
-T=0.2 100 次采样: {'平台': 98, '框架': 2}
-T=1.0 100 次采样: {'平台': 57, '框架': 25, '工具': 13, '项目': 5}
-T=2.0 100 次采样: {'平台': 40, '框架': 27, '工具': 18, '项目': 12, '香蕉': 3}
-贪心解码: 平台
+/public/login token=null → 200 Controller 处理 /public/login，当前用户 null
+/api/orders token=null → 401 未登录
+/api/orders token=Bearer forged → 401 Token 无效或已过期
+/api/orders token=Bearer token-bear → 200 Controller 处理 /api/orders，当前用户 bear
+/admin/users token=Bearer token-bear → 403 无权限
+/admin/users token=Bearer token-admin → 200 Controller 处理 /admin/users，当前用户 admin
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 今天代码，LOGITS 里"平台"分数最高
-show("temperature=0.2", softmax(LOGITS, 0.2))   # 平台的概率约是？
-```
+用户已登录，访问只有管理员能进的 /admin/users，应该返回？
 
-- A. 0.57
-- B. 0.98
-- C. 1.00
+- A. 401
+- B. 403
+- C. 404
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。温度 0.2 相当于把分差放大 5 倍，"平台"几乎拿走全部概率（0.98），但不是 1。
+**正确答案：B**。401 是没认证（不知道你是谁），403 是知道你是谁但没权限。
 
 </details>
 
 ### 2. 先作答
 
-show("top_p=0.9", top_p(base, 0.9))   # 留下几个候选？
+JWT 过滤器发现 Token 过期，最合适的处理？
 
-- A. 2 个
-- B. 3 个
-- C. 5 个
+- A. 直接 throw RuntimeException
+- B. 在过滤器里直接返回 401（写好响应后不再调用后续过滤器），不要抛异常
+- C. 返回 200，在响应体里写"Token 过期"
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。按 0.57、0.26、0.13 累加，到第 3 个时累计超过 0.9 就停，留下平台、框架、工具。
+**正确答案：B**。请求带了 Token 但已过期，属于"验签失败"：直接返回 401，前端拦截器按状态码统一续期。直接抛异常往往变成 500（JWT 过滤器在异常翻译过滤器前面）；返回 200 会让前端拦截器没法按状态码处理。只有完全没带 Token 时才不设置用户、继续放行。
 
 </details>
 
 ### 3. 先作答
 
-temperature=0 时，同一个请求发两次，输出一定完全一样吗？
+SecurityContextHolder 默认用什么保存当前用户？
 
-- A. 一定一样
-- B. 不保证，浮点运算和批处理会带来细微差异
-- C. 一定不一样
+- A. 全局静态变量
+- B. ThreadLocal
+- C. Session
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。temperature=0 近似贪心但不是严格确定；需要稳定可复现的测试要用假模型。
+**正确答案：B**。每个请求线程一份，所以异步线程里默认拿不到。
 
 </details>
 
-### 4. 先作答
+### 4. 看代码，猜输出
 
-内部知识库问答经常编出不存在的制度条款，最有效的第一步是？
+```python
+.anyRequest().authenticated()
+.requestMatchers("/public/**").permitAll()
+// 这样写会怎样？
+```
 
-- A. 把 temperature 调到 2
-- B. 检索真实文档放进上下文，要求附引用，资料里没有就说不知道
-- C. 换一个参数更多的模型
+- A. 正常，/public 放行
+- B. 启动报错：anyRequest 之后不能再配置 requestMatchers，必须放最后
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。私有知识模型根本没见过，调参数解决不了，要"开卷"并允许说不知道。
+**正确答案：B**。Spring Security 6 启动时直接抛 IllegalStateException（Can't configure requestMatchers after anyRequest）。原因是规则按顺序匹配，anyRequest 放前面会吞掉所有请求，后面的规则永远不生效。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. temperature、top_p、top_k 分别做什么？</summary>
+<details><summary>1. Spring Security 的核心原理？</summary>
 
-temperature 缩放 logits 控制分布尖锐程度；top_p 按累计概率截掉长尾；top_k 只留前 k 个候选。一般只调一个。
-
-</details>
-
-<details><summary>2. 工具调用和 JSON 抽取的 temperature 怎么设？</summary>
-
-0～0.2，答案唯一要求稳定；创作类才用 0.7 以上。
+一条 Servlet 过滤器链，请求依次经过认证、异常翻译、授权等过滤器；当前用户存在 ThreadLocal 的 SecurityContextHolder。
 
 </details>
 
-<details><summary>3. 怎么减少幻觉？</summary>
+<details><summary>2. 401 和 403 的区别？</summary>
 
-RAG / 工具提供真实资料；prompt 允许说不知道并要求引用；Schema 和白名单在程序里校验；低温度；用评测集量化。
+401 未认证（没登录或 Token 无效）；403 已认证但没有权限。
+
+</details>
+
+<details><summary>3. JWT 接入 Spring Security 要做哪几件事？</summary>
+
+自定义过滤器验签并设置 SecurityContext、addFilterBefore 加入链、会话策略 STATELESS、配置路径授权规则。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码后：① 给 `LOGITS` 加一个新词"系统"=3.9，观察 T=0.2 时"平台"的概率变成多少，解释为什么两个高分词会"分票"；② 实现 `top_k_then_p(probs, k, p)`（先 top_k 再 top_p，很多开源推理框架就是这个顺序）；③ 写一张表：YokeAgent 里"选工具""总结运行结果""起 Agent 名字"三个场景分别用什么 temperature，各一句理由。交付：代码 + 表格。
+在 `FilterChainDemo.java` 里加一个 `RateLimitFilter`：同一个 token 连续第 4 次请求返回 429。思考并验证：它放在 jwtFilter 前面和后面有什么区别？把两种顺序的输出都打印出来，并在注释里写结论。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-今天学了采样参数和幻觉，我写了 softmax、top_k、top_p 的实现（粘贴代码）。请你扮演 AI 应用面试官：先给我 3 个业务场景让我选 temperature 并说理由，再追问"temperature=0 为什么不一定确定"和"怎么系统性地降低幻觉"。每次只问一个问题，我答完你点评缺了什么，不要直接给答案。
+我在学 Spring Security 过滤器链，我会用自己的话描述"一个带 JWT 的请求从进入到返回的全过程"。请你：1) 指出我漏掉或说错的环节 2) 追问我两个细节问题 3) 帮我改成面试时 1 分钟的回答。我的描述是：（写在这里）
 ```
 
 ## 完成标准（今天算学会的证据）

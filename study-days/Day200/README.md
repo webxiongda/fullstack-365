@@ -1,21 +1,21 @@
-# Day 200 · 文件系统与网络隔离
+# Day 200 · pytest：fixture、参数化与 mock
 
-> 第 29 周 · 安全与沙箱 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-01（周四） ｜ 类型：课程日
+> 第 29 周 · 类型系统与工程化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-08（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能写出"先 resolve 再判断"的路径白名单，挡住 ../、绝对路径和软链逃逸；能写出出网白名单，并在解析出 IP 之后再挡一次内网、本机和云元数据地址
+**今天学完你要能做到**：会用 pytest 写测试：用 fixture 准备依赖，用 parametrize 一次覆盖多组输入，用 Mock 替换掉大模型这类外部调用
 
-**为什么值得学**：Coding Agent 会读写仓库、会 pip install、会调 API，"文件和网络怎么隔离"是 M29 的两条验收标准，也是面试里最容易被追问细节（软链、SSRF、DNS rebinding）的地方
+**为什么值得学**：Agent 代码依赖大模型、工具、数据库，不会 mock 就没法写稳定的测试；YokeAgent 每个里程碑的验收都要求 pytest 覆盖，面试也常问"怎么测依赖 LLM 的代码"
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 工具层怎么防路径逃逸？
-2. 出网白名单要注意什么？
-3. 为什么要拦 169.254.169.254？
+1. fixture 是什么？怎么做清理？
+2. mock 了但没生效，最常见的原因？
+3. 怎么测依赖大模型的代码？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,62 +23,69 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 路径穿越 Path Traversal | 用 ../ 或绝对路径跳出允许的目录，比如 ../../etc/passwd |
-| 规范化 resolve / realpath | 把 ..、.、软链全部展开成真实的绝对路径。判断"在不在工作区"必须用展开后的路径 |
-| TOCTOU | Time Of Check To Time Of Use：检查时是普通文件，使用时被换成了软链。检查和使用之间有空档就会出问题 |
-| 出网白名单 Egress Allowlist | 默认不能访问任何外部地址，只有列出来的域名能通，通常由一个出口代理统一执行 |
-| SSRF | 服务端请求伪造：让服务器替你去访问内网地址。Agent 的 web_fetch 就是一个天然的 SSRF 入口 |
-| 元数据地址 169.254.169.254 | 云服务器上的特殊地址，能查到实例的临时凭据。被 SSRF 访问到就等于泄露了云账号权限 |
-| DNS rebinding | 域名第一次解析到正常 IP 通过检查，真正连接时又解析到 127.0.0.1 或内网 |
+| pytest | Python 事实标准的测试框架，对照 Vitest / Jest |
+| assert | pytest 直接用 Python 的 assert，失败时自动展示左右两边的值，不用 expect().toBe() |
+| fixture | 测试需要的"准备好的东西"（假客户端、临时目录、数据库连接），按参数名自动注入 |
+| parametrize | 同一个测试跑多组数据，对照 `test.each` |
+| Mock | 假对象，记录被怎么调用、返回你指定的值，对照 `vi.fn()` |
+| monkeypatch | pytest 自带的 fixture，临时改环境变量、属性，测试结束自动还原，对照 `vi.stubEnv` |
+| conftest.py | 放公共 fixture 的文件，同目录及子目录的测试都能直接用，不需要 import |
 
-**结论**：文件和网络隔离都是同一个套路，**默认拒绝，只放白名单**，而且检查要做在**最终生效的那个值**上。文件看展开软链之后的真实路径，网络看解析出来、真正要连的 IP。只看字符串（路径以什么开头、URL 里写的是什么域名）一定会被绕过。
+**结论**：pytest 的核心就三件事——**普通函数 + assert** 写断言，**fixture** 管依赖注入，**parametrize** 做数据驱动。外部依赖（LLM、HTTP）用 Mock 替掉，测试才能又快又稳定。
 
-**1. 文件系统：容器层先兜底**
+**1. 和 Vitest 对照**
+
+| 做什么 | Vitest / Jest | pytest |
+| --- | --- | --- |
+| 测试文件 | `*.test.ts` | `test_*.py` 或 `*_test.py` |
+| 断言 | `expect(a).toBe(1)` | `assert a == 1` |
+| 断言抛异常 | `expect(fn).toThrow(/超时/)` | `with pytest.raises(TimeoutError, match="超时"):` |
+| 准备 / 清理 | `beforeEach` / `afterEach` | fixture 里 `yield` 前准备、后清理 |
+| 多组数据 | `test.each([...])` | `@pytest.mark.parametrize` |
+| 假函数 | `vi.fn().mockReturnValue(x)` | `Mock(return_value=x)` |
+| 模拟抛错 | `mockRejectedValue(err)` | `m.side_effect = err` |
+| 断言调用 | `toHaveBeenCalledWith(x)` | `m.assert_called_once_with(x)` |
+
+**2. fixture：按名字注入的依赖**
+
+- 测试函数的参数名就是 fixture 名，pytest 自动创建并传进来。示例里 `agent` fixture 又依赖 `fake_llm`，形成依赖链，同一个测试里拿到的是**同一个** fake_llm 实例，所以能在测试里改它的 `side_effect`。
+- 作用域 `scope`：默认 `"function"`，每个测试都重新创建，互不污染；`"module"` / `"session"` 适合启动慢的东西（测试数据库）。
+- 需要清理时用 yield：
 
 ```
-docker run --read-only \
-  --tmpfs /tmp:size=64m \
-  -v /data/runs/run-42/repo:/work/repo:ro \
-  -v /data/runs/run-42/out:/work/out:rw \
-  ...
+@pytest.fixture
+def db():
+    conn = connect(":memory:")   # 准备
+    yield conn                   # 交给测试用
+    conn.close()                 # 测试结束后清理，失败也会执行
 ```
 
-根文件系统只读，代码目录只读挂载，只有输出目录和 /tmp 可写。这样就算 Agent 的工具代码有漏洞，也写不到宿主机。**绝对不要**挂载宿主机的家目录、`~/.ssh`、`/var/run/docker.sock`。
+内置 fixture 常用的有：`tmp_path`（临时目录）、`monkeypatch`（改环境变量 / 属性）、`capsys`（抓 print 输出）。
 
-**2. 工具层再检查一次（今天代码的 safe_path）**
+**3. parametrize**：一组数据生成一个独立用例，id 会显示在结果里，例如 `test_parse_budget_ok[$2-2.0]`。两个 parametrize 叠加是笛卡尔积（2 × 3 = 6 个用例）。边界值、非法值都放进去，比写 6 个函数清楚。
 
-read_file、write_file 这类工具在 Runtime 进程里执行时，还要自己检查路径。关键是两步：`(workspace / user_path).resolve()` 展开 .. 和软链，再用 `is_relative_to` 判断。今天代码的 5 个路径里，`notes/../src/app.py` 展开后还在工作区，放行；`../../etc/passwd`、`/etc/passwd`（pathlib 拼接绝对路径时会直接丢掉前半段）、`etc_link/hosts`（仓库里提交了一个指向 /etc 的软链）全部拦住。
+**4. Mock 的两个关键点**
 
-前端类比：Node 里很多人写 `path.resolve(root, p).startsWith(root)`，这有两个坑：不展开软链；`/work` 和 `/work2` 前缀相同会误判。Python 的 `is_relative_to` 按路径段比较，没有第二个问题；Node 里要先 `fs.realpathSync` 再用 `path.relative` 判断不以 .. 开头。
+- **return_value / side_effect**：side_effect 可以是异常（模拟超时）、列表（每次调用返回下一个，适合模拟"第一次失败第二次成功"的重试）、函数。
+- **patch 要打在"使用的地方"**：`service.py` 里写了 `from llm import chat`，要 patch `"service.chat"` 而不是 `"llm.chat"`，因为 import 时名字已经复制到 service 模块里了。这是最常见的"mock 了但没生效"的原因。
+- 能用依赖注入就别 patch：像示例一样把 llm 作为参数传进 Agent，测试直接传 Mock，最干净。
 
-**TOCTOU 怎么办**：检查完到真正打开之间，文件可能被换成软链。工具层可以用 `os.open(path, os.O_NOFOLLOW)` 拒绝打开软链，Linux 5.6+ 还有 `openat2` 的 `RESOLVE_BENEATH`。最可靠的还是第 1 层：容器里本来就看不到宿主机文件，换成什么软链都没用。
+```
+from unittest.mock import patch
 
-**3. 网络：默认 none，需要时走出口代理**
+def test_summary():
+    with patch("yoke.service.chat", return_value="摘要") as m:   # 打在使用的模块上
+        assert summarize("长文本") == "摘要"
+        m.assert_called_once()
+```
 
-| 场景 | 做法 |
-| --- | --- |
-| 执行模型写的代码 | `--network none`，完全不通 |
-| 需要 pip install | 不在运行时装，提前打进镜像；实在要装，只放行内部镜像源 |
-| web_fetch、调第三方 API | 容器只连一个内部网络，唯一出口是代理（Squid、Envoy 或自写），代理按域名白名单放行 |
+**5. 常用命令**：`pytest -q`（简洁）、`pytest -k budget`（按名字筛选）、`pytest -x`（第一个失败就停）、`pytest --lf`（只跑上次失败的）、`pytest -s`（显示 print）。示例脚本为了在网页里输出稳定，用插件收集结果自己打印，平时直接跑 `uv run pytest` 即可。
 
-**4. 出网检查的三个细节（今天代码的 check_egress）**
+**测异步代码**：第 30 周写的 async 函数，可以装 `pytest-asyncio` 用 `@pytest.mark.asyncio`，也可以在普通测试里 `asyncio.run(...)`，第 209 天项目日会用到。
 
-- **只允许 https**：http 请求可能被中间人改内容，也方便攻击者用明文协议探测内网服务。
-- **直接写 IP 的 URL**：不走域名白名单，直接看 IP 类型。`169.254.169.254` 是 link-local 地址，必须拦。
-- **白名单域名也要看解析结果**：今天的假 DNS 把 docs.yoke.dev 解析到 127.0.0.1，模拟域名被接管或 DNS rebinding。正确做法是**解析一次、检查 IP、然后就用这个 IP 去连**（把 IP 固定下来），不要检查完再让 HTTP 库自己重新解析一遍。
+**在 YokeAgent 里**：conftest.py 放 `fake_llm`、`tmp_workspace` 等公共 fixture；Agent Loop 的停止条件、工具参数校验都用 parametrize 覆盖；真实大模型调用只在少量标记为 `@pytest.mark.integration` 的测试里跑。
 
-重定向也要注意：白名单域名返回 302 跳到内网地址，HTTP 库自动跟随就绕过了检查。要么关掉自动跟随，每一跳都重新过 check_egress，要么让代理统一处理。
-
-**5. 在 YokeAgent 里的位置**：每个 Agent 配置里有一个 `egress` 字段（允许的域名列表），web_fetch 工具和沙箱代理都读它；租户管理员能改，模型不能改。调研 Agent 放开搜索引擎和招聘网站，Coding Agent 只放开内部镜像源和 GitHub API。
-
-**6. 常见坑**
-
-- 用字符串 startswith 判断路径，或者只拦 ".." 字符串，软链和绝对路径照样进来。
-- 域名白名单用"包含"判断：`"yoke.dev" in host` 会放过 `yoke.dev.evil.example`。要精确匹配或判断后缀是 `.yoke.dev`。
-- 忘了 IPv6 和各种 IP 写法（`0x7f000001`、`[::1]`）。用 `ipaddress` 解析，不要自己写正则。
-- 只在工具层做检查，沙箱容器本身却能直连外网。两层都要有。
-
-**面试这样答：**文件和网络隔离我都按默认拒绝、白名单放行来做，而且检查做在最终生效的值上。文件这边，容器根目录只读、代码只读挂载、只有输出目录和 tmpfs 可写；工具层再对路径先 resolve 展开 .. 和软链，再判断是否在工作区内，用 O_NOFOLLOW 防检查和使用之间被换成软链。网络这边，执行代码的容器默认 network none，需要出网的工具只能走出口代理，按域名白名单放行；解析出 IP 后再拦内网、本机和 169.254.169.254 元数据地址，并且用这个 IP 去连，防 DNS rebinding，重定向每一跳都重新检查。
+**面试这样答：**我用 pytest 写测试，断言直接用 assert，失败时会展示具体值。依赖通过 fixture 注入，fixture 可以互相依赖，用 yield 做清理，按需设置作用域；多组输入用 parametrize，每组是独立用例。依赖大模型的代码，我优先通过依赖注入传入 Mock，用 return_value 和 side_effect 模拟正常返回、超时和重试，必须 patch 时打在使用方的模块路径上。这样单元测试不依赖网络、结果稳定，真实模型调用单独放到集成测试里。
 
 ## 代码：一行一行敲
 
@@ -88,7 +95,7 @@ read_file、write_file 这类工具在 Runtime 进程里执行时，还要自己
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day200_fs_net_isolation.py` | **你的练习文件**，从空行开始自己敲 |
+| `day18_pytest.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -99,197 +106,263 @@ node study-days/day.js 200 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day200_fs_net_isolation.py
+uv run --no-project --python 3.12 --with pytest==9.2.0 python day18_pytest.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 9 | `def safe_path()` |
-| 23 | `def check_egress()` |
+| 12 | `class Agent` |
+| 13 | `def __init__()` |
+| 16 | `def ask()` |
+| 20 | `def parse_budget()` |
+| 29 | `def fake_llm()` |
+| 36 | `def agent()` |
+| 40 | `def test_ask_strips_answer()` |
+| 45 | `def test_llm_error_bubbles()` |
+| 52 | `def test_parse_budget_ok()` |
+| 57 | `def test_parse_budget_bad()` |
+| 62 | `def test_monkeypatch_env()` |
+| 70 | `class Collector` |
+| 71 | `def pytest_runtest_logreport()` |
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 15 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～6 行
 
 ```python
-# 文件系统隔离：所有路径先 resolve 再判断是否在工作区内；网络隔离：域名白名单 + 解析后的 IP 再检查一次
-import ipaddress
+"""pytest：fixture、参数化与 mock。直接 python 运行，脚本内部调用 pytest.main。"""
+import contextlib
+import io
 import os
-import tempfile
-from pathlib import Path
-from urllib.parse import urlsplit
+import sys
+from unittest.mock import Mock
 ```
 
-#### 第 2 段 · 原文件第 9～14 行
+#### 第 2 段 · 原文件第 8 行
 
 ```python
-def safe_path(workspace: Path, user_path: str) -> Path:
-    # resolve() 会展开 .. 和符号链接，必须在"展开之后"再判断，否则 ../ 和软链都能逃出去
-    p = (workspace / user_path).resolve()
-    if not p.is_relative_to(workspace.resolve()):
-        raise PermissionError("路径逃出工作区")
-    return p
+import pytest
 ```
 
-#### 第 3 段 · 原文件第 17～20 行
+#### 第 3 段 · 原文件第 11～14 行
 
 ```python
-ALLOW_HOSTS = {"api.openai.com", "pypi.org", "docs.yoke.dev"}
-FAKE_DNS = {  # 假 DNS，不联网；docs.yoke.dev 被攻击者改成解析到内网（DNS rebinding）
-    "api.openai.com": "104.18.7.192", "pypi.org": "151.101.0.223", "docs.yoke.dev": "127.0.0.1",
-}
+# ---------- 被测代码 ----------
+class Agent:
+    def __init__(self, llm: Mock) -> None:
+        self.llm = llm
 ```
 
-#### 第 4 段 · 原文件第 23～36 行
+#### 第 4 段 · 原文件第 16～17 行
 
 ```python
-def check_egress(url: str) -> str:
-    u = urlsplit(url)
-    if u.scheme != "https":
-        return "拒绝：只允许 https"
-    host = u.hostname or ""
-    try:
-        ip = ipaddress.ip_address(host)           # 直接写 IP 的情况
-    except ValueError:
-        if host not in ALLOW_HOSTS:
-            return f"拒绝：{host} 不在白名单"
-        ip = ipaddress.ip_address(FAKE_DNS[host])  # 白名单域名也要看解析结果
-    if ip.is_private or ip.is_loopback or ip.is_link_local:
-        return f"拒绝：{ip} 是内网 / 本机 / 元数据地址"
-    return f"放行：{host} -> {ip}"
+    def ask(self, question: str) -> str:
+        return self.llm.chat(question).strip()
 ```
 
-#### 第 5 段 · 原文件第 39～49 行
+#### 第 5 段 · 原文件第 20～24 行
 
 ```python
-with tempfile.TemporaryDirectory() as tmp:
-    ws = Path(tmp) / "workspace"
-    (ws / "src").mkdir(parents=True)
-    (ws / "src" / "app.py").write_text("print('hi')")
-    os.symlink("/etc", ws / "etc_link")           # 恶意仓库里常见：提交一个指向系统目录的软链
-    print("== 文件系统")
-    for p in ["src/app.py", "notes/../src/app.py", "../../etc/passwd", "/etc/passwd", "etc_link/hosts"]:
-        try:
-            print(f"{p:<22} 允许 -> {safe_path(ws, p).relative_to(ws.resolve())}")
-        except PermissionError as e:
-            print(f"{p:<22} {e}")
+def parse_budget(text: str) -> float:  # "$2" -> 2.0
+    value = float(text.removeprefix("$"))
+    if value <= 0:
+        raise ValueError("预算必须大于 0")
+    return value
 ```
 
-#### 第 6 段 · 原文件第 51～54 行
+#### 第 6 段 · 原文件第 27～32 行
 
 ```python
-print("== 网络出口")
-for url in ["https://api.openai.com/v1/chat/completions", "http://pypi.org/simple/", "https://evil.example/upload",
-            "https://169.254.169.254/latest/meta-data/", "https://docs.yoke.dev/guide", "https://pypi.org/simple/httpx/"]:
-    print(f"{url[:44]:<44} {check_egress(url)}")
+# ---------- 测试 ----------
+@pytest.fixture
+def fake_llm() -> Mock:
+    llm = Mock()  # 假的 LLM 客户端，对照 vi.fn() / jest.fn()
+    llm.chat.return_value = "  42  "
+    return llm
+```
+
+#### 第 7 段 · 原文件第 35～37 行
+
+```python
+@pytest.fixture
+def agent(fake_llm: Mock) -> Agent:  # fixture 可以依赖另一个 fixture
+    return Agent(fake_llm)
+```
+
+#### 第 8 段 · 原文件第 40～42 行
+
+```python
+def test_ask_strips_answer(agent: Agent, fake_llm: Mock) -> None:
+    assert agent.ask("1+1?") == "42"
+    fake_llm.chat.assert_called_once_with("1+1?")
+```
+
+#### 第 9 段 · 原文件第 45～48 行
+
+```python
+def test_llm_error_bubbles(agent: Agent, fake_llm: Mock) -> None:
+    fake_llm.chat.side_effect = TimeoutError("上游超时")
+    with pytest.raises(TimeoutError, match="超时"):
+        agent.ask("hi")
+```
+
+#### 第 10 段 · 原文件第 51～53 行
+
+```python
+@pytest.mark.parametrize(("text", "expected"), [("1.5", 1.5), ("$2", 2.0), ("10", 10.0)])
+def test_parse_budget_ok(text: str, expected: float) -> None:
+    assert parse_budget(text) == expected
+```
+
+#### 第 11 段 · 原文件第 56～59 行
+
+```python
+@pytest.mark.parametrize("text", ["0", "-1", "abc"])
+def test_parse_budget_bad(text: str) -> None:
+    with pytest.raises(ValueError):
+        parse_budget(text)
+```
+
+#### 第 12 段 · 原文件第 62～64 行
+
+```python
+def test_monkeypatch_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_MODEL", "fake-model")  # 测试结束后自动还原
+    assert os.environ["LLM_MODEL"] == "fake-model"
+```
+
+#### 第 13 段 · 原文件第 67～68 行
+
+```python
+if __name__ == "__main__":
+    lines: list[str] = []
+```
+
+#### 第 14 段 · 原文件第 70～73 行
+
+```python
+    class Collector:  # 收集用例结果自己打印，避开 pytest 输出里的耗时
+        def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+            if report.when == "call":
+                lines.append(f"{report.outcome.upper()} {report.nodeid.split('::')[1]}")
+```
+
+#### 第 15 段 · 原文件第 75～79 行
+
+```python
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = pytest.main([__file__, "-q", "-p", "no:cacheprovider"], plugins=[Collector()])
+    print("\n".join(lines))
+    print(f"共 {len(lines)} 个用例，退出码 {int(code)}")
+    sys.exit(int(code))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-== 文件系统
-src/app.py             允许 -> src/app.py
-notes/../src/app.py    允许 -> src/app.py
-../../etc/passwd       路径逃出工作区
-/etc/passwd            路径逃出工作区
-etc_link/hosts         路径逃出工作区
-== 网络出口
-https://api.openai.com/v1/chat/completions   放行：api.openai.com -> 104.18.7.192
-http://pypi.org/simple/                      拒绝：只允许 https
-https://evil.example/upload                  拒绝：evil.example 不在白名单
-https://169.254.169.254/latest/meta-data/    拒绝：169.254.169.254 是内网 / 本机 / 元数据地址
-https://docs.yoke.dev/guide                  拒绝：127.0.0.1 是内网 / 本机 / 元数据地址
-https://pypi.org/simple/httpx/               放行：pypi.org -> 151.101.0.223
+PASSED test_ask_strips_answer
+PASSED test_llm_error_bubbles
+PASSED test_parse_budget_ok[1.5-1.5]
+PASSED test_parse_budget_ok[$2-2.0]
+PASSED test_parse_budget_ok[10-10.0]
+PASSED test_parse_budget_bad[0]
+PASSED test_parse_budget_bad[-1]
+PASSED test_parse_budget_bad[abc]
+PASSED test_monkeypatch_env
+共 9 个用例，退出码 0
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，"notes/../src/app.py" 的结果是？
+```python
+@pytest.mark.parametrize("a", [1, 2])
+@pytest.mark.parametrize("b", ["x", "y", "z"])
+def test_x(a, b): pass
 
-- A. 路径逃出工作区
-- B. 允许 -&gt; src/app.py
-- C. 报 FileNotFoundError
+# 一共生成几个用例？
+```
+
+- A. 2
+- B. 5
+- C. 6
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。resolve 之后是工作区里的 src/app.py，还在工作区内，放行。resolve 不要求中间的 notes 目录存在。
+**正确答案：C**。叠加的 parametrize 是笛卡尔积，2 × 3 = 6，实际运行结果 6 passed。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# "https://docs.yoke.dev/guide" 在白名单里，为什么还是被拒绝？
+```python
+from unittest.mock import Mock
+llm = Mock()
+llm.chat.return_value = "ok"
+print(llm.chat("a", "b"), llm.chat.call_count)
+```
 
-- A. 因为不是 https
-- B. 因为假 DNS 把它解析到 127.0.0.1，解析后的 IP 是本机地址
-- C. 因为域名太长
+- A. ok 1
+- B. ok 2
+- C. TypeError：参数个数不对
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。白名单只检查了域名，第二道检查看解析结果。这就是防 DNS rebinding 和域名被接管的意义。
+**正确答案：A**。Mock 接受任意参数，调用一次 call_count 为 1。想限制参数签名要用 create_autospec。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-Path("/work") / "/etc/passwd" 的结果是？
+```python
+# service.py
+from llm import chat
+def summarize(t): return chat(t)
 
-- A. /work/etc/passwd
-- B. /etc/passwd
-- C. 抛出 ValueError
+# 测试里想 mock chat，patch 哪个路径？
+```
 
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。pathlib 拼接时右边是绝对路径就直接丢掉左边，所以一定要拼接后再判断是否在工作区内。Node 的 path.resolve 也是一样的行为。
-
-</details>
-
-### 4. 先作答
-
-出网白名单写成 if "yoke.dev" in host: 放行。哪个地址会被误放？
-
-- A. api.yoke.dev
-- B. yoke.dev.evil.example
-- C. yoke.dev
+- A. patch("llm.chat")
+- B. patch("service.chat")
+- C. 两个都行
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。"包含"判断会放过攻击者注册的域名。要精确匹配，或者判断 host == "yoke.dev" 或 host 以 ".yoke.dev" 结尾。
+**正确答案：B**。from import 把 chat 复制到了 service 模块的命名空间，要 patch 使用它的地方。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 工具层怎么防路径逃逸？</summary>
+<details><summary>1. fixture 是什么？怎么做清理？</summary>
 
-拼接后先 resolve 展开 .. 和软链，再用 is_relative_to 判断是否在工作区内；打开时用 O_NOFOLLOW 防 TOCTOU；容器只读挂载兜底。
-
-</details>
-
-<details><summary>2. 出网白名单要注意什么？</summary>
-
-默认拒绝，只放 https 和白名单域名；解析后再拦内网、本机、169.254.169.254，并用解析出的 IP 去连防 DNS rebinding；重定向每一跳都重新检查。
+按参数名自动注入的测试依赖，可以互相依赖；用 yield 分隔准备和清理，清理在测试失败时也会执行。
 
 </details>
 
-<details><summary>3. 为什么要拦 169.254.169.254？</summary>
+<details><summary>2. mock 了但没生效，最常见的原因？</summary>
 
-它是云服务器的元数据地址，能拿到实例的临时凭据；Agent 的 web_fetch 被注入去访问它，就等于泄露了云账号权限。
+patch 的路径打在了定义处而不是使用处；from x import f 之后要 patch "使用方模块.f"。
+
+</details>
+
+<details><summary>3. 怎么测依赖大模型的代码？</summary>
+
+依赖注入传 Mock，用 return_value / side_effect 模拟正常、超时、重试；真实调用放到单独标记的集成测试。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 加 3 个路径用例：`src/../../workspace2/x`、`./src/./app.py`、一个指向工作区内部的软链（应放行）；② 给 `check_egress` 加 IPv6 用例 `https://[::1]/` 和 `https://[fd00::1]/`，确认被拒；③ 把 ALLOW_HOSTS 改成支持 `*.yoke.dev` 通配，并用 `yoke.dev.evil.example` 证明不会误放；④ 写一个 `follow_redirects(urls)`，模拟"白名单域名 302 到 http://10.0.0.5"，每一跳都过 check_egress。交付：代码 + 运行输出。
+写 `test_day18.py` 测试第 199 天的 `ChatRequest`（或任意一个你写过的函数）：① 一个 fixture 返回合法的基础 dict；② 用 parametrize 覆盖 3 个合法、3 个非法输入，非法的断言 `errors()[0]["loc"]`；③ 写一个 `ask(llm, q)` 函数，用 Mock 的 `side_effect = [TimeoutError(), "ok"]` 测"失败一次后重试成功"。运行 `uv run --with pytest==9.2.0 --with pydantic==2.14.4 pytest -q`，交付全部通过的输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在给 YokeAgent 的 read_file / web_fetch 工具做隔离，写了路径检查和出网检查的代码（粘贴）。请你扮演渗透测试工程师，每次给我一个具体的绕过输入（路径写法、软链、IP 编码、IPv6、重定向、DNS 技巧），让我先判断我的代码能不能拦住、为什么，再告诉你我打算怎么补。一次只给一个输入，等我回答后再点评，不要直接给修复代码。
+我今天学了 pytest 的 fixture、parametrize 和 mock。我会贴一个依赖大模型客户端的函数和我写的测试，请你按大厂标准评审：有没有漏掉的边界用例、mock 打的位置对不对、测试之间会不会互相污染、断言是否太脆弱。只指出问题并提问引导我，不要直接写出测试代码。
 ```
 
 ## 完成标准（今天算学会的证据）

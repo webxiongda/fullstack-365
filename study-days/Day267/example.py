@@ -1,78 +1,69 @@
-# MVCC 原理模拟：版本链 + 快照可见性，对比 Read Committed 和 Repeatable Read
-from dataclasses import dataclass, field
+# Agent 时延拆解：假时钟 + 假模型跑 20 次任务，按环节汇总耗时，算 P50 / P95，找出最该优化的地方
+import math
+from collections import defaultdict
 
-@dataclass
-class Version:  # 一行数据的一个版本（PostgreSQL 里叫 tuple）
-    value: int
-    xmin: int  # 创建这个版本的事务 ID
-    xmax: int | None = None  # 删除 / 覆盖这个版本的事务 ID
 
-@dataclass
-class Snapshot:  # 拍快照那一刻：哪些事务还没提交
-    next_xid: int  # 大于等于它的事务都"在未来"，看不见
-    active: frozenset[int] = field(default_factory=frozenset)
-
-class DB:
+class FakeClock:
     def __init__(self) -> None:
-        self.next_xid = 100
-        self.committed: set[int] = set()
-        self.active: set[int] = set()
-        self.chain: list[Version] = []  # 只有一行数据：账户余额
+        self.now = 0                                   # 毫秒，只有调用 advance 才会走
 
-    def begin(self) -> int:
-        xid = self.next_xid
-        self.next_xid += 1
-        self.active.add(xid)
-        return xid
+    def advance(self, ms: int) -> None:
+        self.now += ms
 
-    def commit(self, xid: int) -> None:
-        self.active.discard(xid)
-        self.committed.add(xid)
 
-    def snapshot(self) -> Snapshot:
-        return Snapshot(self.next_xid, frozenset(self.active))
+clock = FakeClock()
+spans: list[tuple[int, str, int]] = []               # (run_id, 环节, 耗时 ms)
 
-    def _done(self, xid: int, snap: Snapshot, me: int) -> bool:
-        # 对"我"来说，事务 xid 的结果是否已生效
-        if xid == me:
-            return True
-        return xid in self.committed and xid < snap.next_xid and xid not in snap.active
 
-    def read(self, snap: Snapshot, me: int) -> int:
-        for v in self.chain:  # 沿版本链找第一个对我可见的版本
-            if self._done(v.xmin, snap, me) and not (v.xmax and self._done(v.xmax, snap, me)):
-                return v.value
-        raise LookupError("没有可见版本")
+def span(run: int, kind: str, ms: int) -> None:
+    start = clock.now
+    clock.advance(ms)
+    spans.append((run, kind, clock.now - start))
 
-    def update(self, snap: Snapshot, me: int, new: int, level: str) -> None:
-        head = self.chain[0]
-        if head.xmax is None and head.xmin != me and not self._done(head.xmin, snap, me):
-            # 最新版本是别人在我快照之后提交的：RR 下不能覆盖，否则就是丢失更新
-            if level == "RR":
-                raise RuntimeError("could not serialize access due to concurrent update")
-        head.xmax = me  # 旧版本打上删除标记，不原地改
-        self.chain.insert(0, Version(new, xmin=me))
 
-def scenario(level: str) -> None:
-    db = DB()
-    t0 = db.begin()
-    db.chain.append(Version(100, xmin=t0))
-    db.commit(t0)
-    t1 = db.begin()  # T1：先读余额，过一会儿再读一次
-    s1 = db.snapshot()
-    print(f"[{level}] T1 第一次读: {db.read(s1, t1)}")
-    t2 = db.begin()  # T2：扣 20 并提交
-    db.update(db.snapshot(), t2, 80, level)
-    db.commit(t2)
-    s1 = db.snapshot() if level == "RC" else s1  # RC 每条语句重新拍快照，RR 沿用事务开始的快照
-    print(f"[{level}] T1 第二次读: {db.read(s1, t1)}")
-    try:
-        db.update(s1, t1, db.read(s1, t1) - 50, level)  # T1 再扣 50
-        db.commit(t1)
-        print(f"[{level}] T1 更新成功，最终余额: {db.read(db.snapshot(), 999)}")
-    except RuntimeError as e:
-        print(f"[{level}] T1 更新失败: {e}")
-    print(f"[{level}] 版本链: " + " -> ".join(f"{v.value}(xmin={v.xmin},xmax={v.xmax})" for v in db.chain))
+def fake_llm(run: int, kind: str, in_tokens: int, out_tokens: int) -> None:
+    ttft = 300 + in_tokens // 20                       # 首 token：随输入变长而变慢（prefill）
+    decode = out_tokens * 1000 // 50                   # 生成：50 token/s，输出越长越慢
+    span(run, kind + ".ttft", ttft)
+    span(run, kind + ".decode", decode)
 
-scenario("RC")
-scenario("RR")
+
+for run in range(20):
+    span(run, "queue", 50 if run % 5 else 400)         # 每 5 个任务有 1 个排队久
+    span(run, "retrieval", 120)
+    fake_llm(run, "llm_plan", in_tokens=3000, out_tokens=60)
+    for i in range(3):                                 # 三个工具串行调用
+        ms = 200 + (run * 37 + i * 53) % 150
+        if run in (7, 13) and i == 1:
+            ms += 2000                                 # 两次工具超时后重试，制造长尾
+        span(run, "tool", ms)
+    fake_llm(run, "llm_answer", in_tokens=5000, out_tokens=400)
+
+per_run: dict[int, int] = defaultdict(int)
+per_kind: dict[str, int] = defaultdict(int)
+for run, kind, ms in spans:
+    per_run[run] += ms
+    per_kind[kind] += ms
+
+
+def pct(values: list[int], p: float) -> int:
+    s = sorted(values)
+    return s[math.ceil(p * len(s)) - 1]                # nearest-rank 法，结果一定是真实出现过的值
+
+
+totals = list(per_run.values())
+print(f"总耗时 P50={pct(totals, 0.5)}ms  P95={pct(totals, 0.95)}ms  最大={max(totals)}ms")
+all_ms = sum(per_kind.values())
+for kind, ms in sorted(per_kind.items(), key=lambda kv: -kv[1]):
+    print(f"  {kind:<18} 平均 {ms // 20:>5}ms  占比 {ms / all_ms:5.1%}")
+# 长尾分析：最慢的任务比中位数任务多出来的时间花在哪
+order = sorted(per_run, key=lambda r: (per_run[r], r))
+slow, mid = order[-1], order[len(order) // 2 - 1]        # mid 就是 P50 那个任务
+diff: dict[str, int] = defaultdict(int)
+for run, kind, ms in spans:
+    diff[kind] += ms if run == slow else -ms if run == mid else 0
+print(f"最慢 run{slow} 比中位 run{mid} 多 {per_run[slow] - per_run[mid]}ms，主要来自:", max(diff.items(), key=lambda kv: kv[1]))
+# 用户感知：流式输出时，用户等到 llm_answer 的首 token 就能看到字
+first = [sum(ms for r, k, ms in spans if r == run and not k.startswith("llm_answer.decode")) for run in range(20)]
+print(f"用户看到第一个字 P50={pct(first, 0.5)}ms  P95={pct(first, 0.95)}ms")
+print("假时钟总共走了", clock.now, "ms")

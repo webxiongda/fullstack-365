@@ -1,7 +1,5 @@
-traceparent 各段长度: [2, 32, 16, 2] | 已采样: True
-span 数: 5 | 同一条 Trace: True
-agent.run [INTERNAL] UNSET run.id=run-42 agent=job-scout
-  llm.chat [CLIENT] UNSET gen_ai.request.model=fake-4o gen_ai.usage.input_tokens=820
-  tool.search_jobs [CLIENT] UNSET
-    mcp.search_jobs [SERVER] UNSET tool.query=武汉 Agent
-  tool.fetch_jd [INTERNAL] ERROR (site_a 5s 无响应) event:exception
+线程结果: ['task0', 'task1', 'task2', 'task3', 'task4']
+线程池比串行快 3 倍以上: True
+加锁计数: 400000
+进程结果: [285, 328350, 332833500, 333283335000]
+当前线程: MainThread

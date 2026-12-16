@@ -1,56 +1,55 @@
-# Day 014 · 复盘日：Python 进阶语法（闭卷 + 模拟面试）
+# Day 014 · 复盘日：面向对象与泛型（闭卷 + 模拟面试）
 
-> 第 2 周 · Python 进阶语法 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2026-12-27（周日） ｜ 类型：复盘日
+> 第 2 周 · 面向对象与泛型 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-03（周日） ｜ 类型：复盘日
 
 ## 先说结论
 
-**今天学完你要能做到**：闭卷复盘第 2 周：不看资料写出类、魔术方法、生成器、装饰器、with 的要点，做完周测和一轮 Python 后端模拟面试
+**今天学完你要能做到**：闭卷复盘第 2 周「面向对象与泛型」，能讲清 5 个主题并说出本周项目证据
 
-**为什么值得学**：本周内容是 Python 面试"进阶题"的主战场（数据模型、生成器、装饰器、上下文管理器），也是 FastAPI、Pydantic、SQLAlchemy 的底层基础，必须能讲出原理
+**为什么值得学**：不复盘就会“学过但讲不出”；面试考的是提取和表达，不是重读
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 4 个问题：
 
-1. 用 30 秒讲清装饰器的执行时机和顺序
-2. 本周最容易错的 3 个点？
+1. 面向对象三大特性？
+2. 封装的好处？
+3. static 方法里能直接访问普通字段吗？
+4. 重载和重写的区别？
 
 都能说清 → 直接跳到「自测题」和「动手任务」，用闭卷作答验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-今天是**复盘日（约 2 小时）**，不学新内容。和上周一样，**先考再看**：
-
-1. **10 分钟**：白纸闭卷写出本周知识点。建议按"语法 → 背后调用的魔术方法 → 一个坑"三列来写。
-2. **15 分钟**：做下面的周测，再到"复习"页把本周回忆卡过一遍。
-3. **15 分钟**：对照第 8～12 天和下面的知识地图补漏。重点检查能不能**不看资料手写**一个带参数的装饰器和一个 @contextmanager。
-4. **30 分钟**：到"面试"页做一轮 **Python 后端**模拟面试；时间够再做一轮**项目深挖**，让面试官追问 M2 的模型设计。
-5. **10 分钟**：记错题、写周复盘，看一眼下周主题（类型系统、Pydantic、pytest、ruff）。
+**今天不学新知识**，把第 2 周「面向对象与泛型」闭卷过一遍。判断标准只有一个：能不能不看资料，把下面 5 个主题讲给一个前端同事听。
 
 #### 本周知识地图
 
-| 天 | 必须能说出来的 | 最常见的错 |
-| --- | --- | --- |
-| 8 | 类属性共享、实例属性各一份；property / classmethod；MRO；dataclass 生成 init / repr / eq，frozen、slots、default_factory | 可变类属性被所有实例共享；dataclass 默认不可哈希 |
-| 9 | 语法映射魔术方法；repr 和 str 的分工；eq 和 hash 的约定；NotImplemented；鸭子类型 vs Protocol | 只重写 __eq__ 后放进 set 报错；sum 自定义对象没给起始值 |
-| 10 | for 背后是 iter + next + StopIteration；可迭代对象 vs 迭代器；生成器惰性、暂停恢复、只能用一次；yield from；batched | 同一个生成器用两次，第二次是空的 |
-| 11 | 闭包与延迟绑定；装饰器 = 高阶函数，定义时执行；wraps；带参数三层；多个装饰器从下往上装饰、从外往里执行 | 循环里的 lambda 都拿到最后一个值；忘了 wraps |
-| 12 | 异常树：CancelledError / KeyboardInterrupt 不在 Exception 下；else / finally；raise from；with 的 enter / exit；@contextmanager | yield 没包 try / finally；__exit__ 误返回 True 吞异常；裸 except |
-| 13 | M2：Agent / Task / Run / Step 的关系，生成器执行器，max_steps 闸门 | 只调用生成器不遍历，以为已经执行了 |
+1. 类、封装、static 与构造器
+2. 继承、重写与多态
+3. 接口、抽象类与组合优先
+4. 泛型类、泛型方法与类型擦除
+5. Object 契约：equals / hashCode / toString
 
-#### 怎么判断自己真的掌握了
+#### 闭卷三问（先作答，再看回忆卡）
 
-- 周测 6 题对 5 题以上，错题能说清是哪个机制导致的。
-- 5 分钟内白纸手写出 `retry(times)` 装饰器（有 wraps、透传参数、最终失败会抛异常）。
-- 能 30 秒讲清：**"生成器的执行过程"**、**"装饰器的执行时机和顺序"**、**"with 背后发生了什么"**。
-- 能把本周概念和前端对上号：dataclass ↔ TS 参数属性，魔术方法 ↔ Symbol 钩子，生成器 ↔ function*，装饰器 ↔ HOC，with ↔ using。
+1. 面向对象三大特性？
+2. 封装的好处？
+3. static 方法里能直接访问普通字段吗？
 
-#### 模拟面试建议
+#### 复盘流程（2 小时）
 
-去"面试"页选 **Python 后端**。本周是 Python 二面常见的"原理追问"区：面试官通常会从"装饰器怎么实现"或"生成器和普通函数的区别"开始，一路追到"FastAPI 的 @app.get 是什么装饰器""yield 和 async / await 有什么关系"。答题时用"**结论 → 机制 → 例子 → 坑**"四步。答不上来的点记到面试页手动记录里，会自动变成复习卡。
+1. 30 分钟：闭卷做下面的 5 道题，不查资料。
+2. 30 分钟：把错题和没讲清的概念写成 3 条「下周要补」。
+3. 30 分钟：更新项目页 / 简历：这周新增了什么证据、什么数据。
+4. 30 分钟：做一轮 AI 模拟面试，重点讲这周的项目和取舍。
 
-再选一轮**项目深挖**，重点练 M2 的讲法：为什么 Run 和 Step 分开、为什么执行器用生成器、max_steps 防的是什么。
+#### 下周预习
+
+下周主题是「集合框架与源码」。先花 10 分钟看标题，写下 3 个你猜会讲的问题，带着问题上课。
+
+**面试这样答：**我能把「面向对象与泛型」讲成一条线：为什么需要、怎么做、失败了怎么办、在 140 万用户业务里怎么取舍。每个点都有一个项目或数据作为证据。
 
 ## 今天没有新代码
 
@@ -61,167 +60,119 @@
 ### 1. 看代码，猜输出
 
 ```python
-class P:
-    def hi(self): return "P"
-class B(P): pass
-class Q(P):
-    def hi(self): return "Q"
-class D(B, Q): pass
-
-print(D().hi())
+Account c = a;
+c.deposit(1);
+// a 的余额会变吗？
 ```
 
-- A. P
-- B. Q
-- C. TypeError
+- A. 会
+- B. 不会
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。MRO 是 D → B → Q → P → object，B 没有 hi，下一个是 Q，先于 P 被找到。
+**正确答案：A**。c 和 a 指向同一个对象。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-@dataclass(frozen=True)
-class C:
-    x: int
-
-c = C(1)
-print(c == C(1), hash(c) == hash(C(1)))
+Shape s = new Circle(2);
+System.out.println(s.name);
 ```
 
-- A. False False
-- B. True True
-- C. True False
+- A. shape
+- B. circle
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。dataclass 按字段比较；frozen=True 时会按字段生成 __hash__，相等的对象哈希相同。
+**正确答案：A**。字段不多态，按声明类型 Shape 访问。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-class A:
-    def __repr__(self):
-        return "A()"
+一个类能同时 implements 两个接口吗？
 
-print(f"{A()}")
-```
-
-- A. &lt;__main__.A object at ...&gt;
-- B. A()
-- C. 空字符串
+- A. 能
+- B. 不能
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。f-string 用 __str__，没有定义时退回 __repr__。
+**正确答案：A**。接口可以多实现，类只能单继承。
 
 </details>
 
-### 4. 看代码，猜输出
+### 4. 先作答
 
-```python
-def g():
-    yield 1
-    yield 2
+Java 泛型方法的类型参数写在哪？
 
-x = g()
-print(next(x), list(x), list(x))
-```
-
-- A. 1 [1, 2] [1, 2]
-- B. 1 [2] []
-- C. 1 [2] [2]
+- A. 方法名后面：T max&lt;T&gt;(...)
+- B. 返回值前面：&lt;T&gt; T max(...)
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。next 取走 1，list 取完剩下的 2，生成器已耗尽，再 list 是空。
+**正确答案：B**。和 TS 不同，Java 写在修饰符和返回值类型之间。
 
 </details>
 
 ### 5. 看代码，猜输出
 
 ```python
-def count(fn):
-    n = 0
-    def w(*a):
-        nonlocal n
-        n += 1
-        return n
-    return w
-
-@count
-def f(): pass
-
-f(); f()
-print(f())
+class P { int x; P(int x){this.x=x;} }   // 没重写任何方法
+System.out.println(new P(1).equals(new P(1)));
 ```
 
-- A. None
-- B. 1
-- C. 3
+- A. true
+- B. false
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。f 已经被替换成 w，闭包里的 n 在三次调用间累加。原函数根本没被调用。
-
-</details>
-
-### 6. 看代码，猜输出
-
-```python
-class M:
-    def __enter__(self): print("in"); return self
-    def __exit__(self, *a): print("out")
-
-try:
-    with M():
-        raise KeyError("k")
-except KeyError:
-    print("caught")
-```
-
-- A. in / caught
-- B. in / out / caught
-- C. in / out
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。__exit__ 一定执行；它返回 None（假），异常继续往外抛，被外层捕获。
+**正确答案：B**。没重写时 equals 就是 ==，两个 new 出来的对象地址不同。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 用 30 秒讲清装饰器的执行时机和顺序</summary>
+<details><summary>1. 面向对象三大特性？</summary>
 
-@deco 等价于 fn = deco(fn)，在 def 执行时（import 时）运行；多个装饰器从下往上装饰，调用时从外往里。
+封装、继承、多态。
 
 </details>
 
-<details><summary>2. 本周最容易错的 3 个点？</summary>
+<details><summary>2. 封装的好处？</summary>
 
-可变类属性共享、生成器只能用一次、contextmanager 的 yield 没包 try/finally。（写出你自己的版本）
+隐藏内部状态，所有修改必须经过方法，校验逻辑集中，数据始终合法。
+
+</details>
+
+<details><summary>3. static 方法里能直接访问普通字段吗？</summary>
+
+不能。static 方法属于类，没有 this，不知道是哪个对象的字段。
+
+</details>
+
+<details><summary>4. 重载和重写的区别？</summary>
+
+重载：同类、参数不同、编译期决定。重写：父子类、签名相同、运行期决定。
 
 </details>
 
 ## 动手任务
 
-在 YokeAgent 仓库新建 `docs/review/week02.md`：① 按"语法 → 魔术方法 / 机制 → 坑"写一张本周总结表；② 周测错题和原因；③ 白纸手写的 retry 装饰器拍照或誊写进去，并标出和标准写法的差异；④ 模拟面试里答得最差的一题，重写成 30 秒回答；⑤ 下周目标。commit 并 push。
+1. 闭卷做 5 道题，错题写进 mistakes.md。
+2. 写 300 字周复盘：学会了什么、哪里卡住、下周怎么改。
+3. 更新项目页 M2 的证据；做一轮模拟面试。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是金山办公 AI 平台组的 Python 后端面试官，候选人是转 Python 两周的资深前端，项目是 YokeAgent（多 Agent 执行平台）。请围绕这些主题做二面：类属性与实例属性、dataclass 的 frozen / slots / default_factory、__eq__ 与 __hash__、迭代器协议与生成器、装饰器（会让我口述手写带参数的 retry）、上下文管理器与异常体系（追问 CancelledError）。每个问题根据我的回答追问一层原理，再追问一层"在 YokeAgent 里怎么用"。我卡住时只给提示。问完 6 题后按"准确性、深度、项目结合、表达"四项打分，并给出下周最该补的 3 个点。
+你是资深技术面试官。今天复盘第 2 周「面向对象与泛型」，范围是：类、封装、static 与构造器；继承、重写与多态；接口、抽象类与组合优先；泛型类、泛型方法与类型擦除；Object 契约：equals / hashCode / toString。请一次只问一个问题，先问概念，再追项目里的落地和失败场景。我答完你再指出漏洞，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 4 张回忆卡能不看资料说清楚
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）
 - [ ] 能用自己的话向一个前端同事解释今天的内容

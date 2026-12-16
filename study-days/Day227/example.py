@@ -1,59 +1,80 @@
-# 模型升级回归：同一个评测集跑新旧两个模型，逐条对比，平均分涨了也可能不能上线
+# 用 dict + 假时钟模拟 Redis 的常用结构和过期，再写一个 Cache-Aside 读路径
 import json
 
-# 评测集：每条有 id、是否关键（P0）、验收函数
-CASES = [
-    ("refund_tool", True), ("order_query", True), ("json_format", True), ("faq_return", False),
-    ("faq_invoice", False), ("chitchat", False), ("multi_step", False), ("ambiguous", False),
-]
+
+class FakeClock:
+    now = 0.0  # 假时钟：测试里手动拨动，不用真的等 300 秒
 
 
-def old_model(case: str) -> dict:
-    # 假模型：旧快照 model-a-2026-01，两个难题做不好
-    bad = {"multi_step", "ambiguous"}
-    return {"ok_text": case not in bad, "json": '{"intent": "x"}', "tool": "refund" if case == "refund_tool" else None,
-            "out_tokens": 120}
+class MiniRedis:
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock, self.data, self.expire_at = clock, {}, {}
+
+    def _alive(self, key: str) -> bool:
+        exp = self.expire_at.get(key)
+        if exp is not None and self.clock.now >= exp:  # 惰性删除：访问时才发现过期
+            del self.data[key], self.expire_at[key]
+        return key in self.data
+
+    def set(self, key: str, val: str, ex: int | None = None) -> None:
+        self.data[key] = val
+        if ex: self.expire_at[key] = self.clock.now + ex
+        else: self.expire_at.pop(key, None)
+
+    def get(self, key: str) -> str | None:
+        return self.data[key] if self._alive(key) else None
+
+    def ttl(self, key: str) -> int:
+        if not self._alive(key): return -2           # 和 Redis 一样：不存在返回 -2
+        exp = self.expire_at.get(key)
+        return -1 if exp is None else int(exp - self.clock.now)
+
+    def hset(self, key: str, field: str, val: str) -> None:
+        self.data.setdefault(key, {})[field] = val
+
+    def lpush(self, key: str, *vals: str) -> None:
+        for v in vals: self.data.setdefault(key, []).insert(0, v)
+
+    def rpop(self, key: str) -> str | None:
+        lst = self.data.get(key) or []
+        return lst.pop() if lst else None
+
+    def zincrby(self, key: str, inc: float, member: str) -> None:
+        z = self.data.setdefault(key, {})
+        z[member] = z.get(member, 0) + inc
+
+    def zrevrange(self, key: str, n: int) -> list[tuple[str, float]]:
+        return sorted(self.data.get(key, {}).items(), key=lambda kv: (-kv[1], kv[0]))[:n]
 
 
-def new_model(case: str) -> dict:
-    # 假模型：新快照 model-a-2026-06，难题变好了，但 JSON 外面多包了一层 markdown，回答也更啰嗦
-    json_text = '```json\n{"intent": "x"}\n```' if case == "json_format" else '{"intent": "x"}'
-    return {"ok_text": case != "ambiguous", "json": json_text, "tool": "refund" if case == "refund_tool" else None,
-            "out_tokens": 165}
+clock = FakeClock()
+r = MiniRedis(clock)
+DB = {"a1": {"name": "客服助手", "model": "deepseek-chat"}}
+stats = {"hit": 0, "miss": 0}
 
 
-def judge(case: str, out: dict) -> bool:
-    if case == "json_format":
-        try:
-            json.loads(out["json"])                 # 下游直接 json.loads，格式变了就是线上事故
-        except json.JSONDecodeError:
-            return False
-    if case == "refund_tool" and out["tool"] != "refund":
-        return False
-    return out["ok_text"]
+def get_agent(agent_id: str) -> dict:
+    key = f"yoke:agent:{agent_id}"           # key 命名：项目:实体:id
+    if (cached := r.get(key)) is not None:
+        stats["hit"] += 1
+        return json.loads(cached)
+    stats["miss"] += 1
+    row = DB[agent_id]                        # 缓存没有 → 查库 → 回填并设置过期
+    r.set(key, json.dumps(row, ensure_ascii=False), ex=300)
+    return row
 
 
-def run(model) -> dict[str, tuple[bool, int]]:
-    return {c: (judge(c, o := model(c)), o["out_tokens"]) for c, _ in CASES}
+for _ in range(3): get_agent("a1")
+print("3 次读取:", stats, "TTL:", r.ttl("yoke:agent:a1"))
+clock.now += 301
+print("301 秒后 TTL:", r.ttl("yoke:agent:a1"))
+get_agent("a1")
+print("过期后再读:", stats)
 
-
-old, new = run(old_model), run(new_model)
-rate = lambda r: sum(ok for ok, _ in r.values()) / len(r)
-tokens = lambda r: sum(t for _, t in r.values()) / len(r)
-print(f"旧模型 成功率 {rate(old):.1%}  平均输出 {tokens(old):.0f} token")
-print(f"新模型 成功率 {rate(new):.1%}  平均输出 {tokens(new):.0f} token")
-
-for c, p0 in CASES:
-    if old[c][0] != new[c][0]:
-        flip = "变好" if new[c][0] else "退化"
-        print(f"  {c:<12} {flip}{'（P0 关键用例）' if p0 else ''}")
-
-# 上线门禁：三条都满足才能放量
-p0_regress = [c for c, p0 in CASES if p0 and old[c][0] and not new[c][0]]
-cost_up = tokens(new) / tokens(old) - 1
-checks = {"成功率不下降超过 2 个点": rate(new) >= rate(old) - 0.02,
-          "P0 用例零退化": not p0_regress,
-          "输出 token 涨幅不超过 20%": cost_up <= 0.20}
-for name, ok in checks.items():
-    print(("✅ " if ok else "❌ ") + name)
-print("结论:", "允许灰度" if all(checks.values()) else f"阻止上线，P0 退化 {p0_regress}，token 涨幅 {cost_up:.1%}")
+r.hset("yoke:run:r1", "status", "running"); r.hset("yoke:run:r1", "step", "3")
+print("Hash:", r.data["yoke:run:r1"])
+r.lpush("yoke:queue", "task1", "task2", "task3")
+print("List 队列先进先出:", r.rpop("yoke:queue"), r.rpop("yoke:queue"))
+for agent, calls in [("a1", 5), ("a2", 9), ("a3", 5)]:
+    r.zincrby("yoke:rank:calls", calls, agent)
+print("ZSet 排行:", r.zrevrange("yoke:rank:calls", 2))

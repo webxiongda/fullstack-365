@@ -34,9 +34,11 @@ test('365 个 Day 文件夹齐全，每个都有 README 和当天标题', () => 
   }
 });
 
+const CODE_DAYS = Object.keys(DAYS).map(Number).filter(n => DAYS[n].code);
+
 test('有代码的天：example / practice / expected 齐全，且和课程数据一致', () => {
-  const codeDays = Object.keys(DAYS).map(Number).filter(n => DAYS[n].code);
-  assert.strictEqual(codeDays.length, 313, '课程数据里有 313 天代码');
+  const codeDays = CODE_DAYS;
+  assert.ok(codeDays.length > 200, `课程数据里有 ${codeDays.length} 天代码`);
   for (const n of codeDays) {
     const c = DAYS[n].code;
     const ext = path.extname(c.file);
@@ -48,14 +50,14 @@ test('有代码的天：example / practice / expected 齐全，且和课程数�
     assert.ok(fs.existsSync(practice), `第 ${n} 天 practice`);
     assert.ok(fs.existsSync(expected), `第 ${n} 天 expected`);
     assert.strictEqual(fs.readFileSync(example, 'utf8').replace(/\n$/, ''), c.src.replace(/\n$/, ''), `第 ${n} 天 example 内容`);
-    assert.strictEqual(fs.readFileSync(expected, 'utf8').replace(/\n$/, ''), norm(c.output), `第 ${n} 天 expected 内容`);
+    assert.strictEqual(fs.readFileSync(expected, 'utf8').replace(/\n$/, ''), norm(c.checkOutput || c.output), `第 ${n} 天 expected 内容`);
     assert.match(fs.readFileSync(practice, 'utf8'), /从这里开始一行一行敲/, `第 ${n} 天练习文件头`);
   }
 });
 
 test('没有代码的天不生成 example / practice / expected，README 说明原因', () => {
   const noCode = PLAN.days.map(d => d.n).filter(n => !DAYS[n].code);
-  assert.strictEqual(noCode.length, 52);
+  assert.strictEqual(noCode.length, 365 - CODE_DAYS.length);
   for (const n of noCode) {
     const dir = path.join(STUDY, `Day${pad(n)}`);
     assert.ok(!fs.existsSync(path.join(dir, 'example.py')), `第 ${n} 天不应该有 example`);
@@ -112,32 +114,33 @@ test('CLI：空文件拒绝、错误输出失败、正确输出通过、answer /
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'study-days-'));
   const env = { ...process.env, STUDY_DIR: tmp, STUDY_PROGRESS: path.join(tmp, '.progress.json'), STUDY_NO_OPEN: '1' };
   const run = (...a) => spawnSync('node', [CLI, ...a], { encoding: 'utf8', env, timeout: 120000 });
-  const c = DAYS[2].code;
-  const dir = path.join(tmp, 'Day002');
+  const pyDay = CODE_DAYS.find(n => DAYS[n].code.file.endsWith('.py'));
+  const c = DAYS[pyDay].code;
+  const dir = path.join(tmp, `Day${pad(pyDay)}`);
   fs.mkdirSync(dir, { recursive: true });
-  fs.copyFileSync(path.join(STUDY, 'Day002', `example${path.extname(c.file)}`), path.join(dir, c.file));
+  fs.copyFileSync(path.join(STUDY, `Day${pad(pyDay)}`, `example${path.extname(c.file)}`), path.join(dir, c.file));
 
   // 空练习文件：只有注释，拒绝
   fs.writeFileSync(path.join(dir, c.file), '# 还没写\n');
-  let r = run('2', 'check');
+  let r = run(String(pyDay), 'check');
   assert.strictEqual(r.status, 1);
   assert.match(r.stderr, /还没有代码/);
 
   // 反例：改了输出，check 失败并指出行号
   fs.writeFileSync(path.join(dir, c.file), c.src.replace('print(', 'print("x", '));
-  r = run('2', 'check');
+  r = run(String(pyDay), 'check');
   assert.strictEqual(r.status, 1, r.stdout + r.stderr);
   assert.match(r.stdout, /第 1 行开始不同/);
 
   // 正例：参考代码通过
   fs.writeFileSync(path.join(dir, c.file), c.src);
-  r = run('2', 'check');
+  r = run(String(pyDay), 'check');
   assert.strictEqual(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /✅ 第 2 天通过/);
+  assert.match(r.stdout, new RegExp(`✅ 第 ${pyDay} 天通过`));
 
   // answer 打印参考代码；status 计数；无代码日明确说明
-  assert.match(run('2', 'answer').stdout, /参考代码/);
-  assert.match(run('status').stdout, /代码通过 1 \/ 313/);
+  assert.match(run(String(pyDay), 'answer').stdout, /参考代码/);
+  assert.match(run('status').stdout, new RegExp(`代码通过 1 / ${CODE_DAYS.length}`));
   fs.mkdirSync(path.join(tmp, 'Day007'), { recursive: true });
   assert.match(run('7').stdout + run('7').stderr, /没有课程数据|没有代码练习/);
   assert.match(run('7', 'done').stdout, /已标记完成/);

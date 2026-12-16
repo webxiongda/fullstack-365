@@ -1,60 +1,73 @@
-# TCP 状态机模拟：三次握手、数据传输、四次挥手、TIME_WAIT；再对比 HTTP/1.1 和 HTTP/2 的请求排队
-# (当前状态, 事件) -> (新状态, 要发出的报文)
-FSM = {
-    ("CLOSED", "connect"): ("SYN_SENT", "SYN"),
-    ("LISTEN", "SYN"): ("SYN_RCVD", "SYN+ACK"),
-    ("SYN_SENT", "SYN+ACK"): ("ESTABLISHED", "ACK"),
-    ("SYN_RCVD", "ACK"): ("ESTABLISHED", None),
-    ("ESTABLISHED", "close"): ("FIN_WAIT_1", "FIN"),
-    ("ESTABLISHED", "FIN"): ("CLOSE_WAIT", "ACK"),
-    ("FIN_WAIT_1", "ACK"): ("FIN_WAIT_2", None),
-    ("CLOSE_WAIT", "close"): ("LAST_ACK", "FIN"),
-    ("FIN_WAIT_2", "FIN"): ("TIME_WAIT", "ACK"),
-    ("LAST_ACK", "ACK"): ("CLOSED", None),
-    ("TIME_WAIT", "2MSL"): ("CLOSED", None),
-}
+# 成本预算与熔断：调用前预估、调用后记账；80% 降级到小模型，100% 停止并通知；模型接口连续失败就熔断
+from dataclasses import dataclass, field
 
-class Peer:
-    def __init__(self, name: str, state: str, isn: int) -> None:
-        self.name, self.state, self.seq, self.ack = name, state, isn, 0
+PRICE = {"large": (4.0, 16.0), "small": (0.3, 1.2)}     # (输入, 输出) 分 / 千 token，假价格
 
-    def on(self, event: str, peer_seq: int | None = None) -> str | None:
-        if (self.state, event) not in FSM:
-            raise ValueError(f"{self.name} 在 {self.state} 收到 {event}：非法")
-        old = self.state
-        self.state, out = FSM[(old, event)]
-        if peer_seq is not None:
-            self.ack = peer_seq + 1  # SYN 和 FIN 都要占一个序号
-        detail = ""
-        if out:
-            detail = f" 发 {out}(seq={self.seq}" + (f", ack={self.ack})" if "ACK" in out else ")")
-            if "SYN" in out or "FIN" in out:
-                self.seq += 1
-        print(f"{self.name:<6} {old:<12} --{event:^9}--> {self.state:<12}{detail}")
-        return out
 
-client, server = Peer("client", "CLOSED", 1000), Peer("server", "LISTEN", 5000)
-print("== 三次握手 ==")
-client.on("connect")
-server.on("SYN", peer_seq=1000)
-client.on("SYN+ACK", peer_seq=5000)
-server.on("ACK")
-print("== 四次挥手（客户端先关）==")
-client.on("close")
-server.on("FIN", peer_seq=client.seq - 1)
-client.on("ACK")
-server.on("close")
-client.on("FIN", peer_seq=server.seq - 1)
-server.on("ACK")
-client.on("2MSL")
-try:
-    client.on("ACK")
-except ValueError as e:
-    print("异常:", e)
+class FakeClock:
+    now = 0
 
-print("== 同一个连接上发 3 个请求，每个响应要 3 个时间片 ==")
-reqs = {"A": 3, "B": 3, "C": 3}
-http1 = [name for name, n in reqs.items() for _ in range(n)]  # HTTP/1.1：一个接一个，排在后面的要等
-http2 = [name for i in range(3) for name in reqs]  # HTTP/2：帧按 stream 交错发送
-print("HTTP/1.1:", "".join(http1), "C 首字节在第", http1.index("C") + 1, "片")
-print("HTTP/2  :", "".join(http2), "C 首字节在第", http2.index("C") + 1, "片")
+
+@dataclass
+class Budget:
+    limit: float                                       # 单任务预算（分）
+    spent: float = 0.0
+    events: list[str] = field(default_factory=list)
+
+    def estimate(self, model: str, in_tok: int, max_out: int) -> float:
+        p_in, p_out = PRICE[model]
+        return (in_tok * p_in + max_out * p_out) / 1000   # 按 max_tokens 估上限，宁可估高
+
+    def choose(self, in_tok: int, max_out: int) -> str | None:
+        for model in ["large", "small"]:
+            if self.spent >= 0.8 * self.limit and model == "large":
+                continue                               # 花到 80%：不再用大模型，降级
+            if self.spent + self.estimate(model, in_tok, max_out) <= self.limit:
+                return model
+        self.events.append(f"预算不足：已花 {self.spent:.2f} 分 / 上限 {self.limit} 分，停止并通知负责人")
+        return None
+
+    def charge(self, model: str, in_tok: int, out_tok: int) -> None:
+        p_in, p_out = PRICE[model]
+        self.spent += (in_tok * p_in + out_tok * p_out) / 1000   # 按 usage 里的真实 token 记账
+
+
+class Breaker:                                         # 熔断器：closed → open → half_open → closed
+    def __init__(self, fails: int, cooldown_ms: int) -> None:
+        self.state, self.fail, self.max_fail, self.cooldown, self.opened_at = "closed", 0, fails, cooldown_ms, 0
+
+    def allow(self) -> bool:
+        if self.state == "open" and FakeClock.now - self.opened_at >= self.cooldown:
+            self.state = "half_open"                   # 冷却结束：放一个探测请求过去
+        return self.state != "open"
+
+    def record(self, ok: bool) -> None:
+        if ok:
+            self.state, self.fail = "closed", 0
+            return
+        self.fail += 1
+        if self.state == "half_open" or self.fail >= self.max_fail:
+            self.state, self.opened_at = "open", FakeClock.now
+
+
+b = Budget(limit=60.0)
+in_tok = 2000
+for step in range(1, 9):                               # 一个"停不下来"的 Agent，每步上下文变长
+    model = b.choose(in_tok, max_out=500)
+    if model is None:
+        break
+    b.charge(model, in_tok, out_tok=300)
+    print(f"第 {step} 步 用 {model:<5} 输入 {in_tok} token  累计 {b.spent:5.2f} 分")
+    in_tok += 1500
+print(b.events[-1])
+
+br = Breaker(fails=3, cooldown_ms=10_000)
+script = [False, False, False, None, None, True, True]  # 假模型接口：连续 3 次 503；None 表示那时请求被熔断挡住，不会发出
+for i, ok in enumerate(script):
+    FakeClock.now = i * 4000
+    if not br.allow():
+        print(f"t={FakeClock.now:>5}ms 熔断中，直接走 fallback 模型，不打上游")
+        continue
+    before = br.state
+    br.record(ok is not False)
+    print(f"t={FakeClock.now:>5}ms 调用{'成功' if ok is not False else '失败'}  状态 {before} -> {br.state}")

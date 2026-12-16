@@ -1,58 +1,51 @@
-# 密钥管理：模型只看到 secret:// 引用，执行时由 Broker 按工具授权注入；日志统一脱敏；审计日志用哈希链防篡改
-import hashlib
-import json
-import re
+"""ruff：一个工具同时做 lint（对照 ESLint）和格式化（对照 Prettier）。
+脚本在临时目录里造一个"脏"文件，依次跑 check → check --fix → format，打印结果。"""
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
-VAULT = {"github_token": "ghp_demo1234567890abcdef", "openai_key": "sk-demo-abcdefghijklmnop"}  # 假值，模拟 Vault
-GRANTS = {"git_push": {"github_token"}, "llm_call": {"openai_key"}}  # 哪个工具能用哪把钥匙
+PYPROJECT = """
+[tool.ruff]
+line-length = 100
+target-version = "py312"
 
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]  # 规则集：pycodestyle、pyflakes、isort、bugbear、pyupgrade
+"""
 
-def resolve_secret(tool: str, ref: str) -> str:
-    name = ref.removeprefix("secret://")
-    if name not in GRANTS.get(tool, set()):
-        raise PermissionError(f"{tool} 无权使用 {name}")
-    return VAULT[name]
-
-
-SECRET_RE = re.compile(r"(ghp_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9-]{8,})")
-
-
-def redact(text: str) -> str:
-    return SECRET_RE.sub(lambda m: m.group(0)[:4] + "***", text)
+BAD = '''import sys
+import os
+from typing import List, Optional
 
 
-class AuditLog:
-    def __init__(self) -> None:
-        self.rows: list[dict] = []
-
-    def append(self, actor: str, action: str, result: str) -> None:
-        prev = self.rows[-1]["hash"] if self.rows else "0" * 64
-        row = {"seq": len(self.rows) + 1, "actor": actor, "action": redact(action), "result": result, "prev": prev}
-        row["hash"] = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        self.rows.append(row)
-
-    def verify(self) -> str:
-        prev = "0" * 64
-        for r in self.rows:
-            body = {k: v for k, v in r.items() if k != "hash"}
-            digest = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-            if r["prev"] != prev or r["hash"] != digest:
-                return f"第 {r['seq']} 条被篡改"
-            prev = r["hash"]
-        return f"完整，共 {len(self.rows)} 条"
+def load(names: List[str], cache: dict = {}) -> Optional[str]:
+    unused = 1
+    for n in names:
+        if n == None:
+            continue
+        cache[n]=os.getenv( n,'' )
+    return cache.get(names[0])
+'''
 
 
-log = AuditLog()
-for tool, ref in [("git_push", "secret://github_token"), ("web_fetch", "secret://github_token")]:
-    try:
-        token = resolve_secret(tool, ref)
-        log.append("agent:yoke-dev", f"{tool} 使用 {ref}，Authorization: Bearer {token}", "ok")
-    except PermissionError as e:
-        log.append("agent:yoke-dev", f"{tool} 申请 {ref}", f"denied: {e}")
-log.append("user:polarbear", "审批通过 run-42 的 send_email", "ok")
+def ruff(*args: str, cwd: Path) -> str:
+    r = subprocess.run([sys.executable, "-m", "ruff", *args], cwd=cwd, capture_output=True, text=True)
+    return (r.stdout + r.stderr).strip()
 
-for r in log.rows:
-    print(r["seq"], r["actor"], r["action"], "|", r["result"], "|", r["hash"][:12])
-print("校验:", log.verify())
-log.rows[1]["result"] = "ok"   # 有人想把"被拒绝"改成"成功"，掩盖越权
-print("篡改后校验:", log.verify())
+
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d)
+    (root / "pyproject.toml").write_text(PYPROJECT)
+    (root / "bad.py").write_text(BAD)
+
+    print("== ruff check ==")
+    print(ruff("check", "--no-cache", "--output-format", "concise", "bad.py", cwd=root))
+
+    print("== ruff check --fix ==")
+    print(ruff("check", "--no-cache", "--fix", "--output-format", "concise", "bad.py", cwd=root))
+
+    print("== ruff format ==")
+    print(ruff("format", "--no-cache", "bad.py", cwd=root))
+    print("== 修复后的文件 ==")
+    print((root / "bad.py").read_text().rstrip())

@@ -1,9 +1,9 @@
-acme/u1: (True, '租户定向')  tiny/u1: (False, '百分比 0%')
-10% 放量命中: 19 人
-错误率 开启组 10.5% 对照组 1.7%
-拉闸后 acme/u1: (False, 'kill switch')
-当前生产配置版本: {'support-agent': 3}
-[1] bear: parallel_tools 开给 acme
-[2] bear: parallel_tools 放量到 10%
-[3] guardrail: 错误率高出 8.9%，自动拉下 kill switch
-[4] bear: support-agent 配置 v4 -> v3
+A 加锁: True
+B 加锁: False
+A 卡顿后 B 再加锁: True
+A 用 Lua 释放: False 当前持有者: token-B
+A 直接 DEL 后当前持有者: None ← B 的锁被误删了
+第 0 秒连发 7 次: 200 200 200 200 200 429 429
+第 6 秒: 429
+第 12 秒: 200
+另一个 IP: 200

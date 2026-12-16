@@ -1,21 +1,21 @@
-# Day 072 · 超时、重试与指数退避
+# Day 072 · OpenFeign 超时、重试与负载均衡
 
-> 第 11 周 · 模型网关 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-02-23（周二） ｜ 类型：课程日
+> 第 11 周 · 微服务协作、MQ 与幂等 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-03-02（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能给模型调用加上单次超时、指数退避重试和总时间预算，并说清哪些错误该重试、哪些不该
+**今天学完你要能做到**：能讲清 OpenFeign 用动态代理把接口变成 HTTP 调用的过程，会写轮询和平滑加权轮询，知道什么请求能重试
 
-**为什么值得学**：大模型接口超时、429、5xx 是日常；重试写错要么白白失败，要么把上游打爆。YokeAgent 的每次模型调用和工具调用都要走这套策略
+**为什么值得学**：服务间调用天天用 Feign；"Feign 原理""负载均衡策略""超时和重试怎么配"是 Spring Cloud 面试三连
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 哪些模型调用错误该重试？
-2. 指数退避为什么要加抖动？
-3. 重试有哪些副作用要防？
+1. OpenFeign 的原理？
+2. 常见负载均衡策略？
+3. 服务调用重试要注意什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,52 +23,58 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 超时 timeout | 等多久没结果就放弃；要分连接超时、读超时和整体超时 |
-| 指数退避 | 每次重试前等的时间翻倍：0.5s、1s、2s、4s……给上游喘息时间 |
-| 抖动 Jitter | 在等待时间上加随机数，避免一大批客户端在同一时刻一起重试 |
-| Retry-After | 上游在 429 / 503 响应头里告诉你"多少秒后再来"，有就听它的 |
-| 可重试错误 | 临时性的失败：超时、429、5xx；参数错、鉴权错重试多少次都没用 |
-| 重试预算 | 整次调用最多花多少时间 / 重试多少次，超过就放弃，交给 Fallback |
+| 幂等 | 同一操作做一次和做多次结果一样；见第 214、223 天 |
+| ErrorDecoder | Feign 的错误解码器，把下游 4xx / 5xx 响应转成你定义的异常 |
+| 懒加载 | 用到时才创建，像前端路由懒加载组件 |
+| fallbackFactory | Feign 降级工厂：调用失败时返回兜底结果，还能拿到异常原因 |
+| Ribbon | Netflix 老的客户端负载均衡组件，已被 Spring Cloud LoadBalancer 取代 |
 
-**结论**：只重试临时错误；等待时间用"指数退避 + 抖动 + 上限"；有 Retry-After 就听它的；整体有时间预算，超出就停下交给 Fallback。重试的代价是延迟和费用，不是免费的。
+**结论**：OpenFeign 是声明式 HTTP 客户端。你只写接口和注解，启动时 Spring 用 **JDK 动态代理**生成实现类；调用时代理解析注解拼出请求，交给 **Spring Cloud LoadBalancer** 从注册中心的实例列表里选一台，再发 HTTP。
 
-**1. 超时要分层设**
+```
+@FeignClient(name = "quota-service", fallbackFactory = QuotaFallback.class)
+public interface QuotaClient {
+    @GetMapping("/quota/{uid}")
+    QuotaDTO remain(@PathVariable("uid") Long uid);
+}
+```
 
-- **连接超时**（几秒）：连不上就快速失败。**读超时**：两次收到数据之间最长等多久。流式接口要特别注意，首 token 可能要等十几秒，读超时设太短会误杀。
-- **整体超时**：一次调用（含所有重试）最多花多久，用 `asyncio.timeout()` 包住整个过程（第 25 天）。
-- httpx 写法：`httpx.Timeout(60, connect=5)`；openai SDK 有 `timeout` 和 `max_retries` 参数，自己的网关做重试时把 SDK 的 `max_retries` 设成 0，否则两层重试会相乘。
+```
+spring:
+  cloud:
+    openfeign:
+      client:
+        config:
+          default:
+            connect-timeout: 1000
+            read-timeout: 3000
+```
 
-**2. 哪些错误该重试**
+**示例代码**用 `Proxy.newProxyInstance` 自己实现了这个过程：读 `@Client` 拿到服务名、读 `@Get` 拼路径、负载均衡选实例；10.0.0.2 宕机后自动换下一台重试。最后一行证明 `rr` 是运行时生成的代理类，这就是 Feign 接口没有实现类也能调用的原因。
 
-| 错误 | 重试？ | 原因 |
+| 策略 | 做法 | 适用 |
 | --- | --- | --- |
-| 超时 / 连接断开 | ✅ | 网络抖动或上游忙 |
-| 429 限流 | ✅ 听 Retry-After | 过一会儿就有额度 |
-| 500 / 502 / 503 / 504 | ✅ | 上游临时故障 |
-| 400 参数错 / 413 上下文太长 | ❌ | 请求本身有问题，要改请求（比如先压缩上下文） |
-| 401 / 403 | ❌ | 密钥或权限问题，重试只会刷错误日志 |
-| 内容审核拦截 | ❌ | 换个说法或提示用户，不是重试能解决的 |
+| 轮询 | 计数器对实例数取模 | 实例配置一样（Spring Cloud LoadBalancer 默认） |
+| 随机 | 随机选一台 | 实例多时效果接近轮询 |
+| **平滑加权轮询** | 每轮 current += weight，选最大的，再减去总权重 | 机器配置不同；Nginx 同款，不会连续压一台 |
+| 最少活跃 | 选正在处理请求数最少的 | 响应时间差异大（Dubbo 有） |
+| 一致性哈希 | 同一个参数总落到同一台 | 要用本地缓存、会话粘性 |
 
-**3. 退避公式**
+示例中权重 5:1:1 跑 7 次，结果是 `1 1 2 1 3 1 1`：1 号机拿到 5 次，而且被 2、3 号机穿插开，不是连续 5 次。Nacos 提供 `NacosLoadBalancer`，按控制台配置的权重选实例，并优先选同集群的实例。Ribbon 已经停更，Spring Cloud 2020 起被移除。
 
-```
-等待 = random(0, min(上限, 基数 × 2^第几次))   # Full Jitter，AWS 架构博客推荐的写法
-基数 0.5s、上限 8s：0.5 → 1 → 2 → 4 → 8 → 8
-```
+**客户端负载均衡 vs 服务端负载均衡**：Feign 是客户端从注册中心拿列表自己选，少走一跳；Nginx 是服务端集中转发，客户端不需要知道有哪些实例。
 
-为什么要抖动：上游一次故障，成千上万的客户端同时失败；如果都精确等 1 秒再重试，就会在 1 秒后同时打过去，形成"重试风暴"。加了随机数，重试被摊平到一段时间里。前端类比：WebSocket 断线重连也要加随机延迟，否则服务器一重启就被所有客户端同时重连打挂。
+**重试的规矩**：
 
-**4. 重试的副作用**
+- **只重试幂等请求**。GET 查询可以重试；POST 扣配额重试可能扣两次，除非带了幂等 Token（第 76 天）。
+- **超时预算**：本课程说"重试 N 次"都**不含第一次调用**，即最多调用 N+1 次。上游给你 3 秒，你的 read-timeout 2 秒、重试 2 次，最多调用 3 次，最坏要 2 × 3 = 6 秒，上游早就超时了。（首次 + 重试次数）× 单次超时要小于上游的超时。
+- 连接失败（连不上）比读超时（对方可能已经处理了）更适合重试。
 
-- **流式已经开始输出**：前端已经显示了半句话，再重试就会重复。规则是"首个 token 出来之前可以重试，之后不重试"，失败就告诉用户中断了。
-- **工具调用有副作用**：发邮件、扣款这类工具不能随便重试，必须带幂等键（第 51 天）。模型调用本身没有副作用，可以重试，但每次都花钱。
-- **重试放大**：网关重试 3 次、SDK 重试 2 次、Agent 层再重试 2 次，最坏就是 12 倍流量。只在一层做重试，其他层设 0。
+**Feign 常见坑**：token、traceId 这类请求头不会自动往下传，要写 `RequestInterceptor`；第一次调用慢，因为客户端是懒加载的，可以启动时预热；下游返回 4xx / 5xx 要用 `ErrorDecoder` 转成业务异常；默认超时偏长，一定要显式配置。
 
-**5. 用库还是手写**：Python 里常用 `tenacity`（装饰器 `@retry(wait=wait_random_exponential(max=8), stop=stop_after_attempt(4))`）。网关里建议自己写一个 30 行的版本，原因是要和 Retry-After、总预算、Trace 记录结合，今天的代码就是这个结构。测试时注入假的 sleep 和固定随机种子，输出才可复现。
+**和前端的对比**：Feign 接口就像用 OpenAPI 生成的 axios 客户端或 tRPC，调用方只看到函数，不用关心 URL 拼接。
 
-**在 YokeAgent 里**：网关层统一做重试，每次失败都记一条 Span（第 30 周的 Trace 会用到）；第 20 天 M3 配置里的最大步数和预算再兜住整个任务。
-
-**面试这样答：**我只重试临时错误：超时、429 和 5xx，400、401、内容拦截直接失败。等待时间用指数退避加 Full Jitter，基数 0.5 秒、上限 8 秒，避免重试风暴；429 带 Retry-After 时按上游给的时间等。整次调用有总时间预算，再等就超预算时停止重试，交给 Fallback 换模型。还要注意三点：流式输出开始后不重试；只在网关一层重试，SDK 的 max_retries 设 0，避免重试次数相乘；有副作用的工具必须带幂等键才能重试。
+**面试这样答：**"OpenFeign 在启动时扫描 @FeignClient 接口，用 JDK 动态代理生成实现。调用方法时，代理根据 Spring MVC 注解拼出请求，通过 Spring Cloud LoadBalancer 按服务名从 Nacos 取实例列表，默认轮询选一台，再用 HTTP 客户端发出去。负载均衡还可以按权重、最少活跃或一致性哈希。我会显式配置连接超时和读超时，只对幂等请求重试，并保证重试次数乘超时不超过上游的超时预算；token 和 traceId 用 RequestInterceptor 往下传。"
 
 ## 代码：一行一行敲
 
@@ -77,8 +83,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day72_retry.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `MiniFeign.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -89,215 +95,228 @@ node study-days/day.js 72 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day72_retry.py
+java MiniFeign.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 6 | `class UpstreamError` |
-| 7 | `def __init__()` |
-| 15 | `def backoff()` |
-| 20 | `def call_with_retry()` |
-| 46 | `def main()` |
-
-### 分段参考（共 8 段，建议每段敲完保存一次）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
-```python
-# 超时 + 重试 + 指数退避（带抖动）+ 总时间预算：只重试"临时错误"
-import asyncio
-import random
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 6～9 行
+#### 第 2 段 · 原文件第 5～8 行
 
-```python
-class UpstreamError(Exception):
-    def __init__(self, status: int, retry_after: float | None = None):
-        super().__init__(f"HTTP {status}")
-        self.status, self.retry_after = status, retry_after
+```java
+// 迷你 OpenFeign：接口 + 注解 → 动态代理生成实现 → 负载均衡选实例 → 失败换下一台重试
+public class MiniFeign {
+    @Retention(RetentionPolicy.RUNTIME) @interface Client { String value(); }
+    @Retention(RetentionPolicy.RUNTIME) @interface Get { String value(); }
 ```
 
-#### 第 3 段 · 原文件第 12 行
+#### 第 3 段 · 原文件第 10～11 行
 
-```python
-RETRYABLE = {408, 409, 429, 500, 502, 503, 504}  # 4xx 里只有超时、冲突、限流值得重试
+```java
+    @Client("quota-service")
+    interface QuotaClient { @Get("/quota/{uid}") String remain(String uid); }
 ```
 
-#### 第 4 段 · 原文件第 15～17 行
+#### 第 4 段 · 原文件第 13 行
 
-```python
-def backoff(attempt: int, rng: random.Random, base: float = 0.5, cap: float = 8.0) -> float:
-    # Full Jitter：在 [0, min(cap, base * 2^attempt)] 里随机取，避免所有客户端同一时刻重试
-    return round(rng.uniform(0, min(cap, base * 2 ** attempt)), 2)
+```java
+    interface LoadBalancer { String choose(List<String> ins); }
 ```
 
-#### 第 5 段 · 原文件第 20～35 行
+#### 第 5 段 · 原文件第 15～30 行
 
-```python
-async def call_with_retry(name: str, script: list, max_attempts: int = 4, budget: float = 6.0) -> str:
-    rng = random.Random(7)  # 固定种子，演示输出可复现；线上不用固定种子
-    waited = 0.0             # 假时钟：只累计"该等多久"，不真的 sleep
-    for attempt in range(max_attempts):
-        step = script[min(attempt, len(script) - 1)]
-        try:
-            if step == "slow":  # 上游 200ms 才回，单次超时 50ms
-                await asyncio.wait_for(asyncio.sleep(0.2), timeout=0.05)
-            elif isinstance(step, UpstreamError):
-                raise step
-            return f"{name}: 第 {attempt + 1} 次成功，累计等待 {waited:.2f}s"
-        except (asyncio.TimeoutError, UpstreamError) as e:
-            status = e.status if isinstance(e, UpstreamError) else 408
-            if status not in RETRYABLE:
-                return f"{name}: {status} 不可重试，立即失败"
-            if attempt == max_attempts - 1:
-```
-
-#### 第 6 段 · 原文件第 36～43 行
-
-```python
-                return f"{name}: 重试 {max_attempts} 次仍失败（最后一次 {status}），交给 fallback"
-            # 429 带 Retry-After 时听上游的，否则用指数退避
-            wait = e.retry_after if getattr(e, "retry_after", None) else backoff(attempt, rng)
-            if waited + wait > budget:
-                return f"{name}: 再等 {wait}s 会超出 {budget}s 总预算，停止重试"
-            print(f"  {name} 第 {attempt + 1} 次失败 {status}，{wait}s 后重试")
-            waited += wait
-    return f"{name}: 不会走到这里"
-```
-
-#### 第 7 段 · 原文件第 46～56 行
-
-```python
-async def main() -> None:
-    cases = {
-        "超时后恢复": ["slow", "slow", "ok"],
-        "限流听 Retry-After": [UpstreamError(429, retry_after=2.0), "ok"],
-        "参数错误": [UpstreamError(400)],
-        "一直 503": [UpstreamError(503)],
-        "预算不够": [UpstreamError(429, retry_after=5.0), UpstreamError(429, retry_after=5.0)],
+```java
+    // 轮询：一个计数器对实例数取模
+    static class RoundRobin implements LoadBalancer {
+        int pos = 0;
+        public String choose(List<String> ins) { return ins.get(pos++ % ins.size()); }
     }
-    for name, script in cases.items():
-        print(await call_with_retry(name, script))
-    print("退避上限:", [min(8.0, 0.5 * 2 ** a) for a in range(6)])
+    // 平滑加权轮询（Nginx 同款）：每轮 current += weight，选最大的，再减去总权重；不会连续扎堆打一台
+    static class SmoothWeighted implements LoadBalancer {
+        final Map<String, Integer> weight, current = new HashMap<>();
+        SmoothWeighted(Map<String, Integer> w) { weight = w; }
+        public String choose(List<String> ins) {
+            int total = 0; String best = null;
+            for (String i : ins) {
+                int w = weight.get(i); total += w;
+                current.merge(i, w, Integer::sum);
+                if (best == null || current.get(i) > current.get(best)) best = i;
+            }
 ```
 
-#### 第 8 段 · 原文件第 59 行
+#### 第 6 段 · 原文件第 31～34 行
 
-```python
-asyncio.run(main())
+```java
+            current.merge(best, -total, Integer::sum);
+            return best;
+        }
+    }
+```
+
+#### 第 7 段 · 原文件第 36 行
+
+```java
+    static final Set<String> DOWN = new HashSet<>(); // 模拟宕机实例
+```
+
+#### 第 8 段 · 原文件第 38～51 行
+
+```java
+    // 动态代理：调用接口方法时，拼 URL、选实例、发请求（这里用字符串模拟 HTTP）
+    @SuppressWarnings("unchecked")
+    static <T> T create(Class<T> api, List<String> instances, LoadBalancer lb, int retries) {
+        String svc = api.getAnnotation(Client.class).value();
+        return (T) Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[]{api}, (proxy, m, args) -> {
+            String path = m.getAnnotation(Get.class).value().replace("{uid}", (String) args[0]);
+            for (int attempt = 0; attempt <= retries; attempt++) {
+                String ins = lb.choose(instances);
+                if (DOWN.contains(ins)) { System.out.println("    " + ins + " 连接失败，换一台重试"); continue; }
+                return "GET http://" + ins + path + " (" + svc + ")";
+            }
+            throw new IllegalStateException(svc + " 重试 " + retries + " 次后仍失败");
+        });
+    }
+```
+
+#### 第 9 段 · 原文件第 53～57 行
+
+```java
+    public static void main(String[] args) {
+        List<String> ins = List.of("10.0.0.1", "10.0.0.2", "10.0.0.3");
+        QuotaClient rr = create(QuotaClient.class, ins, new RoundRobin(), 1);
+        System.out.println("轮询：");
+        for (int i = 0; i < 4; i++) System.out.println("  " + rr.remain("1001"));
+```
+
+#### 第 10 段 · 原文件第 59～62 行
+
+```java
+        SmoothWeighted sw = new SmoothWeighted(Map.of("10.0.0.1", 5, "10.0.0.2", 1, "10.0.0.3", 1));
+        StringBuilder seq = new StringBuilder();
+        for (int i = 0; i < 7; i++) seq.append(sw.choose(ins).substring(7)).append(' ');
+        System.out.println("加权 5:1:1，7 次选择（只看末位）：" + seq.toString().trim());
+```
+
+#### 第 11 段 · 原文件第 64～69 行
+
+```java
+        DOWN.add("10.0.0.2");
+        System.out.println("10.0.0.2 宕机后轮询：");
+        for (int i = 0; i < 2; i++) System.out.println("  " + rr.remain("1002"));
+        System.out.println("代理类是 JDK 动态生成的：" + Proxy.isProxyClass(rr.getClass()));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-  超时后恢复 第 1 次失败 408，0.16s 后重试
-  超时后恢复 第 2 次失败 408，0.15s 后重试
-超时后恢复: 第 3 次成功，累计等待 0.31s
-  限流听 Retry-After 第 1 次失败 429，2.0s 后重试
-限流听 Retry-After: 第 2 次成功，累计等待 2.00s
-参数错误: 400 不可重试，立即失败
-  一直 503 第 1 次失败 503，0.16s 后重试
-  一直 503 第 2 次失败 503，0.15s 后重试
-  一直 503 第 3 次失败 503，1.3s 后重试
-一直 503: 重试 4 次仍失败（最后一次 503），交给 fallback
-  预算不够 第 1 次失败 429，5.0s 后重试
-预算不够: 再等 5.0s 会超出 6.0s 总预算，停止重试
-退避上限: [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]
+轮询：
+  GET http://10.0.0.1/quota/1001 (quota-service)
+  GET http://10.0.0.2/quota/1001 (quota-service)
+  GET http://10.0.0.3/quota/1001 (quota-service)
+  GET http://10.0.0.1/quota/1001 (quota-service)
+加权 5:1:1，7 次选择（只看末位）：1 1 2 1 3 1 1
+10.0.0.2 宕机后轮询：
+    10.0.0.2 连接失败，换一台重试
+  GET http://10.0.0.3/quota/1002 (quota-service)
+  GET http://10.0.0.1/quota/1002 (quota-service)
+代理类是 JDK 动态生成的：true
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 今天的代码：脚本是 [UpstreamError(400)]
-print(await call_with_retry("参数错误", [UpstreamError(400)]))
-```
+Feign 接口没有写实现类，为什么能被注入和调用？
 
-- A. 参数错误: 重试 4 次仍失败（最后一次 400），交给 fallback
-- B. 参数错误: 400 不可重试，立即失败
-- C. 参数错误: 第 1 次成功，累计等待 0.00s
+- A. Spring 在编译期生成了实现类
+- B. 启动时用 JDK 动态代理在运行期生成了实现
+- C. 接口本身就能执行
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。400 不在 RETRYABLE 里，请求本身有问题，重试没有意义，立即返回。
+**正确答案：B**。Proxy.newProxyInstance 生成代理类，方法调用都进入 InvocationHandler。
 
 </details>
 
 ### 2. 先作答
 
-print([min(8.0, 0.5 * 2 ** a) for a in range(6)])
+权重 5:1:1 的平滑加权轮询，前 7 次的选择序列是？
 
-- A. [0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
-- B. [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]
-- C. [1, 2, 4, 8, 16, 32]
+- A. 1 1 1 1 1 2 3
+- B. 1 1 2 1 3 1 1
+- C. 1 2 3 1 2 3 1
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。指数增长到上限 8 秒后就不再增长；真正的等待时间在 0 到这个值之间随机取。
+**正确答案：B**。平滑加权会把高权重实例打散，避免连续压在同一台上。
 
 </details>
 
 ### 3. 先作答
 
-网关自己实现了 3 次重试，同时 openai SDK 默认 max_retries=2，最坏一次请求会打到上游几次？
+"扣减配额"的 POST 请求读超时了，能不能直接让 Feign 重试？
 
-- A. 3 次
-- B. 5 次
-- C. 最多 12 次（网关 4 次尝试 × SDK 每次 3 次尝试）
+- A. 可以，超时就该重试
+- B. 不行，对方可能已经扣了，重试会重复扣；除非接口幂等
+- C. 只能重试一次就没问题
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。两层重试会相乘。只在一层做重试，另一层 max_retries 设 0。
+**正确答案：B**。读超时不代表对方没处理。非幂等请求重试要配合幂等 Token。
 
 </details>
 
 ### 4. 先作答
 
-流式输出已经推给前端半句话，这时上游连接断了，应该？
+上游超时 3 秒，你的 Feign read-timeout 设 2 秒、重试 2 次，问题是？
 
-- A. 自动重试，从头再生成一遍接着推
-- B. 不再重试，告诉前端中断了，由用户决定是否重新生成
-- C. 静默忽略
+- A. 没问题
+- B. 最坏要 6 秒，超过上游预算，重试白做还占资源
+- C. 重试次数太少
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。首 token 之后重试会让前端出现重复内容；只在首 token 之前重试。
+**正确答案：B**。重试 2 次不含首次，最多调用 3 次，2 秒 × 3 = 6 秒。超时预算：（首次 + 重试次数）× 单次超时要小于上游给的总时间。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 哪些模型调用错误该重试？</summary>
+<details><summary>1. OpenFeign 的原理？</summary>
 
-超时、连接断开、429、5xx 重试；400、401/403、上下文超长、内容拦截不重试。
-
-</details>
-
-<details><summary>2. 指数退避为什么要加抖动？</summary>
-
-没有抖动时大量客户端会在同一时刻一起重试，形成重试风暴；Full Jitter 在 0 到退避上限之间随机取，把重试摊开。
+扫描 @FeignClient 接口，JDK 动态代理生成实现；调用时解析注解拼请求，LoadBalancer 按服务名选实例，再发 HTTP。
 
 </details>
 
-<details><summary>3. 重试有哪些副作用要防？</summary>
+<details><summary>2. 常见负载均衡策略？</summary>
 
-流式开始后不重试；多层重试会相乘，只在一层做；有副作用的工具重试要带幂等键；每次重试都花钱和时间，要有总预算。
+轮询（默认）、随机、平滑加权轮询、最少活跃、一致性哈希；Nacos 提供按权重和同集群优先的策略。
+
+</details>
+
+<details><summary>3. 服务调用重试要注意什么？</summary>
+
+只重试幂等请求；重试次数 × 超时不能超过上游超时预算；连接失败比读超时更适合重试。
 
 </details>
 
 ## 动手任务
 
-在今天代码的基础上：① 给 `call_with_retry` 加一个 `started_streaming` 参数，为 True 时任何错误都不重试，返回"流式已开始，不重试"；② 把"预算不够"的判断改成同时限制**最多重试次数**和**总等待秒数**，两个都写成参数；③ 新增一个用例：`[UpstreamError(503), UpstreamError(401)]`，确认第二次 401 时立即停止。交付：代码 + 运行输出。
+在 `MiniFeign` 里实现"最少活跃数"策略 `LeastActive`：用 `Map` 记录每台实例正在处理的请求数，选数量最少的（相同就按列表顺序）。手动设置 10.0.0.1 活跃 3、10.0.0.2 活跃 0、10.0.0.3 活跃 1，连续选 3 次并在每次选中后把该实例的活跃数 +1，打印结果。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我写了一个模型调用的重试函数，支持超时、指数退避加抖动、Retry-After 和总预算（粘贴代码）。请你当 Code Reviewer 和面试官：先找出代码里可能导致重试风暴或重复扣费的地方，只指出问题不给改法；再问我"流式输出过程中断了怎么办""多层重试怎么避免相乘"。一次一个问题，等我回答后再追问。
+我今天学了 OpenFeign 和负载均衡。请你扮演面试官，让我先用 1 分钟讲 Feign 的调用链路，然后追问：动态代理是 JDK 还是 CGLIB、为什么；平滑加权轮询怎么算；超时和重试怎么配才不会放大故障。一次一个问题，答完再点评，不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

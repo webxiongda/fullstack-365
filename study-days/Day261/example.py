@@ -1,66 +1,74 @@
-# 多 Agent 任务调度：DAG 依赖 + 优先级 + 按 Agent 类型限并发 + 失败重试（按秒推进的确定性模拟）
-import heapq
-from dataclasses import dataclass, field
+# Agent 事件协议：统一信封 + 按 type 区分的 payload（Pydantic 判别联合），校验、序号检查、未知类型兼容
+import json
+from typing import Annotated, Literal, Union
 
-POOLS = {"researcher": 2, "coder": 1, "tester": 1}     # 每类 Agent 同时最多跑几个
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+class Base(BaseModel):
+    v: Literal[1] = 1            # 协议版本，破坏性变更才升级
+    run_id: str
+    seq: int = Field(ge=1)       # 同一个 Run 内严格递增，断线补发靠它
+    step_id: str | None = None
 
-@dataclass
-class Task:
+class RunStarted(Base):
+    type: Literal["run.started"]
+    task: str
+
+class StepStarted(Base):
+    type: Literal["step.started"]
     name: str
-    agent: str
-    cost: int                       # 需要几秒
-    prio: int                       # 数字越小越优先：0 = P0 线上故障
-    deps: list[str] = field(default_factory=list)
-    arrive: int = 0
-    fail_times: int = 0             # 假设前几次会失败（模拟不稳定的测试）
-    attempts: int = 0
 
+class LlmDelta(Base):
+    type: Literal["llm.delta"]
+    text: str                    # 只发增量，前端自己拼
 
-TASKS = [
-    Task("调研登录方案", "researcher", 2, 2),
-    Task("写登录接口", "coder", 3, 2, ["调研登录方案"]),
-    Task("写登录页面", "coder", 2, 2, ["调研登录方案"]),
-    Task("登录测试", "tester", 2, 2, ["写登录接口", "写登录页面"], fail_times=1),
-    Task("修线上 Bug", "coder", 2, 0, arrive=3),
-    Task("验证修复", "tester", 1, 0, ["修线上 Bug"], arrive=3),
+class ToolCalled(Base):
+    type: Literal["tool.called"]
+    tool: str
+    args: dict
+
+class ApprovalRequested(Base):
+    type: Literal["approval.requested"]
+    approval_id: str
+    risk: Literal["low", "high"]
+
+class RunFinished(Base):
+    type: Literal["run.finished"]
+    status: Literal["succeeded", "failed", "cancelled"]
+
+Event = Annotated[Union[RunStarted, StepStarted, LlmDelta, ToolCalled, ApprovalRequested, RunFinished],
+                  Field(discriminator="type")]
+adapter = TypeAdapter(Event)
+KNOWN = {"run.started", "step.started", "llm.delta", "tool.called", "approval.requested", "run.finished"}
+
+WIRE = [
+    {"run_id": "r1", "seq": 1, "type": "run.started", "task": "退掉订单 42"},
+    {"run_id": "r1", "seq": 2, "type": "step.started", "step_id": "s1", "name": "思考"},
+    {"run_id": "r1", "seq": 3, "type": "llm.delta", "step_id": "s1", "text": "先查"},
+    {"run_id": "r1", "seq": 4, "type": "llm.delta", "step_id": "s1", "text": "订单"},
+    {"run_id": "r1", "seq": 5, "type": "step.usage", "step_id": "s1", "tokens": 88},   # 新版服务端加的类型
+    {"run_id": "r1", "seq": 7, "type": "tool.called", "step_id": "s2", "tool": "refund", "args": {"id": 42}},
+    {"run_id": "r1", "seq": 8, "type": "approval.requested", "step_id": "s2", "approval_id": "a1", "risk": "urgent"},
+    {"run_id": "r1", "seq": 9, "type": "run.finished", "status": "succeeded"},
 ]
-by_name = {t.name: t for t in TASKS}
-done: set[str] = set()
-ready: list[tuple[int, int, str]] = []       # (优先级, 进入就绪的顺序, 任务名)
-running: dict[str, int] = {}                 # 任务名 -> 结束时间
-queued: set[str] = set()
-finish: dict[str, int] = {}
-seq, t, MAX_ATTEMPTS = 0, 0, 3
-while len(done) < len(TASKS):
-    for name, end in sorted(running.items()):
-        if end == t:
-            task = by_name[name]
-            del running[name]
-            if task.attempts <= task.fail_times and task.attempts < MAX_ATTEMPTS:
-                print(f"t={t:>2} ✗ {name} 第 {task.attempts} 次失败，1 秒后重试")
-                task.arrive, queued = t + 1, queued - {name}     # 退避 1 秒后重新进就绪队列
-            else:
-                done.add(name)                                   # 超过重试次数的进死信，这里也算结束
-                finish[name] = t
-                print(f"t={t:>2} {'☠ 进死信' if task.attempts <= task.fail_times else '✓'} {name}")
-    for task in TASKS:                       # 依赖全部完成 + 已到达，才进入就绪队列
-        if task.name not in done | queued | running.keys() and task.arrive <= t and set(task.deps) <= done:
-            heapq.heappush(ready, (task.prio, seq, task.name))
-            queued.add(task.name)
-            seq += 1
-    skipped = []
-    while ready:                             # 按优先级派发，池子满了的先放一边
-        prio, s, name = heapq.heappop(ready)
-        task = by_name[name]
-        busy = sum(by_name[r].agent == task.agent for r in running)
-        if busy >= POOLS[task.agent]:
-            skipped.append((prio, s, name))
-            continue
-        task.attempts += 1
-        running[name] = t + task.cost
-        print(f"t={t:>2} ▶ {name}（{task.agent}，P{prio}）")
-    for item in skipped:
-        heapq.heappush(ready, item)
-    t += 1
-print(f"全部完成用时 {t - 1} 秒；P0 故障 t=3 到达，t={finish['验证修复']} 验证完，插在了「写登录页面」前面")
+
+last_seq, text = 0, ""
+for raw in map(json.dumps, WIRE):                      # 模拟从 SSE 的 data 里拿到的字符串
+    msg = json.loads(raw)
+    if msg["seq"] != last_seq + 1:
+        print(f"⚠ 序号跳跃 {last_seq} -> {msg['seq']}，需要按 Last-Event-ID 补发")
+    last_seq = msg["seq"]
+    if msg["type"] not in KNOWN:                       # 向前兼容：老前端遇到新类型跳过，不崩
+        print(f"seq={msg['seq']} 跳过未知类型 {msg['type']}")
+        continue
+    try:
+        ev = adapter.validate_json(raw)
+    except ValidationError as e:
+        err = e.errors()[0]
+        print(f"seq={msg['seq']} 校验失败 {err['loc']} {err['type']}")
+        continue
+    if isinstance(ev, LlmDelta):
+        text += ev.text
+    print(f"seq={ev.seq} {type(ev).__name__} ok")
+print("拼好的文本:", text)
+print("JSON Schema 里的类型:", sorted(adapter.json_schema()["discriminator"]["mapping"]))

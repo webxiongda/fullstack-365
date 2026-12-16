@@ -1,56 +1,56 @@
-# 工具结果裁剪与上下文预算：单个结果头尾截断 / 列表只留前 N 条；整段对话超预算时先压缩旧的工具结果
-import json
-import math
+# Token 计数与成本：调用前估算、调用后按 usage 精确记账、多轮 Agent 的成本为什么涨得快
+from decimal import ROUND_HALF_UP, Decimal
 
-def est_tokens(text: str) -> int:
-    """粗估 token：中文约 1 字 1 token，其余约 4 字符 1 token（生产环境用 tiktoken 等分词器）"""
+# 每百万 token 的价格（元），数字是虚构的，真实价格以厂商官网为准
+PRICES = {
+    "big-model": {"input": Decimal("4.00"), "cached": Decimal("1.00"), "output": Decimal("16.00")},
+    "mini-model": {"input": Decimal("0.30"), "cached": Decimal("0.075"), "output": Decimal("1.20")},
+}
+M = Decimal(1_000_000)
+
+
+def cost(model: str, prompt: int, completion: int, cached: int = 0) -> Decimal:
+    p = PRICES[model]
+    # 命中缓存的输入按缓存价算，其余输入按原价，输出单独算（输出通常贵好几倍）
+    yuan = ((prompt - cached) * p["input"] + cached * p["cached"] + completion * p["output"]) / M
+    return yuan.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)  # 钱用 Decimal，别用 float
+
+
+def estimate(text: str) -> int:
+    # 调用前的粗估：中文约 1 字 1 token，英文约 4 个字符 1 token；精确值以 API 返回的 usage 为准
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    return cjk + math.ceil((len(text) - cjk) / 4)
+    return cjk + (len(text) - cjk + 3) // 4
 
-ARTIFACTS: dict[str, str] = {}  # 完整结果另存（生产环境放对象存储），模型需要时再用工具按需读取
 
-def clip_text(text: str, max_chars: int, ref: str) -> str:
-    if len(text) <= max_chars:
-        return text
-    ARTIFACTS[ref] = text
-    head, tail = text[: max_chars * 2 // 3], text[-(max_chars // 3):]  # 日志类结果：开头和结尾最有用
-    head, tail = head[: head.rfind("\n") + 1 or None], tail[tail.find("\n") + 1:]  # 对齐到整行，不切半行
-    return f"{head}...[省略 {len(text) - len(head) - len(tail)} 字符，完整内容 {ref}]...\n{tail}"
+def estimate_messages(messages: list[dict]) -> int:
+    return sum(estimate(m["content"]) + 4 for m in messages) + 3  # 每条消息有几个格式 token 的开销
 
-def clip_rows(rows: list[dict], keep: int) -> str:
-    """列表结果只留前 keep 条，并告诉模型一共多少条，让它决定要不要翻页"""
-    return json.dumps({"total": len(rows), "shown": rows[:keep], "truncated": len(rows) > keep}, ensure_ascii=False)
 
-def fit_budget(messages: list[dict], budget: int, keep_recent: int = 2) -> list[dict]:
-    """超预算时从最旧的 tool 消息开始换成占位符；system、user 和最近 keep_recent 条不动"""
-    msgs = [dict(m) for m in messages]  # 不改原历史，原历史还要写库
-    total = lambda: sum(est_tokens(m["content"]) for m in msgs)
-    for i, m in enumerate(msgs[: len(msgs) - keep_recent]):
-        if total() <= budget:
-            break
-        if m["role"] == "tool":
-            m["content"] = f"[第 {i} 条工具结果已压缩，需要时调用 read_artifact]"
-    return msgs
+msgs = [{"role": "system", "content": "你是 YokeAgent 的周报助手"},
+        {"role": "user", "content": "根据下面的提交记录写周报：feat: add redis cache; fix: jwt exp"}]
+print("调用前估算输入 token:", estimate_messages(msgs))
 
-log = "\n".join(f"2026-12-01 10:00:{i:02d} INFO request ok" for i in range(40)) + "\nERROR db timeout at pool.acquire"
-clipped = clip_text(log, 120, "artifact://run9/step2.log")
-print(clipped)
-print("原始", est_tokens(log), "tokens -> 裁剪后", est_tokens(clipped), "tokens")
+# 调用后按 API 返回的 usage 记账（prompt_tokens_details.cached_tokens 是缓存命中的部分）
+usages = [("big-model", 1200, 300, 0), ("big-model", 1500, 200, 1024), ("mini-model", 1500, 200, 0)]
+for model, p, c, cached in usages:
+    print(f"{model:<10} 输入 {p}（缓存 {cached}）输出 {c} -> {cost(model, p, c, cached)} 元")
 
-rows = [{"id": i, "title": f"工单{i}"} for i in range(1, 501)]
-print(clip_rows(rows, keep=3))
+# Agent 每一轮都要把完整历史重新发一遍：每轮新增 500 token，输入 token 是累加的
+history, total_prompt = 800, 0
+for step in range(1, 6):
+    total_prompt += history
+    print(f"第 {step} 轮 发送 {history} token，累计输入 {total_prompt}")
+    history += 500
+print("5 轮累计成本:", cost("big-model", total_prompt, 5 * 200), "元")
 
-history = [
-    {"role": "system", "content": "你是运维 Agent"},
-    {"role": "user", "content": "排查昨晚的告警"},
-    {"role": "tool", "content": "告警列表 " * 300},
-    {"role": "tool", "content": "CPU 曲线 " * 60},
-    {"role": "assistant", "content": "数据库连接池可能耗尽，我去看日志"},
-    {"role": "tool", "content": clipped},
-]
-before = sum(est_tokens(m["content"]) for m in history)
-fitted = fit_budget(history, budget=600)
-after = sum(est_tokens(m["content"]) for m in fitted)
-print(f"上下文 {before} -> {after} tokens（预算 600）")
-for m in fitted:
-    print(f"  {m['role']:9} {m['content'][:28]!r}")
+DAILY_BUDGET = Decimal("0.05")  # 每个用户每天的额度
+
+
+def check_budget(spent: Decimal, model: str, est_prompt: int, max_output: int) -> str:
+    worst = cost(model, est_prompt, max_output)  # 按最坏情况（输出打满 max_tokens）预扣
+    return "放行" if spent + worst <= DAILY_BUDGET else f"拒绝：预计 {worst} 元，今天已用 {spent} 元"
+
+
+print(check_budget(Decimal("0.01"), "big-model", 2000, 1000))
+print(check_budget(Decimal("0.04"), "big-model", 2000, 1000))
+print(check_budget(Decimal("0.04"), "mini-model", 2000, 1000))

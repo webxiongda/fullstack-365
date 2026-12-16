@@ -1,7 +1,5 @@
-用户：今天天气怎么样  启动时已加载 146 字元数据（3 个 Skill）
-  命中 无，本次共加载 146 字；全部塞进上下文要 5607 字
-用户：帮我生成周报，导出 PDF  启动时已加载 146 字元数据（3 个 Skill）
-  读取 pdf-report/SKILL.md（1639 字）
-  读取 pdf-report/reference/layout.md（513 字）
-  执行 scripts/make_pdf.py（源码不进上下文）
-  命中 pdf-report，本次共加载 2298 字；全部塞进上下文要 5607 字
+OK: queryOrder
+OK: updateAddress
+PAUSED: refund 需要人工确认
+OK: refund
+audit: queryOrder,updateAddress,refund

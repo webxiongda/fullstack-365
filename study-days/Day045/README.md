@@ -1,21 +1,21 @@
-# Day 045 · Redis 数据结构与缓存
+# Day 045 · 多表 Join 与子查询
 
-> 第 7 周 · 鉴权与 Redis ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-27（周三） ｜ 类型：课程日
+> 第 7 周 · MySQL 基础与索引 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-03（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会选 Redis 的 5 种基本数据结构，能写出 Cache-Aside 读路径并设置合理的过期时间
+**今天学完你要能做到**：会写聚合、分组、HAVING、排序、分页，能说出 SQL 的执行顺序，知道深分页为什么慢、怎么优化
 
-**为什么值得学**：Redis 是后端面试必考中间件；YokeAgent 里的缓存、限流、分布式锁、任务队列都建在 Redis 上
+**为什么值得学**：报表、排行榜、后台列表全靠这些语句；"WHERE 和 HAVING 的区别""深分页怎么优化"是数据库面试高频题
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Redis 为什么快？
-2. Cache-Aside 怎么读、怎么写？
-3. 5 种基本结构各举一个用途？
+1. SQL 的执行顺序？
+2. WHERE 和 HAVING 的区别？
+3. 深分页怎么优化？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,68 +23,50 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Redis | 跑在内存里的键值数据库，单线程执行命令，读写一次通常不到 1 毫秒 |
-| TTL | Time To Live，key 的剩余寿命，到期自动删除 |
-| Cache-Aside 旁路缓存 | 读：先查缓存，没有再查库并回填；写：先改库再删缓存。最常用的缓存模式 |
-| 命中率 | 命中次数 / 总读取次数，缓存有没有用就看这个数 |
-| 惰性删除 + 定期删除 | Redis 删过期 key 的两种方式：访问时发现过期就删 + 后台定期随机抽查 |
-| maxmemory-policy | 内存满了淘汰谁，缓存场景常用 allkeys-lru |
+| 回表 | 二级索引只存主键，拿主键回主键索引取整行，第 47 天详讲 |
+| 延迟关联 | 先在索引上查出 id，再 JOIN 回原表取整行 |
 
-**结论**：Redis 快，是因为数据在内存、单线程没有锁竞争、用 IO 多路复用同时处理大量连接（和 Node 的事件循环是同一个思路）。选数据结构看**访问方式**：整体读写用 String，按字段读写用 Hash，排队用 List / Stream，去重用 Set，排行和按时间排序用 ZSet。
+#### 核心讲解
 
-**1. 5 种基本结构和 YokeAgent 里的用法**
-
-| 结构 | 常用命令 | YokeAgent 里用来干嘛 | 前端类比 |
-| --- | --- | --- | --- |
-| String | SET k v EX 300 / GET / INCR | Agent 详情 JSON 缓存、限流计数器、分布式锁 | localStorage 的一个 key |
-| Hash | HSET / HGET / HGETALL | 一次 Run 的实时状态（status、step、tokens），只改一个字段 | 一个对象 {} |
-| List | LPUSH / RPOP / BRPOP | 简单任务队列（arq 底层其实用 ZSet 按执行时间排队） | 数组 push / shift |
-| Set | SADD / SISMEMBER | 已处理的幂等键、在线用户集合 | new Set() |
-| ZSet | ZADD / ZINCRBY / ZREVRANGE | Agent 调用排行、按时间排序的延迟任务、滑动窗口限流 | 带分数、自动排序的 Map |
-
-还有 Stream（带消费组的消息队列）、Bitmap（签到）、HyperLogLog（UV 估算），知道用途即可。
-
-**2. Cache-Aside 的读写**
+先说结论：**SQL 不是按书写顺序执行的**，执行顺序决定了哪里能用别名、哪里能用聚合函数。前端类比：一条链式调用 `filter → groupBy → filter → map → sort → slice`。
 
 ```
-读：GET yoke:agent:a1 → 命中就返回
-    → 没命中：查 PostgreSQL → SET yoke:agent:a1 <json> EX 300 → 返回
-写：UPDATE agents ... → DEL yoke:agent:a1   （先改库，再删缓存，明天细讲为什么）
+SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total    -- ⑤ 选列、算聚合
+FROM orders                                               -- ① 取表
+WHERE status = 'PAID'                                     -- ② 过滤行
+GROUP BY user_id                                          -- ③ 分组
+HAVING SUM(amount) >= 100                                 -- ④ 过滤组（标准写法不用别名）
+ORDER BY total DESC, user_id                              -- ⑥ 排序
+LIMIT 0, 10;                                              -- ⑦ 分页
 ```
 
-- **key 命名**：`项目:实体:id`，例如 `yoke:agent:a1`、`yoke:run:r1`。冒号分层，Redis 客户端会按层级展示，也方便按前缀排查。
-- **一定要设 TTL**：没有过期时间的缓存只会越积越多，数据不一致时也没有自愈机会。详情类 5～30 分钟，配置类可以更长。
-- **value 存什么**：JSON 字符串最通用；只改个别字段的用 Hash。不要存超大 value（超过 10KB 就要警惕，大 key 会阻塞单线程）。
-- **TTL 返回值**：-2 表示 key 不存在，-1 表示存在但没设过期，正数是剩余秒数。今天的模拟代码按同样规则实现。
+| 对比 | WHERE | HAVING |
+| --- | --- | --- |
+| 过滤对象 | 分组前的每一行 | 分组后的每一组 |
+| 能用聚合函数吗 | 不能 | 能 |
+| 性能 | 先过滤，后面处理的行少 | 能放 WHERE 的条件不要放 HAVING |
 
-**3. 什么数据适合缓存**：读多写少（Agent 配置、模型列表）、算起来贵（统计报表）、能容忍短暂不一致。余额、库存这类强一致数据不要只靠缓存。
+**别名能在哪用**：按标准执行顺序，SELECT 在第 ⑤ 步才起别名，所以 WHERE、GROUP BY、HAVING 执行时还没有 `total`，标准 SQL 里 HAVING 要写 `SUM(amount)`；聚合值在分组时就能算出，不依赖 SELECT。ORDER BY 在 SELECT 之后，所以能用别名。**MySQL 的扩展**：MySQL 额外允许 HAVING 引用 SELECT 的别名（写 `HAVING total >= 100` 能跑），这是它提前解析了别名，不代表 HAVING 在 SELECT 后执行；WHERE 里用别名在 MySQL 里照样报错。为了可移植，统一写 `HAVING SUM(amount)`。
 
-**4. redis-py 异步写法（项目里用这个）**
+- **COUNT 的区别**：`COUNT(*)` 和 `COUNT(1)` 都数行数，InnoDB 处理方式相同；`COUNT(列)` 不数 NULL；`COUNT(DISTINCT 列)` 去重。
+- **ONLY_FULL_GROUP_BY**（8.0 默认开）：SELECT 里不在 GROUP BY 中的列必须用聚合函数包起来，否则报错。
+- **排序要唯一**：只按 total 排序时，total 相同的行顺序不确定，翻页时会出现重复或漏掉。加上 id 作为第二排序字段。
+- **分页公式**：`LIMIT (页码 - 1) * 每页条数, 每页条数`。
+
+**深分页为什么慢**：`LIMIT 1000000, 10` 要先找出 1000010 行，再扔掉前 100 万行。两种优化：
 
 ```
-import json
-import redis.asyncio as redis
+-- 方案 1：游标分页（推荐，适合"加载更多"）。记住上一页最后一个 id
+SELECT id, title FROM article WHERE id > 1000000 ORDER BY id LIMIT 10;
 
-r = redis.from_url("redis://localhost:6379/0", decode_responses=True)  # 自带连接池，全局一个实例
-
-async def get_agent(agent_id: str) -> dict:
-    key = f"yoke:agent:{agent_id}"
-    if (cached := await r.get(key)) is not None:
-        return json.loads(cached)
-    row = await agent_repo.get(agent_id)
-    await r.set(key, json.dumps(row), ex=300)
-    return row
-
-await r.hset("yoke:run:r1", mapping={"status": "running", "step": 3})
-await r.zincrby("yoke:rank:calls", 1, "a1")
-top = await r.zrevrange("yoke:rank:calls", 0, 9, withscores=True)
+-- 方案 2：延迟关联。先在索引上只查 id，再回表取完整数据
+SELECT a.* FROM article a
+JOIN (SELECT id FROM article ORDER BY id LIMIT 1000000, 10) t ON a.id = t.id;
 ```
 
-FastAPI 里在 lifespan 里创建客户端、关闭时 `await r.aclose()`，通过 Depends 注入，测试时换成假实现（就像今天的 MiniRedis）。
+游标分页不能直接跳到第 N 页，但前端的无限滚动正好不需要跳页。很多产品的列表只给前 100 页，也是同样的考虑。
 
-**5. 持久化一句话**：RDB 是定时快照，AOF 是记录每条写命令；缓存场景丢一点无所谓，做锁、队列时建议开 AOF everysec。第 39 周再深入集群和持久化。
-
-**面试这样答：**Redis 基于内存、单线程执行命令、用 IO 多路复用处理连接，所以很快。常用结构有 String、Hash、List、Set、ZSet，我按访问方式选：整体缓存用 String，部分字段更新用 Hash，排行和延迟任务用 ZSet，去重用 Set。缓存用 Cache-Aside：读时未命中查库回填并设 TTL，写时先更新数据库再删除缓存；key 按"项目:实体:id"命名，所有缓存都设过期时间，并监控命中率和大 key。
+**面试这样答：**SQL 的逻辑执行顺序是 FROM、WHERE、GROUP BY、HAVING、SELECT、ORDER BY、LIMIT，所以 WHERE 不能用 SELECT 别名，ORDER BY 可以；MySQL 额外允许 HAVING 用别名，但标准写法是 HAVING 里直接写聚合函数。WHERE 在分组前过滤行，不能用聚合函数；HAVING 在分组后过滤组，能放 WHERE 的条件尽量放 WHERE。COUNT(*) 和 COUNT(1) 一样，COUNT(列) 不统计 NULL。排序字段要保证唯一，否则分页会重复。深分页慢是因为 LIMIT 要扫描 offset 加 size 行再丢弃，我会用游标分页，按上一页最后一个 id 往后查；必须跳页时用延迟关联，先在索引上查出 id 再回表。
 
 ## 代码：一行一行敲
 
@@ -93,8 +75,8 @@ FastAPI 里在 lifespan 里创建客户端、关闭时 `await r.aclose()`，通�
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day45_redis_sim.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `GroupBy.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -105,178 +87,122 @@ node study-days/day.js 45 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day45_redis_sim.py
+java GroupBy.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 5 | `class FakeClock` |
-| 9 | `class MiniRedis` |
-| 10 | `def __init__()` |
-| 13 | `def _alive()` |
-| 19 | `def set()` |
-| 24 | `def get()` |
-| 27 | `def ttl()` |
-| 32 | `def hset()` |
-| 35 | `def lpush()` |
-| 38 | `def rpop()` |
-| 42 | `def zincrby()` |
-| 46 | `def zrevrange()` |
-| 56 | `def get_agent()` |
-
-### 分段参考（共 16 段，建议每段敲完保存一次）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```python
-# 用 dict + 假时钟模拟 Redis 的常用结构和过期，再写一个 Cache-Aside 读路径
-import json
+```java
+import java.util.*;
+import java.util.stream.*;
 ```
 
-#### 第 2 段 · 原文件第 5～6 行
+#### 第 2 段 · 原文件第 4～6 行
 
-```python
-class FakeClock:
-    now = 0.0  # 假时钟：测试里手动拨动，不用真的等 300 秒
+```java
+public class GroupBy {
+    // orders 表：coupon 可以是 NULL（没用优惠券）
+    record Order(int id, String user, String status, int amount, String coupon) {}
 ```
 
-#### 第 3 段 · 原文件第 9～11 行
+#### 第 3 段 · 原文件第 8～15 行
 
-```python
-class MiniRedis:
-    def __init__(self, clock: FakeClock) -> None:
-        self.clock, self.data, self.expire_at = clock, {}, {}
+```java
+    static final List<Order> ORDERS = List.of(
+            new Order(1, "bear", "PAID", 120, "C10"),
+            new Order(2, "bear", "PAID", 80, null),
+            new Order(3, "panda", "PAID", 300, null),
+            new Order(4, "panda", "CANCEL", 999, "C20"),
+            new Order(5, "koala", "PAID", 60, "C10"),
+            new Order(6, "koala", "PAID", 30, null),
+            new Order(7, "tiger", "PAID", 150, null));
 ```
 
-#### 第 4 段 · 原文件第 13～17 行
+#### 第 4 段 · 原文件第 17 行
 
-```python
-    def _alive(self, key: str) -> bool:
-        exp = self.expire_at.get(key)
-        if exp is not None and self.clock.now >= exp:  # 惰性删除：访问时才发现过期
-            del self.data[key], self.expire_at[key]
-        return key in self.data
+```java
+    record Row(String user, long cnt, int total) {}
 ```
 
-#### 第 5 段 · 原文件第 19～22 行
+#### 第 5 段 · 原文件第 19～20 行
 
-```python
-    def set(self, key: str, val: str, ex: int | None = None) -> None:
-        self.data[key] = val
-        if ex: self.expire_at[key] = self.clock.now + ex
-        else: self.expire_at.pop(key, None)
+```java
+    // 聚合函数 SUM(amount)：分组时就能对每组算出来
+    static int sum(List<Order> group) { return group.stream().mapToInt(Order::amount).sum(); }
 ```
 
-#### 第 6 段 · 原文件第 24～25 行
+#### 第 6 段 · 原文件第 22～26 行
 
-```python
-    def get(self, key: str) -> str | None:
-        return self.data[key] if self._alive(key) else None
+```java
+    public static void main(String[] args) {
+        // COUNT(*) 数行数；COUNT(coupon) 只数非 NULL；COUNT(DISTINCT coupon) 去重
+        System.out.println("COUNT(*)=" + ORDERS.size()
+                + " COUNT(coupon)=" + ORDERS.stream().filter(o -> o.coupon() != null).count()
+                + " COUNT(DISTINCT coupon)=" + ORDERS.stream().map(Order::coupon).filter(Objects::nonNull).distinct().count());
 ```
 
-#### 第 7 段 · 原文件第 27～30 行
+#### 第 7 段 · 原文件第 28～42 行
 
-```python
-    def ttl(self, key: str) -> int:
-        if not self._alive(key): return -2           # 和 Redis 一样：不存在返回 -2
-        exp = self.expire_at.get(key)
-        return -1 if exp is None else int(exp - self.clock.now)
+```java
+        // SELECT user, COUNT(*) cnt, SUM(amount) total FROM orders
+        // WHERE status = 'PAID' GROUP BY user HAVING SUM(amount) >= 100
+        // ORDER BY total DESC LIMIT 2
+        // 按标准执行顺序一步步模拟：FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT
+        Stream<Order> from = ORDERS.stream();                                          // ① FROM 取表
+        Stream<Order> where = from.filter(o -> o.status().equals("PAID"));           // ② WHERE 先过滤行
+        Map<String, List<Order>> groups = where.collect(Collectors.groupingBy(Order::user, TreeMap::new, Collectors.toList()));
+        System.out.println("GROUP BY 后分成 " + groups.size() + " 组：" + groups.keySet()); // ③ 分组
+        List<Row> rows = groups.entrySet().stream()
+                .filter(e -> sum(e.getValue()) >= 100)                                // ④ HAVING：按组过滤，此时还没有别名 total
+                .map(e -> new Row(e.getKey(), e.getValue().size(), sum(e.getValue()))) // ⑤ SELECT：组装输出列，起别名 cnt、total
+                .sorted(Comparator.comparingInt(Row::total).reversed())               // ⑥ ORDER BY：在 SELECT 之后，能用别名
+                .limit(2)                                                             // ⑦ LIMIT
+                .toList();
+        rows.forEach(r -> System.out.println("  " + r.user() + " cnt=" + r.cnt() + " total=" + r.total()));
 ```
 
-#### 第 8 段 · 原文件第 32～33 行
+#### 第 8 段 · 原文件第 44～50 行
 
-```python
-    def hset(self, key: str, field: str, val: str) -> None:
-        self.data.setdefault(key, {})[field] = val
+```java
+        // 分页：LIMIT offset, size，offset = (页码 - 1) × 每页条数
+        List<Integer> ids = IntStream.rangeClosed(1, 23).boxed().toList();
+        for (int page : new int[]{1, 3, 4}) {
+            int size = 10, offset = (page - 1) * size;
+            List<Integer> data = ids.stream().skip(offset).limit(size).toList();
+            System.out.println("第 " + page + " 页 LIMIT " + offset + ", " + size + " → " + data);
+        }
 ```
 
-#### 第 9 段 · 原文件第 35～36 行
+#### 第 9 段 · 原文件第 52～60 行
 
-```python
-    def lpush(self, key: str, *vals: str) -> None:
-        for v in vals: self.data.setdefault(key, []).insert(0, v)
-```
-
-#### 第 10 段 · 原文件第 38～40 行
-
-```python
-    def rpop(self, key: str) -> str | None:
-        lst = self.data.get(key) or []
-        return lst.pop() if lst else None
-```
-
-#### 第 11 段 · 原文件第 42～44 行
-
-```python
-    def zincrby(self, key: str, inc: float, member: str) -> None:
-        z = self.data.setdefault(key, {})
-        z[member] = z.get(member, 0) + inc
-```
-
-#### 第 12 段 · 原文件第 46～47 行
-
-```python
-    def zrevrange(self, key: str, n: int) -> list[tuple[str, float]]:
-        return sorted(self.data.get(key, {}).items(), key=lambda kv: (-kv[1], kv[0]))[:n]
-```
-
-#### 第 13 段 · 原文件第 50～53 行
-
-```python
-clock = FakeClock()
-r = MiniRedis(clock)
-DB = {"a1": {"name": "客服助手", "model": "deepseek-chat"}}
-stats = {"hit": 0, "miss": 0}
-```
-
-#### 第 14 段 · 原文件第 56～64 行
-
-```python
-def get_agent(agent_id: str) -> dict:
-    key = f"yoke:agent:{agent_id}"           # key 命名：项目:实体:id
-    if (cached := r.get(key)) is not None:
-        stats["hit"] += 1
-        return json.loads(cached)
-    stats["miss"] += 1
-    row = DB[agent_id]                        # 缓存没有 → 查库 → 回填并设置过期
-    r.set(key, json.dumps(row, ensure_ascii=False), ex=300)
-    return row
-```
-
-#### 第 15 段 · 原文件第 67～72 行
-
-```python
-for _ in range(3): get_agent("a1")
-print("3 次读取:", stats, "TTL:", r.ttl("yoke:agent:a1"))
-clock.now += 301
-print("301 秒后 TTL:", r.ttl("yoke:agent:a1"))
-get_agent("a1")
-print("过期后再读:", stats)
-```
-
-#### 第 16 段 · 原文件第 74～80 行
-
-```python
-r.hset("yoke:run:r1", "status", "running"); r.hset("yoke:run:r1", "step", "3")
-print("Hash:", r.data["yoke:run:r1"])
-r.lpush("yoke:queue", "task1", "task2", "task3")
-print("List 队列先进先出:", r.rpop("yoke:queue"), r.rpop("yoke:queue"))
-for agent, calls in [("a1", 5), ("a2", 9), ("a3", 5)]:
-    r.zincrby("yoke:rank:calls", calls, agent)
-print("ZSet 排行:", r.zrevrange("yoke:rank:calls", 2))
+```java
+        // 深分页的代价：MySQL 要先读出 offset + size 行，再丢掉前 offset 行
+        for (int offset : new int[]{0, 10_000, 1_000_000}) {
+            System.out.println("LIMIT " + offset + ", 10 需要扫描 " + (offset + 10) + " 行");
+        }
+        // 游标分页：记住上一页最后一个 id，下一页 WHERE id > lastId LIMIT 10，只扫 10 行
+        int lastId = 20;
+        System.out.println("WHERE id > " + lastId + " LIMIT 10 → " + ids.stream().filter(i -> i > lastId).limit(10).toList());
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-3 次读取: {'hit': 2, 'miss': 1} TTL: 300
-301 秒后 TTL: -2
-过期后再读: {'hit': 2, 'miss': 2}
-Hash: {'status': 'running', 'step': '3'}
-List 队列先进先出: task1 task2
-ZSet 排行: [('a2', 9), ('a1', 5)]
+COUNT(*)=7 COUNT(coupon)=3 COUNT(DISTINCT coupon)=2
+GROUP BY 后分成 4 组：[bear, koala, panda, tiger]
+  panda cnt=1 total=300
+  bear cnt=2 total=200
+第 1 页 LIMIT 0, 10 → [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+第 3 页 LIMIT 20, 10 → [21, 22, 23]
+第 4 页 LIMIT 30, 10 → []
+LIMIT 0, 10 需要扫描 10 行
+LIMIT 10000, 10 需要扫描 10010 行
+LIMIT 1000000, 10 需要扫描 1000010 行
+WHERE id > 20 LIMIT 10 → [21, 22, 23]
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -284,96 +210,78 @@ ZSet 排行: [('a2', 9), ('a1', 5)]
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码
-for _ in range(3): get_agent("a1")
-print(stats)
+SELECT user_id, SUM(amount) AS total FROM orders
+WHERE total > 100 GROUP BY user_id;
 ```
 
-- A. {'hit': 3, 'miss': 0}
-- B. {'hit': 2, 'miss': 1}
-- C. {'hit': 0, 'miss': 3}
+- A. 正常执行
+- B. 报错：WHERE 里不能用 SELECT 的别名和聚合结果
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第一次缓存里没有，查库回填（miss 1），后两次命中（hit 2）。
+**正确答案：B**。WHERE 在 SELECT 之前执行，那时还没有 total。分组后过滤要用 HAVING SUM(amount) &gt; 100。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-Redis 里 TTL 某个 key 返回 -1，说明什么？
+```python
+表里 7 行，coupon 列有 4 行是 NULL。
+SELECT COUNT(*), COUNT(coupon) FROM orders;
+```
 
-- A. key 不存在
-- B. key 存在但没有设置过期时间
-- C. key 已经过期
+- A. 7, 7
+- B. 7, 3
+- C. 3, 3
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。-2 是不存在（含已过期被删），-1 是永不过期。缓存 key 出现 -1 往往是忘了设 EX。
+**正确答案：B**。COUNT(列) 不统计 NULL。
 
 </details>
 
 ### 3. 先作答
 
-要实时更新一次 Run 的 status 和 step 两个字段，其他字段不动，用哪种结构？
+每页 10 条，第 5 页的 LIMIT 怎么写？
 
-- A. String 存整个 JSON
-- B. Hash
-- C. Set
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。Hash 可以只改单个字段；String 存 JSON 要读出来改完再整体写回，并发时还会互相覆盖。
-
-</details>
-
-### 4. 看代码，猜输出
-
-```python
-ZINCRBY rank 5 a1
-ZINCRBY rank 9 a2
-ZINCRBY rank 5 a3
-ZREVRANGE rank 0 0
-```
-
-- A. a1
-- B. a2
-- C. a3
+- A. LIMIT 5, 10
+- B. LIMIT 40, 10
+- C. LIMIT 50, 10
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。ZREVRANGE 按分数从高到低，取第 0 个，a2 分数最高。
+**正确答案：B**。offset = (5 - 1) × 10 = 40。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Redis 为什么快？</summary>
+<details><summary>1. SQL 的执行顺序？</summary>
 
-数据在内存；单线程执行命令没有锁竞争；IO 多路复用同时处理大量连接。
-
-</details>
-
-<details><summary>2. Cache-Aside 怎么读、怎么写？</summary>
-
-读：先查缓存，未命中查库并回填带 TTL；写：先更新数据库，再删除缓存。
+FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT。
 
 </details>
 
-<details><summary>3. 5 种基本结构各举一个用途？</summary>
+<details><summary>2. WHERE 和 HAVING 的区别？</summary>
 
-String 缓存和计数；Hash 对象字段；List 简单队列；Set 去重；ZSet 排行和延迟任务。
+WHERE 分组前过滤行，不能用聚合函数；HAVING 分组后过滤组，可以用聚合函数。
+
+</details>
+
+<details><summary>3. 深分页怎么优化？</summary>
+
+游标分页：WHERE id &gt; 上一页最后 id LIMIT n；或延迟关联：子查询先在索引上取 id 再回表。
 
 </details>
 
 ## 动手任务
 
-在今天的 `MiniRedis` 上加两个命令：① `incr(key)`，key 不存在时从 0 开始；② `expire(key, sec)`。然后用它们实现"每个 IP 每分钟最多 5 次"的固定窗口计数：key 为 `yoke:rl:{ip}:{分钟数}`，第一次 INCR 时 EXPIRE 60。用假时钟验证第 6 次被拒、过了一分钟恢复。交付：代码 + 输出。
+在示例的订单数据上写出 3 条统计（Java 模拟和 SQL 各写一份）：① 每种状态的订单数和总金额；② 消费总额前 3 名的用户，金额相同按用户名排序；③ 用过优惠券的订单占比（结果保留 1 位小数）。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Redis 的数据结构和 Cache-Aside。请你给我 5 个业务场景（比如"展示每个 Agent 的调用排行""记录一次运行的实时进度"），让我说用哪种 Redis 结构、key 怎么命名、TTL 设多久。一次给一个场景，我回答后你再点评有没有更好的选择，不要提前给答案。
+我在准备数据库面试。请围绕"分组统计和分页"给我出 3 个真实业务需求（比如销售排行榜、每日新增用户、评论列表翻页），让我写 SQL。我写完后你检查语法、执行顺序和性能问题，只指出问题，不要直接给正确 SQL。
 ```
 
 ## 完成标准（今天算学会的证据）

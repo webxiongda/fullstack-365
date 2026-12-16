@@ -1,10 +1,10 @@
-[server] 打开知识库连接
-instructions: YokeAgent 知识库，先 search 再 get
-top_k schema: {'default': 2, 'maximum': 5, 'minimum': 1, 'title': 'Top K', 'type': 'integer'}
-  进度 1/3
-  进度 2/3
-  进度 3/3
-search -> {'result': [{'doc_id': 'd1', 'score': 1.0}, {'doc_id': 'd2', 'score': 0.5}]}
-get_doc d9 -> is_error = True | Error executing tool get_doc: 文档 d9 不存在，请先调用 search
-top_k=9 -> is_error = True | Input should be less than or equal to 5 [type=less_than_equal, input_value=9, input_type=int]
-[server] 关闭知识库连接
+classify 2k: ['small', 'large', 'long']
+code 200k: ['long']
+chat 900k: []
+t= 0s large(503) → small(closed 成功)
+t= 1s large(503) → small(closed 成功)
+t= 2s large(503) → small(closed 成功)
+t= 3s large(熔断跳过) → small(closed 成功)
+t=10s large(熔断跳过) → small(closed 成功)
+t=33s large(half_open 成功) | large 状态: closed
+t=34s large(closed 成功) | large 状态: closed

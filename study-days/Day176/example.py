@@ -1,60 +1,75 @@
-# 面试高频点一次演示：Agent Loop、并行工具调用、错误回填给模型、步数上限、token 预算
+# FastAPI 流式接口：鉴权和校验在流开始前做，流里按 meta → delta → citations → done 发事件
+import asyncio
 import json
 
-TEMPS = {"武汉": 12, "北京": -3}
-TOOLS = {"weather": lambda city: f"{city} {TEMPS[city]}℃", "calc": lambda expr: str(sum(map(int, expr.split("+"))))}
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
+from fastapi.testclient import TestClient
+from pydantic import BaseModel, Field
+
+app = FastAPI()
+MESSAGES: dict[str, dict] = {}  # 代替 messages 表
 
 
-def call(cid: str, name: str, args: str) -> dict:
-    return {"id": cid, "name": name, "arguments": args}
+class ChatIn(BaseModel):
+    conversation_id: str
+    message: str = Field(min_length=1, max_length=2000)
 
 
-SCRIPTS = {
-    "正常": [
-        [call("c1", "weather", '{"city": "武汉"}'), call("c2", "weather", '{"city": "北京"}')],  # 一轮并行两个调用
-        [call("c3", "search", '{"q": "x"}')],          # 幻觉出不存在的工具
-        [call("c4", "calc", '{"expr": "12+3"')],       # JSON 少了右括号
-        [call("c5", "calc", '{"expr": "12+3"}')],      # 看到错误后自己改对
-        "武汉 12℃，北京 -3℃，武汉高 15℃",
-    ],
-    "死循环": [[call(f"d{i}", "weather", '{"city": "武汉"}')] for i in range(20)],
-}
+async def fake_llm(prompt: str):
+    """假模型：按脚本逐个吐 token；问题里带"故障"就在第 3 个 token 后模拟上游断开"""
+    for i, tok in enumerate(["根据", "《报销制度》", "，发票需", "在 30 天内", "提交。"]):
+        if "故障" in prompt and i == 3:
+            raise ConnectionError("upstream reset")
+        await asyncio.sleep(0)  # 让出事件循环，模拟网络等待
+        yield tok
 
 
-def fake_llm(script: list, turn: int):
-    return script[turn]
+def sse(event: str, data) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def run_tool(tc: dict) -> str:
-    if tc["name"] not in TOOLS:  # 不抛异常让循环崩掉，而是把错误当观察结果还给模型
-        return f"错误：没有工具 {tc['name']}，可用的是 {sorted(TOOLS)}"
-    try:
-        args = json.loads(tc["arguments"])
-    except json.JSONDecodeError as e:
-        return f"错误：参数不是合法 JSON（{e.msg}），请重新生成"
-    return TOOLS[tc["name"]](*args.values())
+@app.post("/api/chat/stream")
+async def chat_stream(body: ChatIn, authorization: str = Header()):
+    if authorization != "Bearer demo-token":  # 流开始前的错误走普通 HTTP 状态码
+        raise HTTPException(401, "未登录")
+    msg_id = f"msg_{len(MESSAGES) + 1}"
+    MESSAGES[msg_id] = {"status": "streaming", "content": ""}  # 先占位，前端可以拿 id 做停止 / 重新生成
+
+    async def gen():
+        yield sse("meta", {"message_id": msg_id})
+        parts: list[str] = []
+        try:
+            async for tok in fake_llm(body.message):
+                parts.append(tok)
+                yield sse("delta", {"text": tok})
+            yield sse("citations", [{"doc": "报销制度.pdf", "page": 3}])
+            MESSAGES[msg_id] = {"status": "done", "content": "".join(parts)}
+            yield sse("done", {"usage": {"completion_tokens": len(parts)}})
+        except ConnectionError as e:  # 流已经开始，状态码改不了，只能发 error 事件
+            MESSAGES[msg_id] = {"status": "failed", "content": "".join(parts)}
+            yield sse("error", {"code": "UPSTREAM_ERROR", "message": "模型服务中断，已保留部分回答", "detail": str(e)})
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def agent(name: str, max_steps: int = 6, token_budget: int = 2000) -> None:
-    messages: list[dict] = [{"role": "user", "content": "武汉和北京天气差多少"}]
-    used = 0
-    for step in range(max_steps):
-        reply = fake_llm(SCRIPTS[name], step)
-        used += 100 + 20 * len(messages)  # 粗略模拟：每轮都要把全部历史再发一次
-        if isinstance(reply, str):
-            print(f"[{name}] 第 {step + 1} 轮结束：{reply}（约 {used} token）")
-            return
-        if used > token_budget:
-            print(f"[{name}] 第 {step + 1} 轮超出 token 预算 {token_budget}，停止")
-            return
-        messages.append({"role": "assistant", "tool_calls": reply})
-        for tc in reply:  # 同一轮的多个调用互不依赖，真实实现用 asyncio.gather 并行
-            out = run_tool(tc)
-            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out})
-            print(f"[{name}] 第 {step + 1} 轮 {tc['name']} -> {out}")
-    print(f"[{name}] 达到步数上限 {max_steps}，停止并返回部分结果")
+client = TestClient(app)
+ok_headers = {"Authorization": "Bearer demo-token"}
+r = client.post("/api/chat/stream", json={"conversation_id": "c1", "message": "报销"}, headers={"Authorization": "x"})
+print("错误 token:", r.status_code, r.json())
+r = client.post("/api/chat/stream", json={"conversation_id": "c1", "message": ""}, headers=ok_headers)
+print("空消息:", r.status_code, r.json()["detail"][0]["type"])
 
-
-agent("正常")
-agent("死循环", max_steps=3)
-agent("死循环", max_steps=10, token_budget=500)
+for question in ("发票多久内报销？", "制造一次故障"):
+    print(f"== {question}")
+    with client.stream("POST", "/api/chat/stream", json={"conversation_id": "c1", "message": question},
+                       headers=ok_headers) as resp:
+        print("  content-type:", resp.headers["content-type"])
+        event = ""
+        for line in resp.iter_lines():
+            if line.startswith("event: "):
+                event = line[7:]
+            elif line.startswith("data: "):
+                print(f"  {event}: {line[6:]}")
+print("落库结果:", MESSAGES)

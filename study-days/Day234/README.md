@@ -1,20 +1,21 @@
-# Day 234 · 上下文压缩与缓存命中
+# Day 234 · Dockerfile 与 docker compose
 
-> 第 34 周 · 性能与成本 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-08-04（周三） ｜ 类型：课程日
+> 第 34 周 · 异步任务与部署 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-11（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能按"稳定的在前、变化的在后"排 Prompt，让厂商的前缀缓存命中；会判断什么时候该压缩上下文，并给只读工具结果加带租户和版本的缓存
+**今天学完你要能做到**：能写出用 uv 的多阶段 Dockerfile 和包含 api、worker、postgres、redis 的 docker compose，说清镜像层缓存和服务之间怎么通信
 
-**为什么值得学**：Agent 每一步都会把越来越长的上下文重新发一遍，输入 token 是成本大头；"怎么提高缓存命中、压缩上下文有什么代价"是成本优化的必问题，也是 M34 的验收项"重复的工具调用结果走缓存"
+**为什么值得学**：容器化是上线的前提，M34 要求用 docker compose 一键部署；"容器里的 localhost 是谁"、"镜像为什么这么大"是部署环节最常见的坑和面试题
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 怎么提高前缀缓存命中率？
-2. 上下文压缩的代价和做法？
+1. Dockerfile 怎么写才能用好层缓存？
+2. compose 里 depends_on 能保证数据库可用吗？
+3. 容器里的服务怎么互相访问？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,42 +23,108 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 前缀缓存 | Prefix Caching：厂商把你之前请求过的 Prompt 开头部分算好存起来，下次开头完全一样就直接复用，便宜又快 |
-| 缓存命中 token | 这次请求里被缓存复用的输入 token 数，OpenAI 的 usage 里叫 `cached_tokens` |
-| 稳定前缀 | 每次请求都一样的部分：系统提示词、工具定义、Few-shot 示例 |
-| 上下文压缩 | 把较早的对话和工具结果压成摘要或删掉无用字段，让上下文变短 |
-| 工具结果缓存 | 同一个只读工具、同样的参数，在有效期内直接复用上一次的结果 |
+| 镜像 image | 打包好的只读模板：系统 + Python + 依赖 + 代码，类似一个 build 好的产物 |
+| 容器 container | 镜像跑起来的实例，一个镜像可以起多个容器，类似"类和对象" |
+| 层 layer | Dockerfile 每条指令生成一层，没变的层直接用缓存 |
+| 多阶段构建 | 先在"构建镜像"里装依赖、编译，再只把产物复制到干净的"运行镜像"里 |
+| docker compose | 用一个 YAML 文件定义多个服务、网络和数据卷，一条命令全部启动 |
+| volume 数据卷 | 容器外持久化的存储，容器删了数据还在 |
 
-**结论**：缓存只认**从第一个 token 开始完全一样**的部分。所以把系统提示词、工具定义这些稳定内容放最前面，把时间、请求 ID 这类每次都变的内容放最后；历史只追加不改写。上下文压缩会让缓存断一次，但输入总量下降，通常仍然更省钱，要用数据算一下再决定。
+**结论**：Dockerfile 的指令顺序决定缓存效率：**变得少的放前面**（基础镜像、依赖清单），**变得多的放后面**（源码）。compose 里的服务通过**服务名**互相访问（`postgres:5432`），不是 localhost。前端类比：`package.json` 和 lock 文件不变时 `pnpm install` 那层就走缓存，只有改了源码才重新 build。
 
-**1. 前缀缓存怎么计费**（以 OpenAI 文档为准，其他厂商规则不同）：Prompt 至少 1024 token 才会被缓存，之后按 128 token 一块命中，命中的部分按折扣价计费，同时 TTFT 也会下降。Anthropic 需要在消息里显式标 `cache_control` 断点。缓存几分钟没被用到就会过期，具体时长和折扣以厂商定价页为准。今天的假厂商就按"1024 起、128 一块、命中价是原价的 1/4"模拟。
+**1. YokeAgent 的 Dockerfile（uv 官方推荐写法）**
 
-**2. 今天的三组对比**（8 步的 Agent，每步追加 600 token 历史）：
+```
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /bin/
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PYTHONUNBUFFERED=1
+WORKDIR /app
 
-| 排法 | 输入 token | 命中率 | 每千次任务 |
-| --- | --- | --- | --- |
-| 动态信息放最前 | 32960 | 0.0% | 78.72 元 |
-| 稳定前缀在前 | 32960 | 79.6% | 39.36 元 |
-| 稳定前缀在前 + 第 5 步压缩 | 24860 | 73.6% | 35.06 元 |
+# 第一步只复制依赖清单：pyproject / uv.lock 不变，这层就命中缓存
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project
 
-同样的内容，只是把 20 个 token 的"当前时间"从开头挪到结尾，成本就降了一半。这是最便宜的优化，改的只是拼 Prompt 的顺序。
+# 第二步再复制源码，改代码只会让下面几层重建
+COPY src ./src
+COPY alembic.ini ./
+COPY migrations ./migrations
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev
 
-**3. 常见的"缓存杀手"**
+RUN useradd -m app
+USER app
+ENV PATH="/app/.venv/bin:$PATH"
+EXPOSE 8000
+CMD ["uvicorn", "yoke.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
+```
 
-- 系统提示词第一行写"当前时间：2026-12-12 10:31:05"，每秒都不一样。改成放到最后一条 user 消息里，或者只精确到日期。
-- 工具列表每次顺序不同（比如从 dict / set 生成），或者按用户权限动态增减工具。工具定义要按名字排序、序列化时 `sort_keys=True`。
-- 改写历史：每一步都重新总结前面所有内容，等于每次前缀都变。历史要只追加，压缩要分批做、少做。
-- 多租户把租户名写在系统提示词开头：每个租户一份缓存，这本身没问题，但租户特有内容尽量放在通用内容后面。
+- 用 `slim` 不用 `alpine`：alpine 用 musl，很多 Python 包没有现成的 wheel，要现场编译，反而更慢更大。
+- uvicorn 必须监听 `0.0.0.0`，监听 127.0.0.1 时只有容器内部能访问。
+- CMD 用 **exec 格式**（JSON 数组），进程是 PID 1，能收到 `docker stop` 发的 SIGTERM 并优雅退出；写成字符串会被 shell 包一层，信号传不进去，10 秒后被强杀。
+- `.dockerignore` 一定要写：`.venv`、`.git`、`.env`、`__pycache__`、`tests`，否则镜像大且可能把密钥打进去。
+- 依赖需要编译（如 psycopg 源码包）时用多阶段：第一阶段带 gcc 装好 `.venv`，第二阶段只 `COPY --from=builder /app/.venv /app/.venv`。
 
-**4. 上下文压缩**：常用手段有三种：① 工具结果瘦身，只保留模型需要的字段（例如订单接口返回 50 个字段，只留 5 个）；② 早期轮次做摘要，保留最近几轮原文；③ 删掉已经完成的子任务细节。代价是摘要可能丢信息，而且压缩那一步缓存会断。今天的例子在第 5 步压缩，命中率从 79.6% 降到 73.6%，但输入从 32960 降到 24860，总成本从 39.36 降到 35.06。规则是：**按 token 阈值触发压缩，而不是每步都压**，压缩后的摘要固定下来，后面继续只追加。
+**2. docker-compose.yml**
 
-**5. 工具结果缓存**：只读工具（查知识库、查商品信息）可以缓存，写操作不行。key 必须包含：**租户 ID + 工具名和版本 + 规范化后的参数**，少了租户会串数据（第 228 天的坑），少了版本会在工具升级后返回旧格式。要设 TTL，数据变化快的工具（库存、订单状态）TTL 要很短甚至不缓存。今天 5 次调用命中 2 次。
+```
+services:
+  api:
+    build: .
+    env_file: .env                       # DATABASE_URL、REDIS_URL、JWT_SECRET 都在这里，.env 不进 Git
+    ports: ["127.0.0.1:8000:8000"]       # 只绑本机，外网统一走 Nginx
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      retries: 5
+    restart: unless-stopped
+  worker:
+    build: .
+    command: ["arq", "yoke.worker.WorkerSettings"]   # 同一个镜像，换个启动命令
+    env_file: .env
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+  postgres:
+    image: postgres:16
+    env_file: .env.postgres              # POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U yoke -d yoke"]
+      interval: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redisdata:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+volumes:
+  pgdata:
+  redisdata:
+```
 
-**6. 前端类比**：前缀缓存很像 webpack 的长效缓存。把很少变的依赖拆成 vendor chunk，文件名哈希就长期不变，浏览器一直命中缓存；如果把每次构建都变的东西（比如构建时间）塞进 vendor，整个 chunk 每次都失效。"稳定的在前"就是 Prompt 版的拆 vendor。工具结果缓存则像 React Query 的 `queryKey`：key 设计错了，要么拿不到缓存，要么拿到别人的数据。
+- compose 会建一个默认网络，**服务名就是主机名**：`DATABASE_URL=postgresql+asyncpg://yoke:密码@postgres:5432/yoke`。写 localhost 会连到容器自己。
+- `depends_on` 只写服务名时只保证**启动顺序**，不保证对方**已就绪**；加 `condition: service_healthy` 配合 healthcheck 才会等数据库真正能连。今天的代码按依赖关系算出了启动批次。
+- slim 镜像里没有 curl，api 的 healthcheck 用 Python 自带的 urllib。
+- 数据库和 Redis **不映射端口到公网**，只在 compose 网络里访问。
+- 迁移单独跑：`docker compose run --rm api alembic upgrade head`，再 `docker compose up -d`。
 
-**在 YokeAgent 里**：Prompt 组装器固定顺序为"系统提示词 → 排好序的工具定义 → Few-shot → 历史 → 本轮动态信息"，单测里断言两次请求的前 1024 个 token 相同；每次 LLM 调用把 `cached_tokens` 记进 Span，仪表盘展示缓存命中率；只读工具在注册时声明 `cache_ttl`。
+**3. 常用命令**
 
-**面试这样答：**厂商的前缀缓存只认从开头完全一样的部分，所以我把系统提示词和排好序的工具定义放在最前面，时间、请求 ID 这类动态内容放最后，历史只追加不改写，并监控 usage 里的 cached_tokens。在我们的模拟里，只调整顺序就把成本降了一半。上下文超过阈值时才做压缩，工具结果瘦身加早期轮次摘要，压缩那一步缓存会断，但总输入下降，算下来仍然更省。只读工具结果按租户、工具版本和参数做 key 缓存，带 TTL。
+```
+docker compose up -d --build        # 构建并后台启动
+docker compose ps                   # 看状态和健康检查
+docker compose logs -f --tail 100 api
+docker compose exec api sh          # 进容器排查
+docker compose down                 # 停止并删除容器（数据卷保留；加 -v 会删数据，慎用）
+docker image ls / docker system df  # 看镜像和磁盘占用
+```
+
+**面试这样答：**Dockerfile 我按变化频率排指令：先固定版本的 slim 基础镜像，再只复制 pyproject 和 uv.lock 装依赖，最后复制源码，这样改代码不会重装依赖；用非 root 用户，CMD 用 exec 格式保证能收到 SIGTERM 优雅退出，.dockerignore 排除 .env 和 .venv。compose 里 api 和 worker 用同一个镜像不同命令，postgres 和 redis 挂数据卷，服务之间用服务名通信，depends_on 配合 healthcheck 等依赖真正就绪，数据库端口不暴露到公网，密钥通过 env_file 注入不进镜像。
 
 ## 代码：一行一行敲
 
@@ -67,7 +134,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day234_prompt_cache.py` | **你的练习文件**，从空行开始自己敲 |
+| `day52_docker_check.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -78,203 +145,233 @@ node study-days/day.js 234 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day234_prompt_cache.py
+python day52_docker_check.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 6 | `class FakeProvider` |
-| 7 | `def __init__()` |
-| 10 | `def call()` |
-| 22 | `def seg()` |
-| 26 | `def build()` |
-| 34 | `def run()` |
+| 25 | `def lint()` |
 
 ### 分段参考（共 8 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# 上下文压缩与缓存命中：模拟厂商的前缀缓存（Prefix Caching），比较三种 Prompt 排法的命中率和费用
-PRICE_IN, PRICE_CACHED, PRICE_OUT = 2.0, 0.5, 8.0       # 元 / 百万 token（假价格，只看相对大小）
-MIN_PREFIX, BLOCK = 1024, 128                         # 前缀至少 1024 token 才缓存，按 128 token 一块命中
+# 部署前自检：① 用规则检查 Dockerfile 常见坑 ② 按 depends_on 算出 compose 的启动顺序
+from graphlib import TopologicalSorter
 ```
 
-#### 第 2 段 · 原文件第 6～8 行
+#### 第 2 段 · 原文件第 4～10 行
 
 ```python
-class FakeProvider:
-    def __init__(self) -> None:
-        self.cache: list[list[str]] = []                # 之前请求过的 prompt（真实厂商几分钟后过期）
+BAD_DOCKERFILE = """\
+FROM python:latest
+ENV OPENAI_API_KEY=sk-xxxx
+COPY . /app
+RUN pip install -r /app/requirements.txt
+CMD python main.py
+"""
 ```
 
-#### 第 3 段 · 原文件第 10～19 行
+#### 第 3 段 · 原文件第 12～22 行
 
 ```python
-    def call(self, tokens: list[str]) -> tuple[int, int]:
-        best = 0
-        for old in self.cache:
-            n = 0
-            while n < min(len(old), len(tokens)) and old[n] == tokens[n]:
-                n += 1                                # 只认"从头开始完全一样"的部分
-            best = max(best, n)
-        hit = best // BLOCK * BLOCK if best >= MIN_PREFIX else 0
-        self.cache.append(tokens)
-        return hit, len(tokens)
+GOOD_DOCKERFILE = """\
+FROM python:3.12-slim AS base
+COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /bin/uv
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev
+COPY src ./src
+RUN useradd -m app
+USER app
+CMD ["/app/.venv/bin/uvicorn", "yoke.main:app", "--host", "0.0.0.0", "--port", "8000"]
+"""
 ```
 
-#### 第 4 段 · 原文件第 22～23 行
+#### 第 4 段 · 原文件第 25～40 行
 
 ```python
-def seg(name: str, n: int) -> list[str]:
-    return [f"{name}{i}" for i in range(n)]           # 用"名字+序号"代表一段 token
+def lint(dockerfile: str) -> list[str]:
+    lines = [l.strip() for l in dockerfile.splitlines() if l.strip()]
+    issues: list[str] = []
+    first_from = next(l for l in lines if l.startswith("FROM"))
+    if ":latest" in first_from or ":" not in first_from.split()[1]:
+        issues.append("基础镜像要固定版本，别用 latest")
+    if any(l.startswith(("ENV", "ARG")) and ("KEY" in l or "SECRET" in l or "PASSWORD" in l) for l in lines):
+        issues.append("密钥不能写进镜像，运行时用环境变量 / secrets 注入")
+    copy_all = next((i for i, l in enumerate(lines) if l.startswith("COPY . ")), None)
+    install = next((i for i, l in enumerate(lines) if "install" in l or "uv sync" in l), None)
+    if copy_all is not None and install is not None and copy_all < install:
+        issues.append("先 COPY 依赖清单再装依赖，最后 COPY 源码，才能命中层缓存")
+    if not any(l.startswith("USER") for l in lines):
+        issues.append("没有 USER，容器会以 root 运行")
+    cmd = next((l for l in lines if l.startswith("CMD")), "")
+    if cmd and not cmd.startswith('CMD ["'):
 ```
 
-#### 第 5 段 · 原文件第 26～31 行
+#### 第 5 段 · 原文件第 41～42 行
 
 ```python
-def build(layout: str, step: int, history: list[str]) -> list[str]:
-    system, tools = seg("sys", 1200), seg("tool", 800)
-    now = seg(f"time{step}-", 20)                     # 每次都不一样的动态内容，比如当前时间、请求 ID
-    if layout == "动态信息放最前":
-        return now + system + tools + history
-    return system + tools + history + now             # 稳定的放前面，变化的放最后
+        issues.append("CMD 用 exec 格式 [...]，否则进程收不到 SIGTERM，无法优雅退出")
+    return issues
 ```
 
-#### 第 6 段 · 原文件第 34～44 行
+#### 第 6 段 · 原文件第 45～49 行
 
 ```python
-def run(layout: str, compress_at: int | None = None) -> None:
-    p, history, hit_sum, in_sum = FakeProvider(), [], 0, 0
-    for step in range(8):
-        if compress_at is not None and step == compress_at:
-            history = seg("summary", 300)             # 把前面的历史压成 300 token 摘要（会让缓存断一次）
-        hit, total = p.call(build(layout, step, history))
-        hit_sum, in_sum = hit_sum + hit, in_sum + total
-        history = history + seg(f"turn{step}-", 600)  # 每步追加 600 token：工具结果 + 模型回复
-    cost = ((in_sum - hit_sum) * PRICE_IN + hit_sum * PRICE_CACHED + 8 * 200 * PRICE_OUT) / 1e6
-    print(f"{layout + ('+第5步压缩' if compress_at else ''):<16} 输入 {in_sum:>6} token  "
-          f"命中 {hit_sum / in_sum:5.1%}  每千次任务 {cost * 1000:.2f} 元")
+for name, df in [("坏例子", BAD_DOCKERFILE), ("好例子", GOOD_DOCKERFILE)]:
+    found = lint(df)
+    print(f"{name}: {len(found)} 个问题")
+    for i in found:
+        print("  -", i)
 ```
 
-#### 第 7 段 · 原文件第 47～49 行
+#### 第 7 段 · 原文件第 51～66 行
 
 ```python
-run("动态信息放最前")
-run("稳定前缀在前")
-run("稳定前缀在前", compress_at=5)
+# compose 里的 depends_on：key 依赖 value 里的服务（condition: service_healthy）
+compose = {
+    "nginx": {"depends_on": ["api"]},
+    "api": {"depends_on": ["postgres", "redis"], "healthcheck": "GET /health"},
+    "worker": {"depends_on": ["postgres", "redis"]},
+    "postgres": {"depends_on": [], "healthcheck": "pg_isready -U yoke"},
+    "redis": {"depends_on": [], "healthcheck": "redis-cli ping"},
+}
+ts = TopologicalSorter({k: v["depends_on"] for k, v in compose.items()})
+ts.prepare()
+batch_no = 1
+while ts.is_active():
+    ready = sorted(ts.get_ready())  # 同一批可以并行启动
+    print(f"第 {batch_no} 批启动:", ", ".join(ready))
+    ts.done(*ready)
+    batch_no += 1
 ```
 
-#### 第 8 段 · 原文件第 51～59 行
+#### 第 8 段 · 原文件第 67～68 行
 
 ```python
-# 工具结果缓存：同样的只读工具 + 同样的参数，直接复用（key 要带租户和工具版本）
-tool_cache: dict[tuple, str] = {}
-hits = 0
-for args in ["退货政策", "发票", "退货政策", "退货政策", "运费"]:
-    key = ("acme", "search_kb@v2", args)
-    if key in tool_cache:
-        hits += 1
-    tool_cache.setdefault(key, f"结果:{args}")
-print(f"工具缓存 5 次调用命中 {hits} 次")
+need_hc = {d for v in compose.values() for d in v["depends_on"]}
+print("被依赖但没写 healthcheck:", sorted(s for s in need_hc if "healthcheck" not in compose[s]) or "无")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-动态信息放最前          输入  32960 token  命中  0.0%  每千次任务 78.72 元
-稳定前缀在前           输入  32960 token  命中 79.6%  每千次任务 39.36 元
-稳定前缀在前+第5步压缩     输入  24860 token  命中 73.6%  每千次任务 35.06 元
-工具缓存 5 次调用命中 2 次
+坏例子: 5 个问题
+  - 基础镜像要固定版本，别用 latest
+  - 密钥不能写进镜像，运行时用环境变量 / secrets 注入
+  - 先 COPY 依赖清单再装依赖，最后 COPY 源码，才能命中层缓存
+  - 没有 USER，容器会以 root 运行
+  - CMD 用 exec 格式 [...]，否则进程收不到 SIGTERM，无法优雅退出
+好例子: 0 个问题
+第 1 批启动: postgres, redis
+第 2 批启动: api, worker
+第 3 批启动: nginx
+被依赖但没写 healthcheck: 无
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# "动态信息放最前"为什么命中率是 0.0%？
+```python
+# compose 里 api 容器连数据库，DATABASE_URL 写成
+postgresql+asyncpg://yoke:pw@localhost:5432/yoke
+会怎样？
+```
 
-- A. 总长度没超过 1024 token
-- B. 每次请求的第一个 token 就不一样，前缀匹配长度为 0
-- C. 假厂商没有开启缓存
+- A. 正常连上
+- B. 连不上，localhost 指的是 api 容器自己
+- C. 自动转发到 postgres 服务
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。缓存只认从头开始完全一样的部分，开头是每次都变的时间，后面再长也命中不了。
+**正确答案：B**。每个容器有自己的网络命名空间，要用服务名 postgres 作为主机名。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 第 5 步压缩后命中率从 79.6% 降到 73.6%，成本却从 39.36 降到 35.06，原因是？
+```python
+COPY . /app
+RUN uv sync --frozen
+只改了一行业务代码，重新 build 会？
+```
 
-- A. 压缩后输出 token 变少
-- B. 输入总量从 32960 降到 24860，少付的钱超过了缓存断一次的损失
-- C. 压缩后命中价更便宜
+- A. 只重建最后一层，很快
+- B. 依赖层缓存失效，重新安装全部依赖
+- C. 完全不重建
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。压缩那一步前缀变了，缓存断一次，但之后每步的输入都短了很多。
+**正确答案：B**。COPY . 这层因为源码变了而失效，它后面的所有层都要重建。应该先 COPY 依赖清单装依赖，再 COPY 源码。
 
 </details>
 
 ### 3. 先作答
 
-只读工具结果缓存的 key 至少要包含哪些？
+# 运行今天的代码，compose 的启动批次是？
 
-- A. 工具名 + 参数
-- B. 租户 ID + 工具名和版本 + 规范化参数
-- C. 只要参数
+- A. postgres, redis → api, worker → nginx
+- B. nginx → api → postgres
+- C. 全部同时启动
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。少了租户会串数据，少了版本会在工具升级后返回旧格式，参数要规范化才能命中。
+**正确答案：A**。拓扑排序：没有依赖的 postgres、redis 先起；依赖它们的 api、worker 第二批；依赖 api 的 nginx 最后。
 
 </details>
 
 ### 4. 先作答
 
-下面哪个改动最可能让前缀缓存失效？
+CMD python main.py（字符串格式）的问题是？
 
-- A. 在最后一条 user 消息里加上当前时间
-- B. 在系统提示词第一行加上精确到秒的当前时间
-- C. 把工具定义按名字排序
+- A. 语法错误
+- B. 进程不是 PID 1，收不到 SIGTERM，docker stop 时无法优雅退出
+- C. 镜像变大
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。开头每秒都变，前缀就永远不一样；放到最后则只影响最后一小段。
+**正确答案：B**。字符串格式会用 /bin/sh -c 启动，信号发给 shell 而不是 Python 进程。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 怎么提高前缀缓存命中率？</summary>
+<details><summary>1. Dockerfile 怎么写才能用好层缓存？</summary>
 
-稳定内容（系统提示词、排好序的工具定义、Few-shot）放最前，动态内容放最后，历史只追加不改写，监控 usage 里的 cached_tokens。
+变化少的在前：固定版本基础镜像 → 复制依赖清单 → 安装依赖 → 最后复制源码；配合 .dockerignore。
 
 </details>
 
-<details><summary>2. 上下文压缩的代价和做法？</summary>
+<details><summary>2. compose 里 depends_on 能保证数据库可用吗？</summary>
 
-压缩那一步缓存会断、摘要可能丢信息；按 token 阈值触发，工具结果瘦身 + 早期轮次摘要，摘要固定后继续只追加。
+只写服务名只保证启动顺序；要加 condition: service_healthy 并给数据库配 healthcheck，才会等它真正就绪。
+
+</details>
+
+<details><summary>3. 容器里的服务怎么互相访问？</summary>
+
+同一个 compose 网络里用服务名当主机名，比如 postgres:5432；容器里的 localhost 是容器自己。
 
 </details>
 
 ## 动手任务
 
-在今天代码上做实验：① 把压缩时机分别改成第 3 步、第 5 步、第 7 步，记下三种情况的命中率和每千次任务成本，找出最省的那个；② 把工具结果缓存的 key 去掉租户，再加一个租户 "tiny" 查询 "退货政策"，打印它拿到的是不是 acme 的结果，说明为什么危险。交付：一张对比表 + 两句结论。
+给你的 YokeAgent 仓库加上 `Dockerfile`、`.dockerignore`、`docker-compose.yml`（先只有 api、postgres、redis 三个服务）。① `docker compose up -d --build` 后 `docker compose ps` 三个服务都是 healthy；② 改一行业务代码再 build，确认依赖那层显示 CACHED；③ 用今天的 `lint()` 检查你的 Dockerfile，问题数为 0。交付：三份文件 + `docker compose ps` 截图 + `docker image ls` 里镜像大小。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了前缀缓存（稳定的在前、动态的在后）、上下文压缩和工具结果缓存，用假厂商模拟了命中率和成本（代码和输出粘贴在下面）。请你扮演负责 Agent 成本优化的面试官，问我：前缀缓存的匹配规则、哪些写法会让缓存失效、压缩时机怎么选、工具缓存 key 怎么设计、怎么证明优化真的生效了。一次一个问题，我答完后指出问题，给提示，不要直接给答案。
+我给 FastAPI 项目写了 Dockerfile 和 docker-compose.yml（粘贴）。请你按生产环境标准 Review：镜像大小、层缓存、安全（root、密钥）、信号处理、健康检查、数据持久化、端口暴露。只列出问题和原因，按严重程度排序，不要直接给改好的文件。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 234 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

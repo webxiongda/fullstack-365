@@ -1,21 +1,21 @@
-# Day 122 · 工具执行超时与重试
+# Day 122 · 并行工具调用与错误回传
 
-> 第 18 周 · 工具系统 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-04-14（周三） ｜ 类型：课程日
+> 第 18 周 · 结构化输出与工具调用 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-04-21（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：给工具执行加上超时和重试：只对临时错误做指数退避，参数错误不重试，写操作靠幂等键防止重复执行
+**今天学完你要能做到**：能并发执行模型一次返回的多个工具调用，按调用顺序交回结果，并把超时、异常、参数错误转成结构化错误回传给模型
 
-**为什么值得学**：M18 验收要求"工具执行有超时，超时结果回传给模型"；"超时后能不能重试""怎么防止重复下单"是后端和 Agent 面试都爱问的可靠性问题
+**为什么值得学**：并行工具调用能把 Agent 的一步耗时从"各工具之和"降到"最慢那个"；工具出错时不崩、让模型自己修正，是 Agent 稳定性的关键，也是 M18 的验收项
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 工具失败了，哪些该重试？
-2. 写操作超时了能重试吗？
-3. 为什么重试要加抖动、只在一层做？
+1. 并行工具调用怎么执行？
+2. 工具出错了怎么处理？
+3. 什么时候不该并行？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,53 +23,62 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| asyncio.wait_for | 给一个协程设超时，到点没完成就取消它并抛 TimeoutError |
-| 可重试错误 | 临时性的：超时、429 限流、503、连接被重置。再试一次可能就好了 |
-| 不可重试错误 | 参数错、没权限、业务规则不允许。重试多少次结果都一样 |
-| 指数退避 | 每次重试前等待的时间翻倍：0.5 秒、1 秒、2 秒……给下游喘息时间 |
-| 抖动 jitter | 在退避时间上加随机量，避免大量请求同时重试把下游再次打挂 |
-| 幂等 / 幂等键 | 同一个操作做一次和做多次效果相同；幂等键是下游用来识别"这是同一次请求"的唯一 id |
+| 并行工具调用 | 模型一次返回多个 tool_calls，比如同时查 3 个运行的状态 |
+| parallel_tool_calls | OpenAI 接口参数，设为 false 时模型一次最多只调一个工具 |
+| 错误回传 | 工具失败时不抛给用户，而是把错误作为 tool 消息内容交给模型 |
+| 可重试 retryable | 标明这个错误再试一次可能成功（超时）还是改参数才行（找不到） |
+| 结果顺序 | asyncio.gather 的返回顺序 = 传参顺序，和谁先完成无关 |
 
-**结论**：工具调用要有**超时**，失败后**先分类再决定重不重试**：临时错误退避重试，参数和业务错误直接回传；**写操作超时 = 结果未知**，只有带幂等键才能安全重试。这些原则第 11 周在模型网关里用过，今天用到工具上。
+**结论**：模型一次返回多个 tool_calls 时，它们之间**默认互不依赖**，用 `asyncio.gather` 并发执行，每个工具单独加超时；任何一个失败都**转成结构化错误**放进对应的 tool 消息，**每个 tool_call_id 都必须有回应**。模型看到错误后自己决定：换参数重试、换工具、还是告诉用户做不了。
 
-**1. 超时：每个工具单独设**
+**1. 今天代码的执行过程**
 
-- 超时时间放在 Registry 元数据里：检索 5 秒、导出报表 60 秒、跑测试 10 分钟，不要全局一个值。
-- 单个工具的超时不能超过 run 的剩余时间（第 116 天），取两者的最小值。
-- 超时后回传给模型的内容要有建议："export_report 超过 60 秒未返回，请缩小时间范围或改用异步导出"。
-
-**2. 一个大坑：线程里的同步函数取消不掉**
-
-```
-await asyncio.wait_for(asyncio.to_thread(slow_sync_fn), timeout=5)
-# 5 秒后你这边抛了 TimeoutError，但线程里的 slow_sync_fn 还在继续跑，没人能停掉它
-```
-
-wait_for 只能取消协程，取消不了线程。同步的阻塞代码要么改成 async，要么放进子进程、超时后 kill（第 29 周的沙箱就是这么做的）。这一点面试能说出来很加分。
-
-**3. 先分类，再决定**
-
-| 错误 | Runtime 自动重试？ | 回传给模型？ |
+| 调用 | 结果 | 回传内容 |
 | --- | --- | --- |
-| 超时（只读工具） | 是，退避 1～2 次 | 重试仍失败时回传 |
-| 429 / 503 / 连接重置 | 是，有 Retry-After 就按它等 | 重试仍失败时回传 |
-| 参数错误、校验失败 | 否 | 立即回传，让模型改 |
-| 没权限、业务规则拒绝 | 否 | 立即回传，模型应换方案或告诉用户 |
-| 超时（写操作，无幂等键） | **否** | 回传"结果未知"，必要时转人工核对 |
+| c1 get_run(run_1) | 0.15 秒后成功 | `{"ok": true, "status": "succeeded"}` |
+| c2 get_run(run_9) | 找不到 | `ValueError: 找不到 run_9，可用的有 run_1、run_2`，不可重试 |
+| c3 divide(1, 0) | 除零 | `ZeroDivisionError`，不可重试 |
+| c4 search_docs | 要 2 秒，超过 0.8 秒的超时 | `超过 0.8s 未返回`，可重试 |
 
-**4. 写操作超时为什么不能盲目重试**：看今天代码的 create_order：下游其实已经下单成功（ORDERS 里有了 O-001），只是响应慢，我们这边超时了。这时如果直接重试，就会下两单。解决方法是**幂等键**：调用方生成一个确定的 key（`run_id + step + 调用序号`），下游按 key 去重，第二次调用直接返回第一次的结果。key 必须是**确定的**，不能每次重试都生成新的随机数，否则进程崩溃重启后重试，key 对不上，照样重复。
+完成顺序是 c3 → c2 → c1 → c4，但 `gather` 返回的结果仍是 c1、c2、c3、c4 的顺序。第 2 轮假模型读到"找不到 run_9，可用的有 run_1、run_2"，自己改成查 run_2，成功了。这就是错误信息要**写给模型看**的原因：说清哪里错、怎么改。
 
-**5. 退避的细节**
+**2. 并发执行的写法**
 
-- 公式：`min(上限, 基数 × 2^(n-1)) + 随机抖动`。今天代码用假 sleep 只记录不真等，所以输出是确定的 [0.5, 1.0]。
-- 所有重试的总耗时也要算进 run 的总超时，重试不能把 deadline 撑破。
-- **别层层叠加**：工具内部重试 3 次 × Runtime 重试 3 次 × 模型自己再调 3 次 = 最坏 27 次。约定只在一层做自动重试（通常是 Runtime），其他层只回传。
+```
+async def run_one(call, timeout=0.8):
+    try:
+        result = await asyncio.wait_for(TOOLS[name](**args), timeout)
+        content = {"ok": True, **result}
+    except TimeoutError:                 # 3.11 起 asyncio.TimeoutError 就是内置 TimeoutError
+        content = {"ok": False, "error": "...超时", "retryable": True}
+    except Exception as e:               # 只接 Exception，不吞 CancelledError
+        content = {"ok": False, "error": f"{type(e).__name__}: {e}", "retryable": False}
+    return {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(content)}
 
-**6. 两种"重试"要分清**：Runtime 自动重试对模型透明，用于临时故障；把错误回传给模型，是让模型**换个做法**（换参数、换工具、问用户）。临时故障别浪费模型的一轮，确定性错误别让 Runtime 白试。
+results = await asyncio.gather(*(run_one(c) for c in calls))
+```
 
-**在 YokeAgent 里**：`@registry.tool(timeout=..., idempotent=...)` 声明策略；执行器统一调 `call_with_policy`；写工具自动从 ctx 取 `run_id` 和 step 生成幂等键传给下游；每次重试都写一行 step，便于在时间线上看到"第 1 次 503，第 2 次成功"。
+- 这里用 `gather` 而不是 `TaskGroup`：一个工具失败不应该取消其他工具（和第 209 天 M30 执行器的理由一样）。异常已经在 `run_one` 里转成结果，gather 不会收到异常。
+- 工具很多时加 `Semaphore` 限制同时执行的个数，防止把下游数据库打爆（第 208 天）。
+- 同步的工具函数（比如用了同步数据库驱动）用 `asyncio.to_thread` 包一下，别阻塞事件循环。
+- 前端类比：就是 `Promise.allSettled`，每个结果都要处理，失败的也要渲染出来。
 
-**面试这样答：**每个工具在注册时声明自己的超时，执行时取它和 run 剩余时间的较小值，用 asyncio.wait_for 控制，超时结果带建议回传给模型。失败先分类：超时、429、5xx 这类临时错误由 Runtime 指数退避加抖动重试一两次；参数、权限、业务错误不重试，直接回传让模型换做法。写操作超时意味着结果未知，只有带确定性幂等键（run_id 加 step）时才重试，下游按 key 去重，避免重复下单。另外重试只在一层做，避免层层叠加放大请求量。
+**3. 什么时候不能并行**
+
+- **有依赖**：第二个调用要用第一个的结果（先查用户 id，再查订单），模型一般会分两轮调；如果它在同一轮给了，说明工具设计有问题。
+- **有副作用**：两个调用都写同一条数据、或者"扣款 + 发货"这种要按顺序的操作，可以设 `parallel_tool_calls=False`，或在工具层面标记"写工具串行执行"。
+- 重试有副作用的工具前要考虑幂等（第 233 天的幂等键）。
+
+**4. 错误回传的设计原则**
+
+1. **永远回传，不要抛**：工具异常抛出去，整个对话就挂了；回传给模型，它往往能自己恢复。
+2. **写给模型看**：说清哪个参数错、合法值是什么，比只给一个错误码有用得多。
+3. **不要泄露内部信息**：堆栈、SQL、内部地址不要原样交给模型，它可能直接复述给用户。
+4. **标明能否重试**，并在循环里限制总重试次数，防止模型反复调用同一个失败工具。
+
+**在 YokeAgent 里**：每个工具调用是一个子 Step，状态有 succeeded / failed / timeout；Trace 里能看到同一轮的多个工具是并行的（第 37 周可观测性）。
+
+**面试这样答：**模型一次返回多个 tool_calls 时我默认它们互不依赖，用 asyncio.gather 并发执行，每个工具单独 wait_for 超时，必要时用 Semaphore 限流，这样一步的耗时取决于最慢的工具。异常在每个任务内部捕获，转成带 ok、error、retryable 的结构化结果，作为对应 tool_call_id 的 tool 消息交回，每个调用都必须有回应，gather 保证结果顺序和调用顺序一致。错误信息写给模型看，说明哪里错、合法值是什么，但不泄露堆栈和 SQL；有副作用或有依赖的工具关掉并行或串行执行，循环里限制总重试次数。
 
 ## 代码：一行一行敲
 
@@ -79,7 +88,7 @@ wait_for 只能取消协程，取消不了线程。同步的阻塞代码要么�
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day122_timeout_retry.py` | **你的练习文件**，从空行开始自己敲 |
+| `day66_parallel_tools.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -90,121 +99,122 @@ node study-days/day.js 122 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day122_timeout_retry.py
+python day66_parallel_tools.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 4 | `class TransientError` |
-| 8 | `def fake_sleep()` |
-| 11 | `def call_with_policy()` |
-| 25 | `def flaky_search()` |
-| 31 | `def slow_report()` |
-| 35 | `def bad_query()` |
-| 40 | `def create_order()` |
-| 49 | `def main()` |
+| 8 | `def get_run()` |
+| 16 | `def divide()` |
+| 21 | `def search_docs()` |
+| 29 | `def run_one()` |
+| 42 | `def fake_llm()` |
+| 55 | `def main()` |
 
 ### 分段参考（共 10 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～2 行
+#### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 工具执行超时与重试：asyncio.wait_for 做超时，只对"可重试错误"做指数退避，写操作靠幂等键防重复
+# 并行工具调用 + 错误回传：一次返回多个 tool_calls，并发执行；失败不抛给用户，而是作为结果交回模型
 import asyncio
+import json
 ```
 
-#### 第 2 段 · 原文件第 4～5 行
+#### 第 2 段 · 原文件第 5 行
 
 ```python
-class TransientError(Exception):  # 临时错误：网络抖动、429、503，可以重试
-    pass
+done_order: list[str] = []
 ```
 
-#### 第 3 段 · 原文件第 7～9 行
+#### 第 3 段 · 原文件第 8～13 行
 
 ```python
-BACKOFF_LOG: list[float] = []
-async def fake_sleep(seconds: float) -> None:  # 退避等待用假 sleep：只记录不真等，输出确定
-    BACKOFF_LOG.append(seconds)
+async def get_run(run_id: str) -> dict:
+    if run_id not in {"run_1", "run_2"}:
+        await asyncio.sleep(0.1)
+        raise ValueError(f"找不到 {run_id}，可用的有 run_1、run_2")
+    await asyncio.sleep(0.15)
+    return {"run_id": run_id, "status": "succeeded"}
 ```
 
-#### 第 4 段 · 原文件第 11～22 行
+#### 第 4 段 · 原文件第 16～18 行
 
 ```python
-async def call_with_policy(fn, args: dict, *, timeout: float, retries: int, idempotent: bool) -> str:
-    for attempt in range(1, retries + 2):
-        try:
-            return await asyncio.wait_for(fn(**args), timeout=timeout)  # 超时会取消工具协程
-        except (TransientError, TimeoutError) as e:
-            kind = "超时" if isinstance(e, TimeoutError) else f"临时错误 {e}"
-            if not idempotent or attempt > retries:  # 非幂等的写操作不能盲目重试
-                return f"工具失败：{kind}（第 {attempt} 次尝试），请换个方式或告诉用户稍后再试"
-            await fake_sleep(0.5 * 2 ** (attempt - 1))  # 0.5s、1s、2s……生产环境再加随机抖动
-        except ValueError as e:  # 参数类错误重试也没用，直接回传给模型
-            return f"工具失败：参数错误 {e}，不会重试"
-    raise AssertionError("unreachable")
+async def divide(a: float, b: float) -> dict:
+    await asyncio.sleep(0.05)
+    return {"value": a / b}
 ```
 
-#### 第 5 段 · 原文件第 24～29 行
+#### 第 5 段 · 原文件第 21～23 行
 
 ```python
-FLAKY_CALLS = {"n": 0}
-async def flaky_search(q: str) -> str:
-    FLAKY_CALLS["n"] += 1
-    if FLAKY_CALLS["n"] <= 2:
-        raise TransientError("503")
-    return f"搜到 {q} 的 4 条结果"
+async def search_docs(q: str) -> dict:
+    await asyncio.sleep(2)  # 模拟一个卡住的工具
+    return {"hits": []}
 ```
 
-#### 第 6 段 · 原文件第 31～33 行
+#### 第 6 段 · 原文件第 26 行
 
 ```python
-async def slow_report(month: str) -> str:
-    await asyncio.sleep(10)  # 远大于超时时间，保证每次都超时
-    return "不会返回"
+TOOLS = {"get_run": get_run, "divide": divide, "search_docs": search_docs}
 ```
 
-#### 第 7 段 · 原文件第 35～36 行
+#### 第 7 段 · 原文件第 29～39 行
 
 ```python
-async def bad_query(sql: str) -> str:
-    raise ValueError("只允许 SELECT")
+async def run_one(call: dict, timeout: float = 0.8) -> dict:
+    name, args = call["name"], json.loads(call["arguments"])
+    try:
+        result = await asyncio.wait_for(TOOLS[name](**args), timeout)
+        content = {"ok": True, **result}
+    except TimeoutError:
+        content = {"ok": False, "error": f"{name} 超过 {timeout}s 未返回", "retryable": True}
+    except Exception as e:  # 工具异常转成结构化错误，让模型自己决定怎么办
+        content = {"ok": False, "error": f"{type(e).__name__}: {e}", "retryable": False}
+    done_order.append(call["id"])
+    return {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(content, ensure_ascii=False)}
 ```
 
-#### 第 8 段 · 原文件第 38～47 行
+#### 第 8 段 · 原文件第 42～52 行
 
 ```python
-ORDERS: dict[str, str] = {}  # 模拟下游订单服务，按幂等键去重
-SLOW_ONCE = {"pending": True}
-async def create_order(sku: str, idem_key: str) -> str:
-    if idem_key in ORDERS:
-        return f"订单已存在 {ORDERS[idem_key]}（幂等命中，没有重复下单）"
-    ORDERS[idem_key] = f"O-{len(ORDERS) + 1:03d}"
-    if SLOW_ONCE["pending"]:  # 第一次：下游其实已经下单成功，但响应慢导致我们这边超时
-        SLOW_ONCE["pending"] = False
-        await asyncio.sleep(10)
-    return f"下单成功 {ORDERS[idem_key]}"
+def fake_llm(messages: list[dict]) -> list[dict]:
+    # 假模型：第一轮并行要 4 个工具；看到"找不到 run_9"后改参数重试；最后不再调工具
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
+    if not tool_msgs:
+        return [{"id": "c1", "name": "get_run", "arguments": '{"run_id": "run_1"}'},
+                {"id": "c2", "name": "get_run", "arguments": '{"run_id": "run_9"}'},
+                {"id": "c3", "name": "divide", "arguments": '{"a": 1, "b": 0}'},
+                {"id": "c4", "name": "search_docs", "arguments": '{"q": "重试策略"}'}]
+    if any("找不到 run_9" in m["content"] for m in tool_msgs) and len(tool_msgs) == 4:
+        return [{"id": "c5", "name": "get_run", "arguments": '{"run_id": "run_2"}'}]
+    return []
 ```
 
-#### 第 9 段 · 原文件第 49～59 行
+#### 第 9 段 · 原文件第 55～69 行
 
 ```python
 async def main() -> None:
-    print(await call_with_policy(flaky_search, {"q": "退款"}, timeout=0.5, retries=3, idempotent=True))
-    print("退避间隔:", BACKOFF_LOG)
-    BACKOFF_LOG.clear()
-    print(await call_with_policy(slow_report, {"month": "11"}, timeout=0.05, retries=2, idempotent=True))
-    print("退避间隔:", BACKOFF_LOG)
-    print(await call_with_policy(bad_query, {"sql": "DROP TABLE"}, timeout=0.5, retries=3, idempotent=True))
-    print(await call_with_policy(create_order, {"sku": "S1", "idem_key": "run42-step3"}, timeout=0.05, retries=0, idempotent=False))
-    # Agent 下一轮决定重试：带同一个幂等键（run_id + step），下游不会重复下单
-    print(await call_with_policy(create_order, {"sku": "S1", "idem_key": "run42-step3"}, timeout=0.05, retries=0, idempotent=False))
-    print("订单表:", ORDERS)
+    messages: list[dict] = [{"role": "user", "content": "看看我的运行情况"}]
+    for round_no in range(1, 4):
+        calls = fake_llm(messages)
+        if not calls:
+            print(f"第 {round_no} 轮：模型不再调用工具，给出最终回答")
+            break
+        messages.append({"role": "assistant", "tool_calls": calls})
+        done_order.clear()
+        results = await asyncio.gather(*(run_one(c) for c in calls))  # 结果顺序 = 调用顺序
+        print(f"第 {round_no} 轮：{len(calls)} 个工具并发执行，完成顺序 {done_order}")
+        for r in results:
+            print(f"  {r['tool_call_id']} -> {r['content']}")
+        messages.extend(results)  # 每个 tool_call_id 都必须有对应的 tool 消息，失败的也要
+    print("消息角色:", [m["role"] for m in messages])
 ```
 
-#### 第 10 段 · 原文件第 61 行
+#### 第 10 段 · 原文件第 72 行
 
 ```python
 asyncio.run(main())
@@ -213,14 +223,15 @@ asyncio.run(main())
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-搜到 退款 的 4 条结果
-退避间隔: [0.5, 1.0]
-工具失败：超时（第 3 次尝试），请换个方式或告诉用户稍后再试
-退避间隔: [0.5, 1.0]
-工具失败：参数错误 只允许 SELECT，不会重试
-工具失败：超时（第 1 次尝试），请换个方式或告诉用户稍后再试
-订单已存在 O-001（幂等命中，没有重复下单）
-订单表: {'run42-step3': 'O-001'}
+第 1 轮：4 个工具并发执行，完成顺序 ['c3', 'c2', 'c1', 'c4']
+  c1 -> {"ok": true, "run_id": "run_1", "status": "succeeded"}
+  c2 -> {"ok": false, "error": "ValueError: 找不到 run_9，可用的有 run_1、run_2", "retryable": false}
+  c3 -> {"ok": false, "error": "ZeroDivisionError: division by zero", "retryable": false}
+  c4 -> {"ok": false, "error": "search_docs 超过 0.8s 未返回", "retryable": true}
+第 2 轮：1 个工具并发执行，完成顺序 ['c5']
+  c5 -> {"ok": true, "run_id": "run_2", "status": "succeeded"}
+第 3 轮：模型不再调用工具，给出最终回答
+消息角色: ['user', 'assistant', 'tool', 'tool', 'tool', 'tool', 'assistant', 'tool']
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -228,96 +239,91 @@ asyncio.run(main())
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码，flaky_search 前 2 次抛 503，第 3 次成功
-# 打印的退避间隔是？
+# 今天代码第 1 轮：完成顺序是 ['c3', 'c2', 'c1', 'c4']
+results = await asyncio.gather(*(run_one(c) for c in calls))
+print([r["tool_call_id"] for r in results])
 ```
 
-- A. [0.5, 1.0]
-- B. [0.5, 1.0, 2.0]
-- C. [1.0, 1.0]
+- A. ['c3', 'c2', 'c1', 'c4']
+- B. ['c1', 'c2', 'c3', 'c4']
+- C. ['c1', 'c3', 'c2']
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。失败 2 次就退避 2 次：0.5 × 2^0、0.5 × 2^1；第 3 次成功，不再等待。
+**正确答案：B**。gather 的结果顺序等于传参顺序，与完成先后无关。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# slow_report 每次都超时，retries=2
-# 返回的信息里是"第几次尝试"？
-```
+search_docs 超时了，回传的内容里 retryable 是？
 
-- A. 第 1 次
-- B. 第 2 次
-- C. 第 3 次
+- A. True
+- B. False
+- C. 没有这个字段
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。retries=2 表示最多重试 2 次，加上首次一共 3 次尝试，第 3 次仍超时后回传失败。
+**正确答案：A**。超时是临时错误，再试可能成功；找不到、除零这类要改参数才行，标 False。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-# 第一次 create_order 超时，但下游其实已下单 O-001
-# Agent 用同一个 idem_key 再调一次，ORDERS 里有几单？
-```
+模型一次返回 4 个 tool_calls，其中 1 个失败，下一轮 messages 里应该有几条 tool 消息？
 
-- A. 1 单
-- B. 2 单
-- C. 0 单
+- A. 3 条（只放成功的）
+- B. 4 条（失败的也要有）
+- C. 1 条（只放失败的）
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。下游按幂等键去重，第二次直接返回"订单已存在 O-001"，没有重复下单。
+**正确答案：B**。每个 tool_call_id 都必须有对应的 tool 消息，否则接口报错或模型对不上。
 
 </details>
 
 ### 4. 先作答
 
-await asyncio.wait_for(asyncio.to_thread(blocking_fn), timeout=5) 超时后会怎样？
+为什么这里用 gather 而不是 TaskGroup？
 
-- A. 线程里的 blocking_fn 也被立即终止
-- B. 调用方收到 TimeoutError，但线程里的函数还在继续运行
-- C. 程序死锁
+- A. TaskGroup 更慢
+- B. TaskGroup 中一个任务失败会取消其他任务，而工具之间应该互不影响
+- C. TaskGroup 不支持超时
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。wait_for 只能取消协程，取消不了线程；需要硬超时就放进子进程并 kill。
+**正确答案：B**。并且异常已经在 run_one 内部转成了结果，gather 只负责并发和保持顺序。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 工具失败了，哪些该重试？</summary>
+<details><summary>1. 并行工具调用怎么执行？</summary>
 
-超时、429、5xx 等临时错误由 Runtime 退避重试；参数、权限、业务错误不重试，直接回传让模型换做法。
-
-</details>
-
-<details><summary>2. 写操作超时了能重试吗？</summary>
-
-超时等于结果未知，只有带确定性幂等键（run_id + step）且下游按 key 去重时才能重试，否则可能重复执行。
+asyncio.gather 并发，每个工具 wait_for 单独超时、必要时 Semaphore 限流；结果按调用顺序回传，每个 tool_call_id 都要有 tool 消息。
 
 </details>
 
-<details><summary>3. 为什么重试要加抖动、只在一层做？</summary>
+<details><summary>2. 工具出错了怎么处理？</summary>
 
-抖动避免大量请求同时重试打挂下游；多层各自重试会相乘放大（3×3×3=27 次）。
+在任务内捕获，转成 {ok, error, retryable} 作为 tool 消息交回模型；错误写清怎么改，不泄露堆栈；限制总重试次数。
+
+</details>
+
+<details><summary>3. 什么时候不该并行？</summary>
+
+调用之间有依赖，或有副作用需要顺序执行时；可设 parallel_tool_calls=False 或写工具串行。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 给 `call_with_policy` 加 `deadline` 参数，累计退避时间超过 deadline 就提前放弃；② 用 `random.Random(42)` 给退避加抖动（只打印四舍五入到 2 位的值，保证输出可复现）；③ 写一个 `RateLimited(retry_after=3)` 异常，命中时按 retry_after 等待而不是指数退避。交付：代码 + 输出。
+在今天代码基础上：① 给 `run_one` 外面加一个 `Semaphore(2)`，用固定的 sleep 间隔设计一个能看出"同时最多 2 个"的输出（不要打印真实耗时）；② 统计每个工具名的失败次数，同一个工具失败 3 次后，回传 `"hint": "不要再调用此工具"`；③ 把超时错误改成自动重试 1 次再回传。交付：代码 + 运行输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天给 Agent 的工具执行加了超时、分类重试和幂等键（粘贴代码）。请你扮演后端可靠性方向的面试官：从"工具超时了怎么办"开始，连环追问到写操作的重复执行、幂等键怎么生成、多层重试的放大问题。一次只问一个问题，我回答后再追问，不要直接给答案。
+我实现了并行工具调用和错误回传（粘贴代码）。请你扮演 Agent 方向面试官，追问我：gather 和 TaskGroup 的取舍、错误信息该给模型多少细节、有副作用的工具能不能并行、怎么防止模型反复重试同一个失败工具。一次一个问题，我答完你只指出不足，不给标准答案。
 ```
 
 ## 完成标准（今天算学会的证据）

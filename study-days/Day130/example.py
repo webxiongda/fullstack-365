@@ -1,80 +1,65 @@
-# 把 MCP 工具接进第 17 周手写的 Agent Loop：发现工具 -> 转成 OpenAI tools 格式 -> 模型选 -> call_tool 回填
-import asyncio
-import json
-import logging
-from contextlib import AsyncExitStack
-
-from mcp import Client
-from mcp.server.mcpserver import MCPServer
-
-logging.disable(logging.CRITICAL)  # 只看业务输出
-kb, calc = MCPServer("kb"), MCPServer("calc")
+# 三种缓存：厂商侧 Prompt 前缀缓存（看命中多少 token）、网关精确缓存、语义缓存
+import hashlib, json, math
 
 
-@kb.tool()
-def search(query: str) -> str:
-    """检索知识库"""
-    return "YokeAgent 第 19 周学 MCP，共 5 节课" if "MCP" in query else "没有结果"
+def cached_prefix(prev: list[str], cur: list[str]) -> int:
+    # 前缀缓存按"从头开始完全相同的部分"命中；这里一个字符串段代表一段 token
+    n = 0
+    for a, b in zip(prev, cur):
+        if a != b:
+            break
+        n += len(a)
+    return n
 
 
-@calc.tool()
-def add(a: int, b: int) -> int:
-    """两数相加"""
-    return a + b
+SYSTEM, TOOLS = "S" * 3000, "T" * 1500           # 固定的系统提示和工具定义
+bad = lambda now, q: [f"现在时间 {now}", SYSTEM, TOOLS, q]  # 动态内容放最前面
+good = lambda now, q: [SYSTEM, TOOLS, f"现在时间 {now}", q]  # 稳定内容在前、动态在后
+for name, build in [("动态在前", bad), ("稳定在前", good)]:
+    hit = cached_prefix(build("10:00", "问题1"), build("10:01", "问题2"))
+    print(f"{name}: 第二次请求命中前缀 {hit} 字符")
 
 
-class McpHub:  # 管理多个 MCP 连接；工具名加 server 前缀，避免两个 Server 都有 search 时撞名
-    def __init__(self, servers: dict[str, MCPServer]) -> None:
-        self.servers, self.stack, self.routes = servers, AsyncExitStack(), {}
-
-    async def __aenter__(self) -> "McpHub":
-        for prefix, srv in self.servers.items():
-            self.routes[prefix] = await self.stack.enter_async_context(Client(srv))
-        return self
-
-    async def __aexit__(self, *exc: object) -> None:
-        await self.stack.aclose()
-
-    async def openai_tools(self) -> list[dict]:
-        out = []
-        for prefix, client in self.routes.items():
-            for t in (await client.list_tools()).tools:  # MCP inputSchema 就是 JSON Schema，直接当 parameters
-                out.append({"type": "function", "function": {
-                    "name": f"{prefix}__{t.name}", "description": t.description, "parameters": t.input_schema}})
-        return out
-
-    async def call(self, full_name: str, args: dict) -> str:
-        prefix, name = full_name.split("__", 1)
-        r = await self.routes[prefix].call_tool(name, args)
-        text = "\n".join(c.text for c in r.content if c.type == "text")
-        return f"[工具错误] {text}" if r.is_error else text
+def exact_key(req: dict) -> str | None:
+    if req.get("temperature", 1) > 0:  # 有随机性的请求不缓存
+        return None
+    canon = json.dumps(req, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "llm:exact:" + hashlib.sha256(canon.encode()).hexdigest()[:16]
 
 
-def fake_llm(messages: list[dict], tools: list[dict]) -> dict:  # 假模型：按工具结果条数走剧本
-    def call(i: int, name: str, args: dict) -> dict:
-        return {"tool_calls": [{"id": f"c{i}", "name": name, "arguments": json.dumps(args, ensure_ascii=False)}]}
-    script = [call(1, "kb__search", {"query": "MCP"}),
-              call(2, "calc__add", {"a": 5, "b": "两"}),  # 参数类型错，看错误怎么回传
-              call(3, "calc__add", {"a": 5, "b": 2}),
-              {"content": "MCP 一共 5 节课，加上 2 天项目和复盘，第 19 周共 7 天。"}]
-    return script[sum(m["role"] == "tool" for m in messages)]
+r1 = {"model": "small", "temperature": 0, "messages": [{"role": "user", "content": "你好"}]}
+r2 = {"messages": [{"role": "user", "content": "你好"}], "temperature": 0, "model": "small"}
+print("字段顺序不同 key 相同:", exact_key(r1) == exact_key(r2), "| temperature=0.7:", exact_key({**r1, "temperature": 0.7}))
 
 
-async def run_agent(question: str) -> None:
-    async with McpHub({"kb": kb, "calc": calc}) as hub:
-        tools = await hub.openai_tools()
-        print("可用工具:", [t["function"]["name"] for t in tools])
-        messages = [{"role": "user", "content": question}]
-        for step in range(1, 6):  # 步数上限，第 17 周讲过
-            reply = fake_llm(messages, tools)
-            if "content" in reply:
-                print(f"step {step} 最终回答: {reply['content']}")
-                return
-            messages.append({"role": "assistant", "tool_calls": reply["tool_calls"]})
-            for tc in reply["tool_calls"]:
-                result = await hub.call(tc["name"], json.loads(tc["arguments"]))
-                print(f"step {step} {tc['name']}({tc['arguments']}) -> {result.splitlines()[0][:80]}")
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+def embed(text: str, dim: int = 64) -> list[float]:
+    # 假 Embedding：字符二元组哈希到 64 维再归一化（真实项目调 embedding 模型）
+    v = [0.0] * dim
+    for i in range(len(text) - 1):
+        v[int(hashlib.md5(text[i:i + 2].encode()).hexdigest(), 16) % dim] += 1
+    norm = math.sqrt(sum(x * x for x in v)) or 1
+    return [x / norm for x in v]
 
 
-asyncio.run(run_agent("第 19 周一共几天？"))
+def cos(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+class SemanticCache:
+    def __init__(self, threshold: float):
+        self.threshold, self.items = threshold, []  # [(tenant, 向量, 原问题, 答案)]
+    def put(self, tenant: str, q: str, answer: str) -> None:
+        self.items.append((tenant, embed(q), q, answer))
+    def get(self, tenant: str, q: str) -> str:
+        qv = embed(q)
+        best = max(((cos(qv, v), oq, a) for t, v, oq, a in self.items if t == tenant), default=(0.0, "", ""))
+        tag = "命中" if best[0] >= self.threshold else "未命中"
+        return f"{tag} sim={best[0]:.2f} 最像「{best[1]}」"
+
+
+cache = SemanticCache(threshold=0.8)
+cache.put("acme", "退款多久能到账", "1～3 个工作日")
+cache.put("acme", "北京明天天气怎么样", "晴")
+for tenant, q in [("acme", "退款多久能到账呢"), ("acme", "上海明天天气怎么样"),
+                  ("acme", "多久能退款到账"), ("globex", "退款多久能到账")]:
+    print(f"{tenant} {q} -> {cache.get(tenant, q)}")

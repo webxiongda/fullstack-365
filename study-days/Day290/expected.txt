@@ -1,5 +1,7 @@
-Q1 先注册 /runs/{run_id} 时 GET /runs/latest -> 422 int_parsing
-   固定路径先注册 -> {'run_id': 'latest'}
-Q2 /me 依赖了两次 get_tenant -> {'tenant': 't1', 'quota': 100} 实际执行次数: 1
-Q3 max_steps=100 -> 422 [(['body', 'max_steps'], 'less_than_equal')]
-   合法请求 -> 201
+待签名串：amount=9900&app_key=app_1001&nonce=n-8f3a&order_id=A20260001&timestamp=1767225590
+签名前 16 位：641d93edfd58cf18
+① 正常请求：200 OK
+② 原样重放：401 重放请求
+③ 篡改金额：401 签名错误
+④ 10 分钟前的请求：401 请求已过期
+⑤ 伪造 AppKey：401 AppKey 不存在

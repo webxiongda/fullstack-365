@@ -1,20 +1,21 @@
-# Day 191 · 并发控制与公平调度
+# Day 191 · 魔术方法与鸭子类型
 
-> 第 28 周 · 并发与调度 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-06-22（周二） ｜ 类型：课程日
+> 第 28 周 · Python 进阶语法 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-06-29（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能实现按租户轮转的公平调度和每租户并发上限，用数据说明 FIFO 为什么会饿死小租户，并说清加权公平和"按成本公平"的做法
+**今天学完你要能做到**：理解 Python 数据模型：len、+、==、in、for 背后调用的是哪个魔术方法，会让自己的类支持这些语法，能讲清鸭子类型
 
-**为什么值得学**：多租户平台最怕一个大客户一次提交几百个任务，把所有 Worker 占满，其他客户全在排队；M28 第一条验收就是"一个租户提交 100 个任务不会饿死其他租户"
+**为什么值得学**：框架大量依赖魔术方法（Pydantic 的 __eq__、FastAPI 依赖的 __call__、SQLAlchemy 的运算符重载）；"__repr__ 和 __str__ 区别""__eq__ 和 __hash__ 的关系"是 Python 面试高频题
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 为什么全局 Semaphore 不够？
-2. 公平调度怎么做？
+1. __repr__ 和 __str__ 的区别？
+2. 为什么重写 __eq__ 后对象不能放进 set？
+3. 什么是鸭子类型？和 TS 结构类型的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,48 +23,65 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 并发上限 | 同一时刻最多跑多少个任务，可以有全局、每租户、每用户多层 |
-| 饥饿 Starvation | 某些任务一直轮不到执行，等待时间不受控制 |
-| 轮转 Round Robin | 每个租户一条子队列，轮流从每个租户取一个任务 |
-| 加权公平 | 付费高的租户每轮多取几个，比例按权重分配 |
-| 工作保持 Work-conserving | 有空闲资源时不让它闲着，允许某个租户临时超额使用 |
+| 魔术方法 dunder | 前后两个下划线的方法，如 __len__，由 Python 在特定语法时自动调用 |
+| 数据模型 | "什么语法调用什么魔术方法"的整套规则，官方文档叫 Data Model |
+| __repr__ / __str__ | repr 给开发者看（调试、日志），str 给用户看（print） |
+| NotImplemented | 运算方法的特殊返回值，意思是"我不会算，换对方试试"，不是异常 |
+| 鸭子类型 | 不看对象是什么类，只看它有没有需要的方法 |
+| 协议 protocol | 一组约定好的方法，如迭代协议 = __iter__ + __next__ |
+| ABC | 抽象基类，collections.abc 里有 Sized、Iterable 等，可以做 isinstance 判断 |
 
-**结论**：第 26 天的 Semaphore 只管"总共跑几个"，不管"给谁跑"。全局 FIFO 下，A 先提交 12 个、B 后提交 3 个，B 要等 A 全部跑完，平均 5.0 秒才完成；改成**按租户轮转**后，B 平均 1.7 秒就完成了，A 的总完成时间只从 4 秒变成 5 秒。公平调度的本质是：**先在租户之间分配，再在租户内部排队**。
+**结论**：Python 的语法是"翻译"成方法调用的：`len(x)` 就是 `x.__len__()`，`a + b` 就是 `a.__add__(b)`。给自己的类实现这些方法，它就能像内置类型一样用。Python 在**运行时**只看方法存不存在，这就是鸭子类型。
 
-**1. 今天代码的三组数据**
+#### 1. 语法和魔术方法对照表
 
-| 策略 | A 最后完成 | B 的完成时间 | 说明 |
-| --- | --- | --- | --- |
-| 全局 FIFO | 4s | [5, 5, 5]，平均 5.0s | B 被饿着，等 A 的 12 个全跑完 |
-| 轮转，每租户上限 99 | 5s | [1, 2, 2]，平均 1.7s | B 一提交就能分到 Worker |
-| 轮转，每租户上限 2 | 7s | [1, 2, 2]，平均 1.7s | B 跑完后只剩 A，但 A 最多占 2 个 Worker，第 3 个 Worker 闲着 |
-
-第三行说明了一个取舍：**硬性的每租户上限会浪费资源**。改进做法是"工作保持"：有其他租户排队时严格按上限，没人排队时允许超额借用，有人来了再让出来（新任务不再分给超额租户，已经在跑的跑完为止）。
-
-**2. 代码怎么实现的**
-
-- 每个租户一个 `deque`，放在 `OrderedDict` 里，取完一个就 `move_to_end`，下次轮到下一个租户；
-- 取任务时跳过"已经达到每租户上限"的租户；
-- 没有可取的任务时，Worker 在 `asyncio.Condition` 上等待；任务完成时 `notify_all` 唤醒，因为名额空出来了。这和 JS 里"等一个事件再继续"的写法类似。
-
-**3. 公平按什么算**
-
-| 维度 | 问题 | 做法 |
+| 你写的 | Python 调用的 | JS 里的近似 |
 | --- | --- | --- |
-| 按任务个数 | A 的任务都很大（每个 10 万 token），B 的很小，个数公平不等于资源公平 | 按**成本**记账：每个租户累计消耗（token 或执行秒数），下一个给累计消耗最少的租户（类似 Deficit Round Robin） |
-| 按付费等级 | 企业版和免费版应该不一样 | 加权：企业版权重 4，免费版权重 1，每轮按权重取 |
-| 多层 | 一个租户里也有一个用户狂提交 | 全局 → 租户 → 用户 → 单个 Run 内的工具并发，每层都有上限 |
+| `repr(x)`、调试器、列表里显示 | `__repr__` | console.log 显示的结构 |
+| `str(x)`、`print(x)`、f-string | `__str__`（没写就用 __repr__） | `toString()` |
+| `a == b` | `__eq__` | 无，=== 不能重载 |
+| `a < b`、`sorted()` | `__lt__` | sort 的比较函数 |
+| `a + b` | `__add__`，失败再试 `b.__radd__` | 无运算符重载 |
+| `len(x)` | `__len__` | `.length` |
+| `x[k]`、`x[k] = v` | `__getitem__` / `__setitem__` | Proxy 的 get / set |
+| `k in x` | `__contains__` | `has()` |
+| `for i in x` | `__iter__`（明天细讲） | `[Symbol.iterator]` |
+| `if x:` | `__bool__`，没有就看 `__len__` 是否为 0 | 无，对象永远是真 |
+| `x(...)` | `__call__` | 函数本身 |
+| `with x:` | `__enter__` / `__exit__`（第 194 天） | using + Symbol.dispose |
+| `hash(x)`、当 dict 键、放进 set | `__hash__` | 无 |
 
-**4. 分布式下怎么做**：Worker 在多台机器上时，轮转状态要放到共享存储里。
+#### 2. __repr__ 和 __str__
 
-- **Redis**：每个租户一个 list `q:{tenant}`；再维护一个"活跃租户"list，`LMOVE tenants tenants LEFT RIGHT` 原子地把队首租户挪到队尾并返回它，就完成了一次轮转；每租户并发计数用 `INCR / DECR`（配合过期时间防止 Worker 崩溃后计数泄漏）。
-- **PostgreSQL**：用窗口函数给每个租户的任务编号 `row_number() OVER (PARTITION BY tenant_id ORDER BY created_at)`，按编号从小到大领取，相当于每个租户的第 1 个任务排在所有人的第 2 个任务前面。
+- repr 的目标是**无歧义**，最好能看出怎么重建这个对象：`Tokens(200)`。str 的目标是**好读**：`200 tokens`。
+- 只写一个时写 `__repr__`：print 找不到 __str__ 会退回用 repr；但 list、dict 里的元素**永远用 repr 显示**，所以 `print([a, b])` 看到的是 `[Tokens(120), Tokens(80)]`。
+- 日志里推荐用 `f"{obj!r}"` 打 repr，能区分字符串 `'1'` 和数字 `1`。
 
-**5. 前端类比**：React 的调度器给更新分优先级，用户输入不会被一个长列表渲染饿死；浏览器的 HTTP/2 多路复用让一个连接上的多个请求交替传输，大文件下载不会卡住小接口。都是"别让一个大活霸占资源"。
+#### 3. __eq__ 和 __hash__ 的约定（必考）
 
-**在 YokeAgent 里**：每个 Run 带 `tenant_id`；调度器先按租户轮转（带权重），再在租户内按优先级（第 193 天）取；每租户并发上限写在租户配置里（第 33 周的多租户配置），有空闲时允许借用。
+- 规则：**相等的对象哈希值必须相同**。否则 dict / set 会出现"明明相等却找不到"的情况。
+- 因此只要你重写了 `__eq__` 而没写 `__hash__`，Python 会把 `__hash__` 设成 None，这个类就不能放进 set、不能当 dict 键（报 `unhashable type`）。这也是昨天 dataclass 默认不可哈希的原因。
+- 要可哈希就用参与比较的、**不会变**的字段算哈希：`return hash((self.a, self.b))`。可变对象不应该可哈希，因为改了字段哈希就变了，在 dict 里就"丢了"。
 
-**面试这样答：**全局信号量只能限制总并发，不保证公平，FIFO 下大租户一次提交上百个任务会饿死小租户。我的做法是每个租户一条子队列，调度器按租户轮转取任务，并给每个租户设并发上限；为了不浪费资源，没有其他租户排队时允许超额借用。公平的维度最好按成本而不是个数，按租户累计 token 或执行时间，优先给消耗少的；付费等级用权重区分。分布式下用 Redis 的 LMOVE 做租户轮转、INCR 做并发计数，或者用 PostgreSQL 窗口函数按租户内序号领取。
+#### 4. 运算符重载与 NotImplemented
+
+- `a + b` 的流程：先调 `a.__add__(b)`；如果返回 `NotImplemented`，再调 `b.__radd__(a)`；两边都不支持才抛 TypeError。
+- 所以类型不对时要 `return NotImplemented`，而不是 raise，给对方一个机会。
+- 经典坑：`sum([Tokens(1), Tokens(2)])` 会报错，因为 sum 从整数 0 开始加，`0 + Tokens` 两边都不支持。解决：`sum(items, Tokens(0))` 指定起始值，或者实现 `__radd__`。
+- `functools.total_ordering`：写 __eq__ 和 __lt__，自动补齐  >=。
+
+#### 5. 鸭子类型 vs TS 结构类型
+
+- "走起来像鸭子、叫起来像鸭子，就是鸭子"。`len()` 不关心你是 list 还是自定义类，有 `__len__` 就行。
+- TS 的结构类型是**编译期**按形状检查；Python 的鸭子类型是**运行时**才发现方法不存在（AttributeError）。想要编译期检查，第 29 周用 `typing.Protocol`，它就是 Python 版的 TS interface。
+- `collections.abc` 里的 ABC 能识别鸭子类型：只要类实现了 __len__，`isinstance(obj, Sized)` 就是 True，不需要继承。
+- Python 风格偏 **EAFP**（先做，出错再处理）：直接调用，用 try/except 接 AttributeError / KeyError，而不是先层层 if 判断。
+
+#### 在 YokeAgent 里用在哪
+
+工具注册表实现 `__getitem__` / `__contains__` / `__len__` / `__iter__`，用起来和 dict 一样，但内部可以加权限检查和日志；token 用量对象实现 `__add__`，多步运行的用量直接相加；Run 的 `__repr__` 只显示 id 和状态，避免日志里打出整段对话。
+
+**面试这样答：**Python 的语法会映射到魔术方法，比如 len 调 __len__、加号调 __add__、in 调 __contains__，实现这些方法就能让自定义类像内置类型一样使用，这叫数据模型。repr 面向开发者要求无歧义，str 面向用户，容器里显示的是 repr。重写 __eq__ 必须同时考虑 __hash__，相等的对象哈希必须相同，否则不可哈希。Python 是鸭子类型，运行时只看有没有方法，需要静态检查时用 Protocol。
 
 ## 代码：一行一行敲
 
@@ -73,7 +91,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day191_fair_scheduler.py` | **你的练习文件**，从空行开始自己敲 |
+| `day09_dunder.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -84,242 +102,314 @@ node study-days/day.js 191 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day191_fair_scheduler.py
+python day09_dunder.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 7 | `class FakeTimeLoop` |
-| 9 | `def __init__()` |
-| 12 | `def select()` |
-| 17 | `def time()` |
-| 20 | `class FairQueue` |
-| 22 | `def __init__()` |
-| 29 | `def put()` |
-| 33 | `def _pick()` |
-| 42 | `def get()` |
-| 49 | `def done()` |
-| 55 | `def simulate()` |
-| 62 | `def worker()` |
+| 7 | `class Tokens` |
+| 10 | `def __init__()` |
+| 13 | `def __repr__()` |
+| 16 | `def __str__()` |
+| 19 | `def __add__()` |
+| 24 | `def __eq__()` |
+| 27 | `def __lt__()` |
+| 30 | `def __hash__()` |
+| 34 | `class ToolRegistry` |
+| 37 | `def __init__()` |
+| 40 | `def __setitem__()` |
+| 43 | `def __getitem__()` |
+| 46 | `def __len__()` |
+| 49 | `def __contains__()` |
 
-### 分段参考（共 11 段，建议每段敲完保存一次）
+### 分段参考（共 21 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～4 行
+#### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 公平调度：大租户一次提交 12 个任务，小租户 3 个。FIFO 会让小租户干等，按租户轮转 + 每租户并发上限就不会
-import asyncio
-import selectors
-from collections import OrderedDict, deque
+# 第 9 天：魔术方法与鸭子类型
+from collections.abc import Callable, Iterator
+from functools import total_ordering
 ```
 
-#### 第 2 段 · 原文件第 7～17 行
+#### 第 2 段 · 原文件第 6～8 行
 
 ```python
-class FakeTimeLoop(asyncio.SelectorEventLoop):
-    """假时钟：没事可做时直接把时间拨到下一个定时器，顺序完全确定"""
+@total_ordering  # 只写 __eq__ 和 __lt__，自动补齐 <= > >=
+class Tokens:
+    """token 用量：支持 + 比较 和 打印"""
+```
+
+#### 第 3 段 · 原文件第 10～11 行
+
+```python
+    def __init__(self, n: int) -> None:
+        self.n = n
+```
+
+#### 第 4 段 · 原文件第 13～14 行
+
+```python
+    def __repr__(self) -> str:  # 给开发者看（调试、列表里显示）
+        return f"Tokens({self.n})"
+```
+
+#### 第 5 段 · 原文件第 16～17 行
+
+```python
+    def __str__(self) -> str:  # 给用户看（print / f-string）
+        return f"{self.n} tokens"
+```
+
+#### 第 6 段 · 原文件第 19～22 行
+
+```python
+    def __add__(self, other: object) -> "Tokens":
+        if not isinstance(other, Tokens):
+            return NotImplemented  # 告诉 Python：我不会处理，别报错，试试对方
+        return Tokens(self.n + other.n)
+```
+
+#### 第 7 段 · 原文件第 24～25 行
+
+```python
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Tokens) and self.n == other.n
+```
+
+#### 第 8 段 · 原文件第 27～28 行
+
+```python
+    def __lt__(self, other: "Tokens") -> bool:
+        return self.n < other.n
+```
+
+#### 第 9 段 · 原文件第 30～31 行
+
+```python
+    def __hash__(self) -> int:  # 重写 __eq__ 后要自己给 __hash__，否则不能放进 set
+        return hash(self.n)
+```
+
+#### 第 10 段 · 原文件第 34～35 行
+
+```python
+class ToolRegistry:
+    """像 dict 一样用的工具注册表：len、in、[]、for 都支持"""
+```
+
+#### 第 11 段 · 原文件第 37～38 行
+
+```python
     def __init__(self) -> None:
-        self.now, sel = 0.0, selectors.DefaultSelector()
-        real = sel.select
-        def select(timeout=None):
-            self.now += timeout or 0
-            return real(0)
-        sel.select = select
-        super().__init__(sel)
-    def time(self) -> float: return self.now
+        self._tools: dict[str, Callable[[str], str]] = {}
 ```
 
-#### 第 3 段 · 原文件第 20～27 行
+#### 第 12 段 · 原文件第 40～41 行
 
 ```python
-class FairQueue:
-    """每个租户一条子队列，轮流取；fair=False 时退化成一条全局 FIFO"""
-    def __init__(self, fair: bool, per_tenant_limit: int) -> None:
-        self.fair, self.limit = fair, per_tenant_limit
-        self.queues: OrderedDict[str, deque[str]] = OrderedDict()
-        self.fifo: deque[tuple[str, str]] = deque()
-        self.running: dict[str, int] = {}             # 每个租户正在跑几个
-        self.cond = asyncio.Condition()
+    def __setitem__(self, name: str, fn: Callable[[str], str]) -> None:
+        self._tools[name] = fn
 ```
 
-#### 第 4 段 · 原文件第 29～31 行
+#### 第 13 段 · 原文件第 43～44 行
 
 ```python
-    def put(self, tenant: str, job: str) -> None:   # 同一个线程里同步调用，不需要加锁
-        self.queues.setdefault(tenant, deque()).append(job)
-        self.fifo.append((tenant, job))
+    def __getitem__(self, name: str) -> Callable[[str], str]:
+        return self._tools[name]
 ```
 
-#### 第 5 段 · 原文件第 33～40 行
+#### 第 14 段 · 原文件第 46～47 行
 
 ```python
-    def _pick(self) -> tuple[str, str] | None:
-        if not self.fair:
-            return self.fifo.popleft() if self.fifo else None
-        for tenant in list(self.queues):            # 按轮转顺序找第一个"有活且没超并发上限"的租户
-            if self.queues[tenant] and self.running.get(tenant, 0) < self.limit:
-                self.queues.move_to_end(tenant)     # 取完挪到队尾，下次轮到别人
-                return tenant, self.queues[tenant].popleft()
-        return None
+    def __len__(self) -> int:
+        return len(self._tools)
 ```
 
-#### 第 6 段 · 原文件第 42～47 行
+#### 第 15 段 · 原文件第 49～50 行
 
 ```python
-    async def get(self) -> tuple[str, str]:
-        async with self.cond:
-            while (item := self._pick()) is None:
-                await self.cond.wait()                  # 没有可取的任务就睡，等 done() 唤醒
-            self.running[item[0]] = self.running.get(item[0], 0) + 1
-            return item
+    def __contains__(self, name: str) -> bool:
+        return name in self._tools
 ```
 
-#### 第 7 段 · 原文件第 49～52 行
+#### 第 16 段 · 原文件第 52～53 行
 
 ```python
-    async def done(self, tenant: str) -> None:
-        async with self.cond:
-            self.running[tenant] -= 1
-            self.cond.notify_all()                  # 名额空出来了，唤醒等待的 Worker
+    def __iter__(self) -> Iterator[str]:
+        return iter(sorted(self._tools))
 ```
 
-#### 第 8 段 · 原文件第 55～60 行
+#### 第 17 段 · 原文件第 55～56 行
 
 ```python
-async def simulate(fair: bool, limit: int) -> None:
-    loop, q = asyncio.get_running_loop(), FairQueue(fair, per_tenant_limit=limit)
-    finish: dict[str, list[float]] = {}
-    for tenant, n in [("tenant-A", 12), ("tenant-B", 3)]:   # A 先一口气提交 12 个，B 后提交 3 个
-        for i in range(n):
-            q.put(tenant, f"{tenant[-1]}{i}")
+    def __call__(self, name: str, arg: str) -> str:  # 实例可以像函数一样调用
+        return self[name](arg)
 ```
 
-#### 第 9 段 · 原文件第 62～67 行
+#### 第 18 段 · 原文件第 59～65 行
 
 ```python
-    async def worker() -> None:
-        while True:
-            tenant, job = await q.get()
-            await asyncio.sleep(1)                  # 每个任务 1 秒
-            finish.setdefault(tenant, []).append(loop.time())
-            await q.done(tenant)
+a, b = Tokens(120), Tokens(80)
+print(a + b, repr(a + b), [a, b])
+print(a > b, a == Tokens(120), sorted([a, b]), len({a, Tokens(120)}))
+try:
+    a + 5
+except TypeError as e:
+    print("TypeError:", e)
 ```
 
-#### 第 10 段 · 原文件第 69～76 行
+#### 第 19 段 · 原文件第 67～71 行
 
 ```python
-    workers = [asyncio.create_task(worker()) for _ in range(3)]  # 全局并发上限 = 3 个 Worker
-    while sum(map(len, finish.values())) < 15:
-        await asyncio.sleep(0.5)
-    for w in workers:
-        w.cancel()
-    a, b = finish["tenant-A"], finish["tenant-B"]
-    name = f"轮转，每租户上限 {limit}" if fair else "全局 FIFO"
-    print(f"{name}: A 最后完成 {max(a):.0f}s | B 完成于 {b} 平均 {sum(b) / 3:.1f}s")
+reg = ToolRegistry()
+reg["upper"] = str.upper
+reg["echo"] = lambda s: s
+print(len(reg), "upper" in reg, list(reg), reg("upper", "hi"))
+print(bool(ToolRegistry()))  # 没写 __bool__ 时看 __len__，为 0 就是假
 ```
 
-#### 第 11 段 · 原文件第 79～80 行
+#### 第 20 段 · 原文件第 74～77 行
 
 ```python
-for fair, limit in [(False, 99), (True, 99), (True, 2)]:
-    asyncio.run(simulate(fair, limit), loop_factory=FakeTimeLoop)
+# 鸭子类型：不看类型，只看有没有这个方法
+class FakeFile:
+    def __len__(self) -> int:
+        return 42
+```
+
+#### 第 21 段 · 原文件第 80 行
+
+```python
+print(len(FakeFile()), len("abc"), len([1, 2]))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-全局 FIFO: A 最后完成 4s | B 完成于 [5.0, 5.0, 5.0] 平均 5.0s
-轮转，每租户上限 99: A 最后完成 5s | B 完成于 [1.0, 2.0, 2.0] 平均 1.7s
-轮转，每租户上限 2: A 最后完成 7s | B 完成于 [1.0, 2.0, 2.0] 平均 1.7s
+200 tokens Tokens(200) [Tokens(120), Tokens(80)]
+True True [Tokens(80), Tokens(120)] 1
+TypeError: unsupported operand type(s) for +: 'Tokens' and 'int'
+2 True ['echo', 'upper'] HI
+False
+42 3 2
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，全局 FIFO 时 B 的平均完成时间？
+```python
+class T:
+    def __eq__(self, other):
+        return True
 
-- A. 1.7s
-- B. 5.0s
-- C. 4.0s
+print({T()})
+```
+
+- A. {&lt;T object&gt;}
+- B. TypeError: unhashable type: 'T'
+- C. set()
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。A 的 12 个任务先占满 3 个 Worker 跑 4 轮，B 的 3 个在第 5 秒才一起完成。
+**正确答案：B**。只重写 __eq__ 时 __hash__ 被设为 None，对象不可哈希。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 轮转 + 每租户上限 2 时，A 最后完成为什么从 5s 变成 7s？
+```python
+class K:
+    def __init__(self, n): self.n = n
+    def __repr__(self): return f"K({self.n})"
+    def __str__(self): return f"{self.n}k"
 
-- A. B 的任务变慢了
-- B. B 跑完后只剩 A，A 最多占 2 个 Worker，第 3 个 Worker 空闲
-- C. 轮转算法本身有开销
+print([K(1)], K(1))
+```
+
+- A. [1k] 1k
+- B. [K(1)] 1k
+- C. [K(1)] K(1)
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。硬上限在没人竞争时也生效，浪费了资源；改进是工作保持，没人排队时允许借用。
+**正确答案：B**。容器里的元素用 repr 显示，单独 print 用 str。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-A 的任务每个消耗 10 万 token，B 的每个 1 千 token，按"任务个数"轮转会怎样？
+```python
+K 实现了 __add__（类型不对时返回 NotImplemented），没有 __radd__。
+print(sum([K(1), K(2)]))
+```
 
-- A. 完全公平
-- B. 个数相同但 A 实际占用的资源多得多，应该按成本记账
-- C. B 会被饿死
+- A. 3k
+- B. TypeError: unsupported operand type(s) for +: 'int' and 'K'
+- C. K(3)
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。个数公平不等于资源公平，按累计 token 或执行时间分配更合理（类似 Deficit Round Robin）。
+**正确答案：B**。sum 从 0 开始，0 + K(1) 两边都不支持。写 sum(items, K(0)) 或实现 __radd__。
 
 </details>
 
-### 4. 先作答
+### 4. 看代码，猜输出
 
-Redis 里用哪个命令一步完成"取出队首租户并挪到队尾"？
+```python
+class L:
+    def __len__(self):
+        return 0
 
-- A. LPOP
-- B. LMOVE tenants tenants LEFT RIGHT
-- C. SADD
+print(bool(L()))
+```
+
+- A. True
+- B. False
+- C. TypeError
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。LMOVE 对同一个 list 操作就是原子轮转，返回被挪动的那个租户。
+**正确答案：B**。没有 __bool__ 时看 __len__，长度为 0 就是假。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 为什么全局 Semaphore 不够？</summary>
+<details><summary>1. __repr__ 和 __str__ 的区别？</summary>
 
-它只限制总并发，不管分给谁；FIFO 下大租户一次提交很多任务，小租户要等它全部跑完，出现饥饿。
+repr 给开发者看、要求无歧义，容器和调试器用它；str 给用户看，print 用它，没写 str 时退回 repr。
 
 </details>
 
-<details><summary>2. 公平调度怎么做？</summary>
+<details><summary>2. 为什么重写 __eq__ 后对象不能放进 set？</summary>
 
-每个租户一条子队列，按租户轮转（可加权），每租户设并发上限；没人竞争时允许借用；公平最好按 token 或执行时间等成本计算。
+相等的对象哈希必须相同，只改 eq 不改 hash 会破坏约定，所以 Python 把 __hash__ 设为 None；要可哈希就用不可变字段实现 __hash__。
+
+</details>
+
+<details><summary>3. 什么是鸭子类型？和 TS 结构类型的区别？</summary>
+
+只看对象有没有需要的方法，不看类型；Python 在运行时检查，TS 在编译期按形状检查，Python 的静态版本是 Protocol。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 给租户加权重 `{"tenant-A": 1, "tenant-B": 2}`，每轮从 B 取 2 个、从 A 取 1 个，打印 B 的完成时间；② 实现"工作保持"：只有当其他租户有排队任务时，才对 A 执行每租户上限 2，否则不限。验证上限 2 时 A 的最后完成时间回到 5s。交付：代码 + 输出。
+写 `messages_box.py`：实现 `MessageList` 类，内部用 list 存消息 dict。① 支持 `len()`、`box[i]`、`"user" in box`（判断有没有该角色的消息）、`for m in box`；② `__repr__` 只显示条数和最后一条的角色；③ 实现 `__add__` 把两个 MessageList 合并成新对象，类型不对返回 NotImplemented；④ 空列表在 `if box:` 里为假。每个功能写一行 assert 验证。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了多租户公平调度，写了全局 FIFO 和按租户轮转的对比（粘贴代码和输出）。请你扮演多租户 SaaS 平台的架构师问我：为什么 FIFO 会饿死小租户、每租户上限的副作用、按个数公平和按成本公平的区别、分布式下怎么实现轮转、Worker 崩溃后并发计数怎么不泄漏。每次一个问题，等我回答后再追问，不要直接告诉我答案。
+我今天学了 Python 的魔术方法和鸭子类型。请你出 4 道题：先给一段使用自定义类的代码（涉及 repr/str、eq/hash、NotImplemented、bool/len），让我预测输出或报错，一次一题。我答完你点评，答错时提示我该去看哪个魔术方法，不要直接给答案。最后让我解释"为什么 Python 需要 Protocol"，并和 TS interface 对比。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 191 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

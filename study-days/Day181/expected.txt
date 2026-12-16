@@ -1,8 +1,0 @@
-1 创建: {'id': 1, 'name': '售后助手', 'tools': ['query_order', 'refund']}
-2 乱填工具: 422
-3 运行: {'id': 1, 'status': 'waiting_approval'}
-4 查询: {'id': 1, 'status': 'waiting_approval', 'steps': ['query_order']}
-5 审批: {'id': 1, 'status': 'succeeded'}
-6 重复审批: 409
-7 最终: {'id': 1, 'status': 'succeeded', 'steps': ['query_order', 'refund']}
-8 不存在的 Agent: 404

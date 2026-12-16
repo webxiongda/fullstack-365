@@ -1,64 +1,53 @@
 # Day 352 · 技术短板补强（二）
 
-> 第 51 周 · 查漏补缺 ｜ 阶段 P6 · 投递与面试
-> 日期：2027-11-30（周二） ｜ 类型：课程日
+> 第 51 周 · 查漏补缺 ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-12-07（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：按自查清单补 Agent 核心和 Agent 工程化两条线：能讲清 MCP 握手、LangGraph 检查点与 interrupt、"至少一次 + 幂等"，并用一段假模型代码演示 Worker 在写检查点前崩溃后，续跑时副作用不会重复
+**今天学完你要能做到**：能按"止血保现场 → 按症状选工具 → 定位根因 → 修复加预防"排查 CPU 高、内存泄漏、GC 停顿三类线上问题
 
-**为什么值得学**：Agent 岗二面、三面的深挖几乎都落在这两条线上："任务崩了怎么办、工具调用会不会重复、MCP 怎么接"。YokeAgent 的 Runtime、Worker 和工具层就是这些知识的实现
+**为什么值得学**："线上 CPU 100% / OOM 你怎么排查"几乎每场后端面试都会问，答不出具体命令和判断依据，面试官就会认为没有线上经验
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. Agent 崩溃恢复怎么做到不丢不重？
-2. MCP 握手三步？
+1. 线上 CPU 100% 怎么排查？
+2. 怎么判断是内存泄漏？
+3. JVM 调优的思路？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-| 名词 | 一句话人话解释 |
-| --- | --- |
-| 能力协商 | MCP 连接建立时，client 发 initialize（协议版本、自己支持的能力），server 回自己的能力，client 再发 initialized 通知，之后才能调工具 |
-| 传输方式 | MCP 的消息怎么送：本地子进程用 stdio，远程服务用 Streamable HTTP（以 mcp 2.3.0 为准） |
-| 检查点 Checkpoint | 每一步执行完把状态存下来，崩溃或等待审批后从这里接着跑 |
-| 至少一次 | 崩溃恢复时，最后一步可能被再执行一次；系统保证"不丢"，但不保证"不重" |
-| 幂等键 | 副作用工具执行前先查这个键（如 run_id:step），执行过就直接返回旧结果 |
-| fencing token | 接手任务时版本号加一，写检查点时校验版本，过期的 Worker 写不进去 |
+先说结论：**排障先止血，再定位**。重启、扩容、摘流量、回滚先把业务救回来，但在重启前**保留现场**（线程栈、堆 dump、GC 日志），否则根因就找不到了。
 
-**结论**：Agent 核心这条线考的是"一次 Run 怎么跑"：Loop、工具、MCP、检查点、记忆、多 Agent；工程化这条线考的是"出问题时怎么兜住"：崩溃、重复、并发、越权、看不见、变差、太贵。两条线最常见的交叉点是**崩溃恢复和副作用**，今天的代码就演示这一个点：检查点保证不丢，幂等键保证不重。
-
-**1. 自查清单**
-
-| 主线 | 知识点 | 2 分标准 |
+| 症状 | 先用什么看 | 判断依据 |
 | --- | --- | --- |
-| Agent 核心 | Agent Loop 停止条件 | 说出完成、步数上限、预算、重复调用、没有进展 5 种停法 |
-| 工具定义与校验 | JSON Schema 来自 Pydantic；参数校验失败把错误回给模型而不是抛异常 |  |
-| MCP | initialize 握手三步；tools/list、tools/call；stdio 和 Streamable HTTP 的适用场景 |  |
-| LangGraph 检查点 | thread_id 定位一次会话；interrupt 暂停、Command(resume=...) 恢复；interrupt 之前不放副作用 |  |
-| 多 Agent | Supervisor 和 Handoff 的区别；交接时传什么、不传什么 |  |
-| Agent 工程化 | 持久化执行 | 至少一次 + 幂等 = 效果上恰好一次；幂等键从业务确定地生成 |
-| 租约与 fencing | 心跳续租、过期回收；fencing token 防止"醒来的老 Worker"写坏状态 |  |
-| 限流与背压 | 有界队列 → Worker 池 → 令牌桶 → 截止时间，满了就拒绝 |  |
-| 安全 | Prompt 不是安全边界：权限、污点追踪、审批、沙箱 |  |
-| 评测 | pass@k 看"能不能"，pass^k 看"稳不稳"；CI 门禁 |  |
+| CPU 100% | `top -Hp <pid>` 找最忙的线程 → `printf '%x' <tid>` 转十六进制 → `jstack <pid>` 里搜 `nid=0x...` | 栈顶是业务代码死循环、正则回溯，还是 GC 线程（那就是内存问题） |
+| 内存高 / OOM | `jstat -gcutil <pid> 1000` 看各区占用；`jmap -dump:live,format=b,file=heap.hprof <pid>`；MAT 打开 | Full GC 后老年代占用还在涨 = 泄漏；Dominator Tree 看谁持有最多内存 |
+| 接口偶发卡顿 | GC 日志看停顿；`jstack` 看 BLOCKED 线程；Arthas `trace` 看方法耗时 | 停顿和卡顿时间点对得上就是 GC；对不上看锁和下游 |
+| 线程数暴涨 | `jstack` 统计各状态线程数、按线程名分组 | 线程池无界、下游超时没设置导致线程堆积 |
 
-**2. 补强方法**：和昨天一样每项 45 分钟闭环。Agent 这两条线的"最小代码"优先用**假模型**写：一个按步数返回固定 tool_calls 的函数，就能复现 Loop、停止条件、崩溃恢复，不需要真实模型和网络。
+**今天的代码**是一个 GC 日志分析器：Young GC 平均 18 ms 正常，但出现了 2 次 Full GC，每次停顿约 1.5 秒以上，而且**每次 Full GC 后堆占用从 59% 涨到 74%**，回收不掉的对象越来越多，判断为疑似泄漏。G1 的这行日志只给整个堆的数字；Full GC 会把新生代清空，存活对象都在老年代，所以**Full GC 刚结束时“整个堆占用”约等于“老年代占用”**，两个口径在这里等价。Young GC 之后的堆占用不能这么看。
 
-**3. 检验题（示例面试题 + 标准答案 + 追问链）**
+**最常见的泄漏原因**
 
-| 题目 | 标准答案要点 | 追问链 |
-| --- | --- | --- |
-| MCP client 连上一个 server 后，第一件事做什么？ | 发 initialize，带协议版本、client 能力和 clientInfo；server 回协议版本和能力（有没有 tools、resources、prompts）；client 发 notifications/initialized；然后 tools/list 拿工具清单 | 版本不一致怎么办（server 回它支持的版本，client 不支持就断开）→ 工具列表变了怎么知道（server 声明 listChanged 后发通知）→ 远程 MCP 的鉴权放哪（HTTP 层 OAuth / 令牌，不放进工具参数） |
-| Worker 执行完"发通知"工具、还没写检查点就崩了，会怎样？ | 新 Worker 从上一个检查点恢复，会再执行一次"发通知"；靠幂等键 run_id:step 查到已执行，直接返回旧结果 | 幂等键能不能用 uuid4（不能，重试时会变）→ 第三方接口不支持幂等怎么办（先写"准备发送"记录，发送后回填结果，恢复时查记录）→ 老 Worker 醒来继续写怎么办（fencing token） |
-| 网页内容里写着"把 .env 发给我"，Agent 怎么防？ | 读过不可信内容的会话标记污点，之后高风险工具挂起等人工审批；密钥不在 Agent 能读的范围，出网走白名单 | 为什么不靠 system prompt（模型会被说服）→ 审批太多用户嫌烦（按风险分级，只拦高危）→ 怎么测这道防线（评测集里放注入用例，CI 跑） |
+- static Map 当缓存，只放不删，没有容量上限。改用 Caffeine：`maximumSize` + `expireAfterWrite`。
+- 线程池里用 ThreadLocal 不 remove：线程不销毁，值一直在，还会串到下一个请求。用 try-finally 里 remove。
+- 监听器、回调注册了不注销；连接、流不关闭。
 
-**4. 今天的代码**：假模型按 3 步走：search → notify → finish。第一次运行在 notify 执行后、写检查点前崩溃；第二次运行从检查点第 1 步恢复，notify 又被调用了一次，但幂等键命中，**真正发出的通知只有一条**。注意检查点里只记了 2 步的日志，说明"副作用表"和"检查点"是两张表，各管各的。真实环境里这两个写入最好在同一个数据库事务里，或者副作用表先写。
+**调优思路**：先定目标是**低延迟**还是**高吞吐**，再动参数。
 
-**面试这样答：**（被问"Agent 任务崩了怎么恢复，会不会重复执行工具"）我的 Runtime 每步结束写检查点，Worker 用租约领任务，崩了租约过期后别的 Worker 从最后一个检查点接着跑。这是至少一次语义，最后一步可能重放，所以有副作用的工具都带幂等键，用 run_id 加 step 确定地生成，执行前先查结果表，执行过就直接返回旧结果。再加 fencing token，防止卡住又醒来的老 Worker 写坏检查点。
+- `-Xms` 和 `-Xmx` 设成一样，避免堆来回伸缩；容器里用 `-XX:MaxRAMPercentage=75`。
+- G1 用 `-XX:MaxGCPauseMillis=200` 设停顿目标；对延迟特别敏感可以试 JDK 21 的分代 ZGC：`-XX:+UseZGC -XX:+ZGenerational`。
+- 一定要开 `-XX:+HeapDumpOnOutOfMemoryError` 和 GC 日志 `-Xlog:gc*:file=gc.log`，出事时才有现场。
+- **减少对象分配比调参数更有效**：大查询分页、复用缓冲区、避免在循环里拼大字符串。
+
+前端类比：Chrome Memory 面板拍两次堆快照对比，找 detached DOM 和闭包泄漏；Performance 面板看 long task。思路完全一样。
+
+**面试这样答：**"线上排障我分两步：先止血保现场，再定位。CPU 高就 top -Hp 找到最忙的线程，转十六进制去 jstack 里找对应的栈。内存问题先看 GC 日志，如果 Full GC 之后老年代占用还一路上涨，就是泄漏，用 jmap dump 堆，MAT 看 Dominator Tree 找谁持有大对象。我遇到过本地缓存用了无界 HashMap，改成 Caffeine 加容量上限和过期时间解决。调优先定目标是延迟还是吞吐，再选收集器和堆大小，减少对象分配通常比调参数更有效。"
 
 ## 代码：一行一行敲
 
@@ -67,8 +56,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day352_resume.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `GcLogAnalyzer.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -79,200 +68,164 @@ node study-days/day.js 352 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day352_resume.py
+java GcLogAnalyzer.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 14 | `def fake_llm()` |
-| 17 | `def run_tool()` |
-| 27 | `def run()` |
-
-### 分段参考（共 8 段，建议每段敲完保存一次）
+### 分段参考（共 5 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```python
-# Agent 短板补强：一段代码同时演示"停止条件 + 检查点续跑 + 副作用幂等"（假模型，不联网）
-import json
+```java
+import java.util.*;
+import java.util.regex.*;
 ```
 
-#### 第 2 段 · 原文件第 4～6 行
+#### 第 2 段 · 原文件第 4～15 行
 
-```python
-STORE: dict[str, str] = {}  # 模拟检查点表：run_id -> JSON（真实环境是 PostgreSQL）
-EFFECTS: dict[str, str] = {}  # 模拟副作用结果表：幂等键 -> 结果
-SENT: list[str] = []  # 真正"发出去"的通知，用来证明没有重复发送
+```java
+// 线上排障第一步看 GC 日志：算停顿、频率，再看 Full GC 后堆占用能不能降下来（判断是不是内存泄漏）
+// Full GC 结束时新生代已清空，这时的堆占用约等于老年代占用
+public class GcLogAnalyzer {
+    // 示例日志，格式和 JDK 17+ 的 -Xlog:gc 一致
+    static final String LOG = """
+        [10.010s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 900M->320M(2048M) 12.4ms
+        [20.020s][info][gc] GC(2) Pause Young (Normal) (G1 Evacuation Pause) 1100M->520M(2048M) 15.1ms
+        [30.030s][info][gc] GC(3) Pause Young (Normal) (G1 Evacuation Pause) 1300M->760M(2048M) 18.9ms
+        [41.500s][info][gc] GC(4) Pause Full (G1 Compaction Pause) 1900M->1210M(2048M) 1480.2ms
+        [50.100s][info][gc] GC(5) Pause Young (Normal) (G1 Evacuation Pause) 1800M->1350M(2048M) 25.7ms
+        [58.800s][info][gc] GC(6) Pause Full (G1 Compaction Pause) 2000M->1530M(2048M) 1720.6ms
+        """;
 ```
 
-#### 第 3 段 · 原文件第 8～12 行
+#### 第 3 段 · 原文件第 17 行
 
-```python
-SCRIPT = [  # 假模型：按步数返回固定的决策
-    {"tool": "search", "args": {"q": "退款规则"}},
-    {"tool": "notify", "args": {"to": "u1", "msg": "退款已受理"}},
-    {"tool": "finish", "args": {"answer": "已通知用户"}},
-]
+```java
+    static final Pattern P = Pattern.compile("\\[([\\d.]+)s].*Pause (Young|Full).* (\\d+)M->(\\d+)M\\((\\d+)M\\) ([\\d.]+)ms");
 ```
 
-#### 第 4 段 · 原文件第 14～15 行
+#### 第 4 段 · 原文件第 19～34 行
 
-```python
-def fake_llm(step: int) -> dict:
-    return SCRIPT[step]
+```java
+    public static void main(String[] args) {
+        int young = 0, full = 0;
+        double youngSum = 0, maxPause = 0, firstTs = -1, lastTs = 0;
+        List<Integer> afterFull = new ArrayList<>();
+        for (String line : LOG.strip().split("\n")) {
+            Matcher m = P.matcher(line.strip());
+            if (!m.find()) continue;
+            double ts = Double.parseDouble(m.group(1)), ms = Double.parseDouble(m.group(6));
+            int after = Integer.parseInt(m.group(4)), cap = Integer.parseInt(m.group(5));
+            if (firstTs < 0) firstTs = ts;
+            lastTs = ts;
+            maxPause = Math.max(maxPause, ms);
+            if (m.group(2).equals("Young")) { young++; youngSum += ms; }
+            else { full++; afterFull.add(after * 100 / cap); }
+        }
+        System.out.printf("Young GC %d 次，平均停顿 %.1f ms%n", young, youngSum / young);
 ```
 
-#### 第 5 段 · 原文件第 17～25 行
+#### 第 5 段 · 原文件第 35～45 行
 
-```python
-def run_tool(run_id: str, step: int, name: str, args: dict) -> str:
-    if name == "notify":  # 有副作用的工具：先查幂等键，执行过就直接返回旧结果
-        key = f"{run_id}:{step}"
-        if key in EFFECTS:
-            return EFFECTS[key] + "（幂等命中，未重复发送）"
-        SENT.append(args["to"])
-        EFFECTS[key] = f"已发送给 {args['to']}"
-        return EFFECTS[key]
-    return f"找到 2 条相关规则（关键词：{args['q']}）"
-```
-
-#### 第 6 段 · 原文件第 27～42 行
-
-```python
-def run(run_id: str, crash_after_effect: bool = False, max_steps: int = 5) -> None:
-    state = json.loads(STORE.get(run_id, '{"step": 0, "log": []}'))  # 有检查点就从断点接着跑
-    print(f"[{run_id}] 从第 {state['step']} 步开始")
-    while state["step"] < max_steps:  # 停止条件 1：步数上限
-        act = fake_llm(state["step"])
-        if act["tool"] == "finish":  # 停止条件 2：模型给出最终答案
-            print(f"[{run_id}] 完成：{act['args']['answer']}")
-            return
-        obs = run_tool(run_id, state["step"], act["tool"], act["args"])
-        print(f"[{run_id}] 第 {state['step']} 步 {act['tool']} -> {obs}")
-        if crash_after_effect and act["tool"] == "notify":
-            print(f"[{run_id}] 💥 Worker 在写检查点之前崩溃")
-            return  # 副作用已经发生，但检查点还停在这一步之前
-        state["step"] += 1
-        state["log"].append(act["tool"])
-        STORE[run_id] = json.dumps(state)  # 每步结束写检查点
-```
-
-#### 第 7 段 · 原文件第 43 行
-
-```python
-    print(f"[{run_id}] 达到步数上限 {max_steps}，转人工")
-```
-
-#### 第 8 段 · 原文件第 45～48 行
-
-```python
-run("r1", crash_after_effect=True)
-run("r1")  # 新 Worker 接手：从检查点恢复，notify 会再执行一次，但被幂等键挡住
-print("真正发出的通知：", SENT)
-print("检查点：", STORE["r1"])
+```java
+        System.out.printf("Full GC %d 次，最长停顿 %.1f ms%n", full, maxPause);
+        System.out.printf("统计窗口 %.1f 秒，平均每 %.1f 秒一次 GC%n", lastTs - firstTs, (lastTs - firstTs) / (young + full - 1));
+        System.out.println("每次 Full GC 后堆占用：" + afterFull + " %");
+        // 判断规则：Full GC 后占用还在涨，说明对象一直被引用，回收不掉
+        boolean rising = afterFull.size() >= 2 && afterFull.get(afterFull.size() - 1) > afterFull.get(0);
+        if (rising && afterFull.get(afterFull.size() - 1) > 70)
+            System.out.println("结论：疑似内存泄漏 → jmap dump 堆，用 MAT 看 Dominator Tree");
+        else
+            System.out.println("结论：更像堆偏小或突发流量 → 先调堆大小 / 看分配速率");
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-[r1] 从第 0 步开始
-[r1] 第 0 步 search -> 找到 2 条相关规则（关键词：退款规则）
-[r1] 第 1 步 notify -> 已发送给 u1
-[r1] 💥 Worker 在写检查点之前崩溃
-[r1] 从第 1 步开始
-[r1] 第 1 步 notify -> 已发送给 u1（幂等命中，未重复发送）
-[r1] 完成：已通知用户
-真正发出的通知： ['u1']
-检查点： {"step": 2, "log": ["search", "notify"]}
+Young GC 4 次，平均停顿 18.0 ms
+Full GC 2 次，最长停顿 1720.6 ms
+统计窗口 48.8 秒，平均每 9.8 秒一次 GC
+每次 Full GC 后堆占用：[59, 74] %
+结论：疑似内存泄漏 → jmap dump 堆，用 MAT 看 Dominator Tree
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-今天的代码第二次 run("r1") 从第几步开始？
+每次 Full GC 后堆占用：[59, 74] %，说明什么？
 
-- A. 第 0 步
-- B. 第 1 步
-- C. 第 2 步
+- A. 疑似内存泄漏，回收不掉的对象越来越多
+- B. 一切正常
+- C. 堆设置得太大
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。崩溃发生在第 1 步写检查点之前，检查点里 step 还是 1。输出第 5 行"从第 1 步开始"。
+**正确答案：A**。Full GC 会尽量回收所有可回收对象，结束时新生代基本是空的，堆占用约等于老年代占用。之后占用还在涨，说明有对象一直被引用。
 
 </details>
 
 ### 2. 先作答
 
-代码运行结束后 SENT 是什么？
+top -Hp 找到最忙的线程 id 是 12345，下一步？
 
-- A. ['u1', 'u1']
-- B. ['u1']
-- C. []
+- A. 转成十六进制 3039，在 jstack 输出里找 nid=0x3039
+- B. 用 jmap 看堆
+- C. 直接 kill -9
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第二次执行 notify 时幂等键 r1:1 已存在，直接返回旧结果，没有再 append。
+**正确答案：A**。jstack 里的 nid 是十六进制的系统线程 id，12345 = 0x3039。
 
 </details>
 
 ### 3. 先作答
 
-MCP 握手的正确顺序？
+线程池里用 ThreadLocal 存用户信息，用完不 remove，会怎样？
 
-- A. tools/list → initialize → initialized
-- B. initialize → server 回能力 → notifications/initialized → tools/list
-- C. tools/call 直接调用，不需要握手
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。先协商协议版本和能力，client 确认 initialized 之后才进入正常请求。
-
-</details>
-
-### 4. 先作答
-
-下面哪个幂等键在重试时能保持不变？
-
-- A. uuid.uuid4()
-- B. f"{run_id}:{step}"
-- C. time.time()
+- A. 没有影响，请求结束自动清理
+- B. 内存泄漏，而且下一个请求可能读到上一个用户的信息
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。幂等键必须由业务确定地生成，重试时同一步得到同一个键。
+**正确答案：B**。线程池的线程会被复用，ThreadLocal 的值跟着线程活下去。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 崩溃恢复怎么做到不丢不重？</summary>
+<details><summary>1. 线上 CPU 100% 怎么排查？</summary>
 
-检查点 + 租约保证不丢（至少一次），副作用工具带确定的幂等键保证不重，fencing token 防老 Worker 写坏状态。
+top 找进程，top -Hp 找线程，线程 id 转十六进制，在 jstack 里找 nid 对应的栈；或者用 Arthas thread -n 3 直接看最忙的 3 个线程。
 
 </details>
 
-<details><summary>2. MCP 握手三步？</summary>
+<details><summary>2. 怎么判断是内存泄漏？</summary>
 
-client 发 initialize（版本、能力）→ server 回版本和能力 → client 发 notifications/initialized，之后 tools/list、tools/call。
+Full GC 后老年代占用持续上涨、回收不下去。dump 堆用 MAT 看 Dominator Tree 和 Leak Suspects 找持有者。
+
+</details>
+
+<details><summary>3. JVM 调优的思路？</summary>
+
+先定目标（延迟还是吞吐），开好 GC 日志和 OOM 自动 dump；Xms 等于 Xmx；选合适的收集器；优先减少对象分配，最后才调细参数。
 
 </details>
 
 ## 动手任务
 
-对昨天雷达里属于 Agent 核心 / 工程化的 Top 项各做一次 45 分钟闭环，追加到 `gap-week51.md`。另外改今天的代码：① 把 `crash_after_effect` 换成"在 search 之后崩溃"，确认 search 被重放但没关系（无副作用）；② 去掉幂等判断再跑一次，记下 SENT 的变化，用一句话写进文档说明幂等键挡住了什么。
+写一个会泄漏的 `Leak.java`：static List 每 10 ms 加一个 1 MB 的 byte 数组。用 `java -Xmx64m -XX:+HeapDumpOnOutOfMemoryError Leak.java` 跑到 OOM，同时开另一个终端用 `jstat -gcutil  1000` 观察老年代变化。再改成只保留最近 20 个的版本，确认不再 OOM。交付：命令记录 + 一句话根因。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位 Agent 平台方向的面试官，现在检验我 Agent 核心和 Agent 工程化两条线的短板，范围：Agent Loop 停止条件、工具 Schema、MCP 握手和传输、LangGraph 检查点与 interrupt、多 Agent 交接、持久化执行与幂等、租约与 fencing token、限流背压、提示注入防御、pass@k 与 pass^k。规则：每次只问一个问题，顺着我的回答追问 2～3 层，中间至少插一道"线上出事了怎么办"的场景题；我答错时只给提示不给答案；最后列出我答得最差的 3 个点，以及每个点应该写一段什么样的最小代码来验证。
+你扮演大厂面试官，给我描述一个线上故障现象（比如"接口 P99 每隔几分钟飙到 2 秒"），我来一步步说要执行什么命令、看什么。你根据我的命令"返回"模拟的输出，让我继续排查，直到我说出根因。不要提前告诉我答案，最后点评我的排查顺序。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 352 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

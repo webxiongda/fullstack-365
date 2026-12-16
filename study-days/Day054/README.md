@@ -1,20 +1,21 @@
-# Day 054 · GitHub Actions CI 与部署到 ECS
+# Day 054 · @Transactional 与事务失效场景
 
-> 第 8 周 · 异步任务与部署 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-02-05（周五） ｜ 类型：课程日
+> 第 8 周 · MyBatis 与事务 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-12（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能写出 GitHub Actions 工作流：push 到 main 自动跑 ruff + pytest，通过后构建镜像并部署到 ECS，最后做冒烟检查和失败回滚
+**今天学完你要能做到**：会用 @Transactional，能说清它靠代理实现，并解释 6 种常见失效场景
 
-**为什么值得学**：CI/CD 是 M8 的验收标准之一，也是"工程化能力"的直接证据；面试官常问"你们怎么上线、上线出问题怎么回滚"
+**为什么值得学**："事务为什么没回滚"是真实线上事故，也是 Spring 面试必问题，答出代理原理是加分点
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 一条完整的 CI/CD 流水线有哪些步骤？
-2. 怎么保证上线出问题能快速回滚？
+1. @Transactional 的实现原理？
+2. @Transactional 失效的常见场景？
+3. REQUIRED 和 REQUIRES_NEW 的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,106 +23,52 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| CI 持续集成 | 每次提交自动跑检查和测试，保证主干随时是好的 |
-| CD 持续部署 | 检查通过后自动发布到服务器 |
-| workflow / job / step | 工作流 / 任务 / 步骤，一个 workflow 有多个 job，job 之间用 needs 串起来 |
-| runner | 执行 job 的机器，常用 GitHub 提供的 ubuntu-latest |
-| secrets | 仓库设置里加密保存的密钥，在 workflow 里引用，日志里自动打码 |
-| 冒烟检查 smoke check | 部署后马上调几个关键接口，确认服务真的起来了 |
+| 受检异常 | 见第 22 天：编译器强制你 catch 或声明的异常，如 IOException |
+| Bean | 见第 31 天：交给 Spring 容器管理的对象 |
+| AopContext | 拿到当前对象代理的工具类，用来解决自调用 |
+| setRollbackOnly | 手动把当前事务标记为"只能回滚"，不抛异常也回滚 |
+| MQ | 消息队列：把任务发出去由别的服务异步处理 |
+| ThreadLocal | 见第 38 天：每个线程各存一份的变量 |
 
-**结论**：一条完整的流水线是 **检查（ruff）→ 测试（pytest + 真实 PostgreSQL / Redis）→ 构建镜像（用 commit sha 打 tag）→ 推镜像仓库 → SSH 到 ECS 拉镜像重启 → 冒烟检查 → 失败回滚到上一个 tag**。前端类比：和 Vercel 的"push 即部署 + Preview + 一键回滚"一样，只是这里每一步都要自己写。
-
-**1. .github/workflows/ci.yml**
+**结论**：`@Transactional` 不是魔法，是 Spring 给你的 Bean 套了一层**代理**。调用先进代理：开事务 → 调真实方法 → 正常就提交，抛异常就回滚。**凡是绕过代理的调用，事务都不生效**。
 
 ```
-name: ci
-on:
-  push:
-    branches: [main]
-  pull_request:
-
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    services:                                   # 测试用的真实数据库，job 结束自动销毁
-      postgres:
-        image: postgres:16
-        env: { POSTGRES_USER: yoke, POSTGRES_PASSWORD: yoke, POSTGRES_DB: yoke_test }
-        ports: ["5432:5432"]
-        options: --health-cmd "pg_isready -U yoke" --health-interval 5s --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports: ["6379:6379"]
-    env:
-      DATABASE_URL: postgresql+asyncpg://yoke:yoke@localhost:5432/yoke_test
-      REDIS_URL: redis://localhost:6379/0
-      JWT_SECRET: ci-only-not-a-real-secret-0123456789
-    steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v6
-        with: { enable-cache: true }
-      - run: uv sync --frozen
-      - run: uv run ruff check . && uv run ruff format --check .
-      - run: uv run alembic upgrade head
-      - run: uv run pytest -q
-
-  deploy:
-    needs: test                                 # test 通过才会执行
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: docker/login-action@v3
-        with:
-          registry: registry.cn-hangzhou.aliyuncs.com
-          username: ${{ secrets.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
-      - uses: docker/build-push-action@v6
-        with:
-          push: true
-          tags: registry.cn-hangzhou.aliyuncs.com/yoke/api:${{ github.sha }}
-      - uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.ECS_HOST }}
-          username: deploy
-          key: ${{ secrets.ECS_SSH_KEY }}          # 用 SSH 私钥，不用密码
-          script: cd /opt/yoke && ./deploy.sh ${{ github.sha }}
+@Service
+public class OrderService {
+    @Transactional(rollbackFor = Exception.class)
+    public void createOrder(OrderDTO dto) {
+        orderMapper.insert(toOrder(dto));      // 1. 写订单
+        stockMapper.deduct(dto.getSkuId());    // 2. 扣库存，失败就整体回滚
+    }
+}
 ```
 
-Action 的版本号以各自仓库最新的 release 为准。
-
-**2. 服务器上的 deploy.sh**
+**代理的执行过程**（今天的代码就是在模拟这个）：
 
 ```
-#!/usr/bin/env bash
-set -euo pipefail                                   # 任何一步失败就退出
-NEW=$1
-OLD=$(cat .current_tag 2>/dev/null || echo "")
-export IMAGE_TAG=$NEW                               # compose 里 image: .../api:${IMAGE_TAG}
-docker compose pull api worker
-docker compose run --rm api alembic upgrade head    # 迁移先跑，失败就不切换
-docker compose up -d api worker
-if python3 smoke_check.py "$NEW"; then              # 今天的代码就是这一步的原型
-  echo "$NEW" > .current_tag
-else
-  echo "冒烟失败，回滚到 $OLD"
-  export IMAGE_TAG=$OLD && docker compose up -d api worker
-  exit 1                                            # 让 Actions 显示红色，通知你
-fi
+调用方 → 代理对象 → TransactionInterceptor
+                      ├─ 从连接池拿连接，setAutoCommit(false)
+                      ├─ 调用真实对象的 createOrder
+                      ├─ 正常返回 → commit
+                      └─ 抛出异常 → 判断是否需要回滚 → rollback
 ```
 
-**3. 关键点和常见坑**
+前端类比：像给函数包了一层高阶函数 `withTransaction(fn)`。你在 fn 里面直接调另一个内部函数，外面的包装管不到它。
 
-- **镜像 tag 用 commit sha**，不要只用 latest：回滚就是"把 tag 换回上一个"，而且线上跑的是哪个版本一目了然。`/health` 返回 version，冒烟检查要核对版本号，防止旧容器还在响应被误判成功（今天代码的第二个场景）。
-- **secrets 不进仓库**：ECS 地址、SSH 私钥、镜像仓库密码都放 Settings → Secrets。部署用一个**专门的 deploy 用户**，只给它 docker 权限，不用 root。
-- **迁移要向前兼容**：先加列、代码兼容新旧两种结构，下一个版本再删旧列。否则回滚代码时数据库已经变了，旧代码跑不起来。
-- 测试用 `services` 起真实 PostgreSQL，SQLite 测不出 JSONB、并发锁这些差异。
-- 国内 ECS 拉 Docker Hub 慢：用阿里云容器镜像服务（ACR）或配置镜像加速器。
-- 单机部署 `up -d` 会有几秒中断；要零停机就起两个 api 实例轮流重启，或用蓝绿部署（第 33 周讲灰度发布）。
+| 失效场景 | 原因 | 怎么改 |
+| --- | --- | --- |
+| 同类方法自调用 `this.inner()` | this 是原始对象，没经过代理 | 拆到另一个 Bean，或注入自己 / AopContext.currentProxy() |
+| 方法不是 public | Spring 默认只代理 public 方法 | 改成 public |
+| 抛出受检异常（如 IOException） | 默认只对 RuntimeException 和 Error 回滚 | `rollbackFor = Exception.class` |
+| 异常被自己 catch 吞掉 | 代理看不到异常，以为成功 | catch 后重新抛出，或 setRollbackOnly |
+| 类没被 Spring 管理 | 自己 new 出来的对象没有代理 | 用注入的 Bean |
+| 多线程里操作数据库 | 事务绑定在当前线程的连接上 | 不要在事务里开新线程写库 |
 
-**4. 冒烟检查查什么**：`/health` 里检查数据库（`SELECT 1`）、Redis（`PING`）都通，返回版本号；外网再测一次 `curl https://域名/health`，确认 Nginx、证书、安全组都没问题。轮询要带超时和指数退避，有次数上限。
+- **传播行为**：默认 REQUIRED（有事务就加入，没有就新建）；REQUIRES_NEW 挂起外层、新开一个独立事务，常用于"不管主流程成败都要记日志"。
+- **大事务问题**：事务里调 HTTP、调大模型、发 MQ，会长时间占着数据库连接，连接池很快被打满。事务里只放数据库操作，远程调用移到事务外面。
+- 只读查询可以加 `@Transactional(readOnly = true)`，部分数据库会做优化。
 
-**面试这样答：**我们的流水线是 push 到 main 触发：先跑 ruff 和 pytest，测试用 GitHub Actions 的 services 起真实 PostgreSQL 和 Redis；通过后用 commit sha 打 tag 构建镜像推到阿里云 ACR，再用 SSH 私钥登录 ECS 执行部署脚本：拉镜像、先跑迁移、重启 api 和 worker、轮询 /health 并核对版本号。冒烟失败就把镜像 tag 切回上一个版本并让流水线失败。密钥全部放 GitHub Secrets，迁移保持向前兼容，保证随时能回滚。
+**面试这样答：**@Transactional 基于 AOP 代理实现，调用经过代理时由 TransactionInterceptor 开启事务，方法正常返回就提交，抛出 RuntimeException 就回滚。所以绕过代理就会失效，最典型的是同类里 this 自调用，此外还有非 public 方法、受检异常默认不回滚、异常被 catch 吞掉、对象不归 Spring 管、多线程。实际项目里我统一写 rollbackFor = Exception.class，并且不在事务里做远程调用，避免大事务占满连接池。
 
 ## 代码：一行一行敲
 
@@ -130,8 +77,8 @@ fi
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day54_smoke_check.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `TxProxy.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -142,124 +89,121 @@ node study-days/day.js 54 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day54_smoke_check.py
+java TxProxy.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 10 | `class Health` |
-| 14 | `def do_GET()` |
-| 24 | `def log_message()` |
-| 31 | `def wait_healthy()` |
 
 ### 分段参考（共 9 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～7 行
+#### 第 1 段 · 原文件第 1～3 行
 
-```python
-# CI 部署最后一步：冒烟检查。新版本起来后轮询 /health，连续失败就判定部署失败、触发回滚
-import json
-import threading
-import time
-import urllib.error
-import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 10～12 行
+#### 第 2 段 · 原文件第 5～6 行
 
-```python
-class Health(BaseHTTPRequestHandler):
-    calls = 0
-    warmup = 2  # 前 2 次返回 503：模拟容器刚启动，数据库连接池还没就绪
+```java
+public class TxProxy {
+    @Retention(RetentionPolicy.RUNTIME) @interface Tx {}         // 模拟 @Transactional
 ```
 
-#### 第 3 段 · 原文件第 14～22 行
+#### 第 3 段 · 原文件第 8 行
 
-```python
-    def do_GET(self) -> None:
-        Health.calls += 1
-        ok = Health.calls > Health.warmup
-        body = {"status": "ok" if ok else "starting", "db": ok, "redis": ok, "version": "v1.4.2"}
-        data = json.dumps(body).encode()
-        self.send_response(200 if ok else 503)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(data)
+```java
+    static List<String> db = new ArrayList<>();                   // 模拟数据库里的订单表
 ```
 
-#### 第 4 段 · 原文件第 24～25 行
+#### 第 4 段 · 原文件第 10 行
 
-```python
-    def log_message(self, *args) -> None:  # 关掉默认访问日志，保持输出干净
-        pass
+```java
+    interface OrderService { void createOrder(String no); void batch(); }
 ```
 
-#### 第 5 段 · 原文件第 28 行
+#### 第 5 段 · 原文件第 12～20 行
 
-```python
-NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 本机检查不走代理
+```java
+    static class OrderServiceImpl implements OrderService {
+        @Tx public void createOrder(String no) {
+            db.add(no);                                           // 第 1 步：写订单
+            if (no.startsWith("BAD")) throw new RuntimeException("扣库存失败");  // 第 2 步失败
+        }
+        public void batch() {                                     // 没有 @Tx 的方法
+            this.createOrder("BAD-2");                            // 自调用：this 是原始对象，不是代理
+        }
+    }
 ```
 
-#### 第 6 段 · 原文件第 31～46 行
+#### 第 6 段 · 原文件第 22～37 行
 
-```python
-def wait_healthy(url: str, expect_version: str, attempts: int = 5, base: float = 0.05) -> bool:
-    for i in range(1, attempts + 1):
-        try:
-            with NO_PROXY.open(url, timeout=2) as resp:
-                body = json.loads(resp.read())
-            if body["version"] != expect_version:  # 防止旧容器还在响应，误判成功
-                print(f"第 {i} 次: 版本不对 {body['version']}")
-            else:
-                print(f"第 {i} 次: 200 {body}")
-                return True
-        except urllib.error.HTTPError as e:
-            print(f"第 {i} 次: {e.code} {json.loads(e.read())['status']}")
-        except urllib.error.URLError as e:
-            print(f"第 {i} 次: 连不上 {e.reason}")
-        time.sleep(base * 2 ** (i - 1))  # 指数退避，避免把刚起来的服务打爆
-    return False
+```java
+    // 模拟 Spring 的事务代理：调用前开事务，异常回滚，正常提交
+    static OrderService proxy(OrderService target) {
+        return (OrderService) Proxy.newProxyInstance(
+                OrderService.class.getClassLoader(), new Class<?>[]{OrderService.class},
+                (p, m, args) -> {
+                    Method impl = target.getClass().getMethod(m.getName(), m.getParameterTypes());
+                    if (!impl.isAnnotationPresent(Tx.class)) {    // 没有 @Tx：直接放行，不开事务
+                        try { return m.invoke(target, args); } catch (InvocationTargetException e) { throw e.getCause(); }
+                    }
+                    List<String> snapshot = new ArrayList<>(db);  // begin：记下事务开始前的状态
+                    System.out.println("  [代理] 开启事务 " + m.getName());
+                    try {
+                        Object r = m.invoke(target, args);
+                        System.out.println("  [代理] 提交");
+                        return r;
+                    } catch (InvocationTargetException e) {
 ```
 
-#### 第 7 段 · 原文件第 49～51 行
+#### 第 7 段 · 原文件第 38～43 行
 
-```python
-server = ThreadingHTTPServer(("127.0.0.1", 0), Health)  # 端口 0：让系统分配空闲端口
-threading.Thread(target=server.serve_forever, daemon=True).start()
-url = f"http://127.0.0.1:{server.server_address[1]}/health"
+```java
+                        db = snapshot;                            // rollback
+                        System.out.println("  [代理] 回滚：" + e.getCause().getMessage());
+                        throw e.getCause();
+                    }
+                });
+    }
 ```
 
-#### 第 8 段 · 原文件第 53～54 行
+#### 第 8 段 · 原文件第 45～49 行
 
-```python
-print("== 部署 v1.4.2 ==")
-print("结果:", "部署成功" if wait_healthy(url, "v1.4.2") else "部署失败，回滚到上一个镜像")
+```java
+    static void call(String title, Runnable r) {
+        System.out.println(title);
+        try { r.run(); } catch (RuntimeException e) { System.out.println("  调用方收到异常：" + e.getMessage()); }
+        System.out.println("  订单表 = " + db);
+    }
 ```
 
-#### 第 9 段 · 原文件第 56～58 行
+#### 第 9 段 · 原文件第 51～57 行
 
-```python
-print("== 部署 v1.5.0（新容器没起来，旧版本还在跑）==")
-print("结果:", "部署成功" if wait_healthy(url, "v1.5.0", attempts=3) else "部署失败，回滚到上一个镜像")
-server.shutdown()
+```java
+    public static void main(String[] args) {
+        OrderService service = proxy(new OrderServiceImpl());    // Spring 注入给你的就是这个代理
+        call("① 通过代理调用，成功", () -> service.createOrder("OK-1"));
+        call("② 通过代理调用，失败", () -> service.createOrder("BAD-1"));
+        call("③ 自调用 this.createOrder，失败", service::batch);
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-== 部署 v1.4.2 ==
-第 1 次: 503 starting
-第 2 次: 503 starting
-第 3 次: 200 {'status': 'ok', 'db': True, 'redis': True, 'version': 'v1.4.2'}
-结果: 部署成功
-== 部署 v1.5.0（新容器没起来，旧版本还在跑）==
-第 1 次: 版本不对 v1.4.2
-第 2 次: 版本不对 v1.4.2
-第 3 次: 版本不对 v1.4.2
-结果: 部署失败，回滚到上一个镜像
+① 通过代理调用，成功
+  [代理] 开启事务 createOrder
+  [代理] 提交
+  订单表 = [OK-1]
+② 通过代理调用，失败
+  [代理] 开启事务 createOrder
+  [代理] 回滚：扣库存失败
+  调用方收到异常：扣库存失败
+  订单表 = [OK-1]
+③ 自调用 this.createOrder，失败
+  调用方收到异常：扣库存失败
+  订单表 = [OK-1, BAD-2]
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -267,95 +211,107 @@ server.shutdown()
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码：服务前 2 次返回 503
-wait_healthy(url, "v1.4.2")   # 最多 5 次
+@Service class A {
+  public void outer() { this.inner(); }
+  @Transactional public void inner() { insert(); throw new RuntimeException(); }
+}
+// 外部调用 a.outer()，insert 的数据会回滚吗？
 ```
 
-- A. 第 1 次就成功
-- B. 第 3 次成功，部署成功
-- C. 5 次都失败，回滚
+- A. 会回滚
+- B. 不会，自调用没经过代理
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。前两次 503 被捕获并退避等待，第三次返回 200 且版本号匹配。
+**正确答案：B**。this.inner() 直接调原始对象，TransactionInterceptor 没机会介入。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-/health 返回 200，但 version 还是旧的 v1.4.2，冒烟检查应该判定？
+```python
+@Transactional
+public void save() throws IOException {
+  insert();
+  throw new IOException("文件写失败");
+}
+// 会回滚吗？
+```
 
-- A. 成功，200 就行
-- B. 失败：新版本没起来，旧容器还在响应
-- C. 忽略版本
+- A. 会
+- B. 不会，默认只回滚 RuntimeException 和 Error
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。只看状态码会把"新容器启动失败、旧容器还活着"误判为成功，所以要核对版本号。
+**正确答案：B**。IOException 是受检异常，要写 rollbackFor = Exception.class。
 
 </details>
 
 ### 3. 看代码，猜输出
 
 ```python
-jobs:
-  test: ...
-  deploy:
-    needs: test
-如果 test 里 pytest 失败了，deploy 会？
+@Transactional
+public void pay() {
+  try { deduct(); } catch (Exception e) { log.error("扣款失败", e); }
+}
+// deduct 抛异常时会回滚吗？
 ```
 
-- A. 照常执行
-- B. 不执行
-- C. 执行但跳过 SSH
+- A. 会
+- B. 不会，异常被吞掉了，代理认为方法成功
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。needs 表示依赖，前置 job 失败时后面的 job 默认不会运行。
+**正确答案：B**。代理只能看到方法有没有抛出异常。
 
 </details>
 
 ### 4. 先作答
 
-ECS 的 SSH 私钥应该放在哪？
+下单事务里要调大模型生成商品文案（耗时 5 秒），放在哪更合适？
 
-- A. 写在 ci.yml 里
-- B. 仓库的 Settings → Secrets，用 secrets.ECS_SSH_KEY 引用
-- C. 放进 Docker 镜像
+- A. 放在 @Transactional 方法里，保证一致
+- B. 放在事务外面，事务里只做数据库操作
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Secrets 加密存储、日志自动打码；写进仓库或镜像等于公开。
+**正确答案：B**。远程调用会长时间占着数据库连接，并发一高连接池就被打满。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 一条完整的 CI/CD 流水线有哪些步骤？</summary>
+<details><summary>1. @Transactional 的实现原理？</summary>
 
-ruff 检查 → pytest（真实 PG / Redis）→ 用 commit sha 构建并推镜像 → SSH 到服务器拉镜像、跑迁移、重启 → 冒烟检查 → 失败回滚。
+基于 AOP 代理，调用经过代理时由 TransactionInterceptor 开事务，正常返回提交，抛 RuntimeException 回滚。
 
 </details>
 
-<details><summary>2. 怎么保证上线出问题能快速回滚？</summary>
+<details><summary>2. @Transactional 失效的常见场景？</summary>
 
-镜像用 commit sha 打 tag 并记录当前版本；冒烟检查核对版本号；失败时切回上一个 tag；数据库迁移保持向前兼容。
+同类自调用、非 public、受检异常未配 rollbackFor、异常被 catch 吞掉、对象不归 Spring 管理、多线程。
+
+</details>
+
+<details><summary>3. REQUIRED 和 REQUIRES_NEW 的区别？</summary>
+
+REQUIRED 有事务就加入、没有就新建；REQUIRES_NEW 挂起外层，开一个独立事务，各自提交回滚。
 
 </details>
 
 ## 动手任务
 
-给 YokeAgent 仓库加 `.github/workflows/ci.yml`，先只做 test job：ruff check + ruff format --check + pytest。① 故意提交一个 ruff 报错的改动，确认 Actions 变红；② 修好后变绿，截图；③ 把今天的 `wait_healthy` 改成命令行脚本 `scripts/smoke_check.py`：参数是 URL 和期望版本，成功退出码 0，失败退出码 1。交付：workflow 链接 + 红绿两张截图 + 脚本。
+在 `TxProxy.java` 里加两个实验：① 给 `@Tx` 加 `rollbackFor` 的概念，让 `createOrder` 抛一个受检异常（自定义 `class BizException extends Exception`），默认不回滚、配置后回滚；② 把 `batch()` 改成通过代理调用（给 Impl 注入代理自身），证明事务恢复生效。打印前后订单表。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我写了一个 GitHub Actions 工作流和部署脚本，把 FastAPI 服务部署到阿里云 ECS（粘贴 ci.yml 和 deploy.sh）。请你按 SRE 的视角 Review：密钥安全、失败时会发生什么、能不能回滚、数据库迁移的风险、部署期间是否中断。只指出问题和可能的后果，让我自己想怎么改，不要直接给改好的文件。
+我刚学了 @Transactional 的代理原理和失效场景。请你给我 4 段 Spring 代码，每段问我"事务会不会生效、为什么"，一段一段来，我回答后你再点评，答错时只给提示让我再想一次。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 54 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

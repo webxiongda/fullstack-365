@@ -1,8 +1,10 @@
-3 空
-42 -1 'timeout'
-[search] 搜索结果：1+2
-[calc] 3
-True False
-dict {'role': 'user', 'content': '你好'}
-['content', 'role'] ['name']
-{'messages': [{'role': 'user', 'content': '你好'}], 'stream': True}
+{go=2, java=3, ts=1}
+rust 出现 0 次
+{bear=[A001, A003], panda=[A002]}
+null
+dev
+prod
+null true
+null false
+出现 2 次以上: [go=2, java=3]
+改了 key 之后: get=null size=1

@@ -1,17 +1,12 @@
-== 三次握手 ==
-client CLOSED       -- connect --> SYN_SENT     发 SYN(seq=1000)
-server LISTEN       --   SYN   --> SYN_RCVD     发 SYN+ACK(seq=5000, ack=1001)
-client SYN_SENT     -- SYN+ACK --> ESTABLISHED  发 ACK(seq=1001, ack=5001)
-server SYN_RCVD     --   ACK   --> ESTABLISHED
-== 四次挥手（客户端先关）==
-client ESTABLISHED  --  close  --> FIN_WAIT_1   发 FIN(seq=1001)
-server ESTABLISHED  --   FIN   --> CLOSE_WAIT   发 ACK(seq=5001, ack=1002)
-client FIN_WAIT_1   --   ACK   --> FIN_WAIT_2
-server CLOSE_WAIT   --  close  --> LAST_ACK     发 FIN(seq=5001)
-client FIN_WAIT_2   --   FIN   --> TIME_WAIT    发 ACK(seq=1002, ack=5002)
-server LAST_ACK     --   ACK   --> CLOSED
-client TIME_WAIT    --  2MSL   --> CLOSED
-异常: client 在 CLOSED 收到 ACK：非法
-== 同一个连接上发 3 个请求，每个响应要 3 个时间片 ==
-HTTP/1.1: AAABBBCCC C 首字节在第 7 片
-HTTP/2  : ABCABCABC C 首字节在第 3 片
+第 1 步 用 large 输入 2000 token  累计 12.80 分
+第 2 步 用 large 输入 3500 token  累计 31.60 分
+第 3 步 用 large 输入 5000 token  累计 56.40 分
+第 4 步 用 small 输入 6500 token  累计 58.71 分
+预算不足：已花 58.71 分 / 上限 60.0 分，停止并通知负责人
+t=    0ms 调用失败  状态 closed -> closed
+t= 4000ms 调用失败  状态 closed -> closed
+t= 8000ms 调用失败  状态 closed -> open
+t=12000ms 熔断中，直接走 fallback 模型，不打上游
+t=16000ms 熔断中，直接走 fallback 模型，不打上游
+t=20000ms 调用成功  状态 half_open -> closed
+t=24000ms 调用成功  状态 closed -> closed

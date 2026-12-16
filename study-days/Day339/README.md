@@ -1,20 +1,21 @@
-# Day 339 · 薄弱点补强（五）
+# Day 339 · 薄弱点补强（三）
 
-> 第 49 周 · 投递与面试（三） ｜ 阶段 P6 · 投递与面试
-> 日期：2027-11-17（周三） ｜ 类型：课程日
+> 第 49 周 · 投递与面试（二） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-11-24（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：补强"流式输出断线怎么办"和"用户点停止后 Agent 怎么取消"两个前后端交叉的薄弱点：能讲清 SSE 的 Last-Event-ID 续传、事件日志、取消信号一路传到工具子进程
+**今天学完你要能做到**：补强 Redis 缓存一致性：说清 Cache Aside 为什么“先更新库再删缓存”、剩下的三个脏数据场景，以及延迟双删、读主库、binlog 重试删除三种修复
 
-**为什么值得学**：面试官知道你是前端出身，最爱问"流式输出断了怎么办""用户点停止后台在干什么"，这是你最该拿满分的题；在 YokeAgent 里，Run 事件流和取消就是这么实现的
+**为什么值得学**：“缓存和数据库怎么保证一致”几乎是后端面试必问，追问会一直深入到并发时序和主从延迟。答“先删缓存再更新库”会被当场追问到卡住
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. SSE 断线怎么续传？
-2. 用户点停止后端做什么？
+1. Cache Aside 写操作为什么先更新库再删缓存？
+2. 先更新库再删缓存还会有哪些不一致？怎么修？
+3. 为什么删缓存而不是更新缓存？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,57 +23,54 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| SSE | 服务端通过一个一直不关的 HTTP 响应，按 `id: / data:` 格式一条条推事件 |
-| Last-Event-ID | 浏览器重连时自动带上的请求头，值是断线前收到的最后一个事件 id |
-| 事件日志 | Run 产生的每个事件先落库并编号，推送只是"读日志发出去" |
-| 取消传播 | "停止"信号从前端一路传到后端任务、模型请求、工具子进程 |
-| 协作式取消 | 不是强杀，而是在安全点检查取消标记，自己收尾后退出 |
+| TTL | 缓存的过期时间，到点自动删除（见第 118 天） |
+| 回源 | 缓存没命中时回到数据库（源头）去查，像 CDN 回源站 |
+| 读写分离 | 写走主库、读走从库，从库靠 binlog 复制主库，会有几毫秒到几秒延迟 |
+| Canal | 伪装成 MySQL 从库订阅 binlog，把每条数据变更推出来（见第 61 天） |
+| 布隆过滤器 | 见第 118 天 |
+| 逻辑过期 | 见第 60 天 |
+| 死信 | 见第 304 天 |
 
-**结论**：流式输出要把**"生成"和"推送"拆开**。Agent 在后台跑，把事件按递增 id 写进事件日志；SSE 连接只负责从日志里读、推给前端。断线重连时浏览器带上 Last-Event-ID，服务端从下一条开始补发，不重不漏，Run 本身完全不受影响。
+先说结论：**缓存和数据库做不到强一致**，Cache Aside 的目标是“不一致的窗口尽量小，并且最终一定一致”。真要强一致的数据（余额、库存扣减），不要依赖缓存。
 
-**薄弱点 1：流式输出断线**（今天的代码）
+**Cache Aside 标准流程**
 
-**面试题**："用户网络抖了一下，SSE 断了，回答是不是就没了？"
+- 读：先读缓存，未命中就读库，再写回缓存（带 TTL）。
+- 写：**先更新数据库，再删除缓存**。
 
-**标准答案**：不会。① Run 由 Worker 执行，和 HTTP 连接无关，连接断开只是停止推送；② 每个事件带递增 id 先写进事件日志（Redis Stream 或 PostgreSQL 表）；③ 浏览器的 EventSource 断线后自动重连，并在请求头带 `Last-Event-ID`；④ 服务端只补发 id 更大的事件。今天的代码用 `http.server` 起了一个真实的本地 SSE 服务，第一次连接收 3 条后主动断开，带 `Last-Event-ID: 3` 重连收到 4～6，拼起来 1～6 不重不漏。
+**为什么是删缓存，不是更新缓存**：两个写请求并发时，更新缓存的顺序可能和更新库的顺序相反，缓存留下旧值；而且很多缓存值要计算，写多读少时更新缓存是浪费。删掉后让下一次读自己回源。
 
-**追问链**：
+**为什么先更新库再删，而不是先删再更新库**：先删缓存的话，删完到更新库之间（通常几毫秒到几十毫秒）任何一个读请求都会把旧值读回缓存。先更新库的话，要出问题需要一个很窄的时序（见下面场景 1），概率低得多。
 
-- **① 前端用 fetch 读流（为了发 POST 和带鉴权头），没有自动重连怎么办？** → 自己记住最后一个 id，断线后按退避重试，手动带 `Last-Event-ID` 头或 `?after=` 参数。EventSource 不能自定义请求头，所以鉴权常用 Cookie，或者先换一个短期 token 放在 URL 上。
-- **② token 一个字一个事件，日志会不会太大？** → 按 50～100 毫秒合并成一批再写；Run 结束后把 token 事件压成最终消息，只保留步骤级事件；事件日志设过期时间。
-- **③ 多实例部署，重连到了另一台机器？** → 事件日志在共享存储里，任何实例都能补发；新事件用 Redis Pub/Sub 或 Stream 通知所有实例。Nginx 要关掉代理缓冲（`proxy_buffering off`），否则事件会被攒着一起发。
+**先更新库再删缓存，还剩三个场景会脏**（今天的代码按固定时序逐个演示）
 
-```
-// 前端：fetch 读流 + 断线续传（示意）
-let lastId = 0
-async function follow(runId) {
-  const res = await fetch('/runs/' + runId + '/events', { headers: { 'Last-Event-ID': String(lastId) } })
-  // 逐块解析 "id: N" 和 "data: ..."，每收到一条就更新 lastId
-  // 读到流结束但 Run 没有 done 事件：等 1s、2s、4s 后重新 follow(runId)
-}
-```
-
-**薄弱点 2：用户点了"停止"**
-
-**面试题**："用户点停止，前端 abort 了请求，后端 Agent 还在跑吗？"
-
-**标准答案**：只 abort 前端请求是不够的，因为 Run 和连接已经解耦了（见薄弱点 1）。要单独调 `POST /runs/{id}/cancel`：① 把 Run 标记为 `cancelling`；② 执行这个 Run 的 Worker 收到信号后对 asyncio Task 调 `cancel()`，正在等待的模型请求会抛 `CancelledError`；③ 工具在子进程或沙箱里跑的，发 SIGTERM，超时再 SIGKILL；④ 收尾时把已完成的步骤写入 Checkpoint，状态改为 `cancelled`，推一条 cancelled 事件。
-
-**追问链**：
-
-- **① 已经发出去的邮件能撤回吗？** → 不能回滚，只能记录和补偿。所以高危副作用前要审批，取消只保证"不再做新的副作用"。
-- **② 工具正写到一半被取消，数据会坏吗？** → 关键操作包在 `asyncio.shield` 或短事务里，取消只在步骤之间的安全点生效。
-- **③ 取消请求打到了另一台机器？** → 取消标记写共享存储（Redis 或数据库），Worker 每个安全点检查一次，或者订阅取消频道。
-
-**薄弱点 3（顺带）：SSE、WebSocket、轮询怎么选**
-
-| 方案 | 适合 | 注意 |
+| 场景 | 怎么发生 | 修复 |
 | --- | --- | --- |
-| SSE | 服务端单向推（Agent 输出、进度） | 基于 HTTP，自带重连和 Last-Event-ID；HTTP/1.1 下每个域名连接数有限，HTTP/2 下没这个问题 |
-| WebSocket | 双向、高频交互（语音、协同编辑） | 要自己做心跳、重连、续传；网关和负载均衡要支持 |
-| 轮询 | 低频状态查询（任务列表的状态） | 简单可靠，延迟高 |
+| 1. 读请求回写旧值 | R 缓存未命中读到旧值 → W 更新库并删缓存 → R 才把旧值写回 | 延迟双删：W 删完后隔一次读耗时（如 500ms）再删一次；TTL 兜底 |
+| 2. 主从延迟 | W 改主库并删缓存，R 回源读从库，从库还没同步，旧值又进缓存 | 刚写过的 key 回源强制读主库；或订阅从库 binlog，同步完再删 |
+| 3. 删缓存失败 | 库改了，Redis 抖动删除失败，缓存一直是旧值 | 订阅 binlog（Canal）→ MQ → 消费者删缓存，失败重试直到成功 |
 
-**面试这样答：**我把生成和推送拆开：Agent 在 Worker 里跑，每个事件带递增 id 先写事件日志，SSE 只负责从日志里读出来推。断线后浏览器带 Last-Event-ID 重连，服务端只补发更大的 id，不重不漏，Run 本身不受影响。也正因为解耦，用户点停止时不能只 abort 请求，要调 cancel 接口：Worker 取消 asyncio Task、终止工具子进程、在安全点写 Checkpoint 并把状态改成 cancelled。已经发生的副作用不回滚，所以高危操作前要审批。
+**binlog 方案为什么好**：删除缓存的动作和业务代码解耦，不会因为业务代码漏写删除而出错；MQ 天然支持重试；从库 binlog 能保证“从库同步完才删”。代价是链路更长，要监控消费延迟。
+
+```
+// 业务代码只管写库
+orderMapper.updatePrice(id, 80);
+// Canal 监听 binlog → 发到 MQ 主题 cache-invalidate
+// 消费者：
+void onMessage(String key) { redis.delete(key); } // 抛异常就重试，超过次数进死信并告警
+```
+
+**顺带复习三个缓存问题**
+
+| 问题 | 原因 | 解决 |
+| --- | --- | --- |
+| 穿透 | 查不存在的数据，每次都打到库 | 缓存空值（短 TTL）、布隆过滤器 |
+| 击穿 | 一个热点 key 过期，大量请求同时回源 | 互斥锁只放一个回源、逻辑过期异步刷新 |
+| 雪崩 | 大量 key 同时过期或 Redis 宕机 | TTL 加随机值、多级缓存、限流降级 |
+
+前端类比：SWR / React Query 的“先展示缓存、后台重新请求”就是接受短暂不一致换速度；mutate 之后 invalidateQueries 就相当于“写完删缓存”。
+
+**面试这样答：**“我用 Cache Aside：读的时候缓存没有就读库再回填，写的时候先更新库再删缓存。删而不是更新，是为了避免并发写导致缓存顺序错乱。剩下三种情况会脏：读请求回写旧值，用延迟双删解决；读写分离的主从延迟，刚写过的 key 回源读主库；删缓存失败，用 binlog 加 MQ 异步删除并重试。所有 key 都带 TTL 兜底。这套方案是最终一致，像余额这种要求强一致的数据我不放缓存，直接读库。”
 
 ## 代码：一行一行敲
 
@@ -81,8 +79,8 @@ async function follow(runId) {
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day339_sse_resume.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `CacheConsistency.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -93,208 +91,182 @@ node study-days/day.js 339 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day339_sse_resume.py
+java CacheConsistency.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 7 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 9 | `class Handler` |
-| 10 | `def do_GET()` |
-| 25 | `def log_message()` |
-| 28 | `def read_events()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 8 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～4 行
-
-```python
-# 薄弱点补强（五）：SSE 断线续传——服务端按 Last-Event-ID 从事件日志里补发
-import http.client
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 6～7 行
+#### 第 2 段 · 原文件第 3～7 行
 
-```python
-# 一个 Run 产生的事件先落库（这里用列表代替），id 单调递增
-EVENTS = [(i, t) for i, t in enumerate(["plan", "tool:search", "tool:read", "token:退款", "token:规则", "done"], 1)]
+```java
+// Redis 补强：Cache Aside 下"先更新库再删缓存"仍会脏一次；用固定时序（不靠真线程）把问题和修复都演示出来
+public class CacheConsistency {
+    static Map<String, Integer> db = new HashMap<>(), cache = new HashMap<>();
+    static Map<String, Integer> replica = new HashMap<>();     // 从库，有同步延迟
+    static List<String> log = new ArrayList<>();
 ```
 
-#### 第 3 段 · 原文件第 9～23 行
+#### 第 3 段 · 原文件第 9～10 行
 
-```python
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        last = int(self.headers.get("Last-Event-ID", "0"))  # 断线前收到的最后一个 id
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        for eid, data in EVENTS:
-            if eid <= last:
-                continue  # 已经收过的不重发
-            try:
-                self.wfile.write(f"id: {eid}\ndata: {data}\n\n".encode())
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                return  # 客户端断开：Run 本身继续跑，只是不推了
+```java
+    static void reset() { db.clear(); cache.clear(); replica.clear(); log.clear(); db.put("price", 100); replica.put("price", 100); }
+    static void step(String who, String what) { log.add(who + "：" + what); }
 ```
 
-#### 第 4 段 · 原文件第 25～26 行
+#### 第 4 段 · 原文件第 12～20 行
 
-```python
-    def log_message(self, *args: object) -> None:
-        pass  # 不打印访问日志，保证输出确定
+```java
+    public static void main(String[] args) {
+        // 场景 1：经典并发窗口。读请求 R 缓存未命中 → 读到旧值 100 → 写请求 W 改库 + 删缓存 → R 才把 100 写回缓存
+        reset();
+        int old = db.get("price");              step("R", "缓存未命中，读库得到 " + old);
+        db.put("price", 80);                    step("W", "更新库为 80");
+        cache.remove("price");                  step("W", "删除缓存（此时缓存本来就是空的）");
+        cache.put("price", old);                step("R", "把旧值 " + old + " 写回缓存");
+        log.forEach(s -> System.out.println("  " + s));
+        System.out.println("场景1 结果：库 " + db.get("price") + "，缓存 " + cache.get("price") + " → 脏到 TTL 过期");
 ```
 
-#### 第 5 段 · 原文件第 28～43 行
+#### 第 5 段 · 原文件第 22～24 行
 
-```python
-def read_events(port: int, last_id: int | None, limit: int) -> list[tuple[int, str]]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    headers = {"Last-Event-ID": str(last_id)} if last_id is not None else {}
-    conn.request("GET", "/runs/42/events", headers=headers)
-    resp = conn.getresponse()
-    got: list[tuple[int, str]] = []
-    eid = 0
-    while len(got) < limit:
-        line = resp.readline().decode().rstrip("\n")
-        if not line and resp.isclosed():
-            break
-        if line.startswith("id: "):
-            eid = int(line[4:])
-        elif line.startswith("data: "):
-            got.append((eid, line[6:]))
-    conn.close()  # 读够 limit 条就主动断开，模拟网络中断
+```java
+        // 修复：延迟双删。W 删完缓存后，等"一次读请求的耗时"再删一次
+        cache.remove("price");
+        System.out.println("延迟双删后：缓存 " + cache.get("price") + "，下次读回源拿到 " + db.get("price"));
 ```
 
-#### 第 6 段 · 原文件第 44 行
+#### 第 6 段 · 原文件第 26～32 行
 
-```python
-    return got
+```java
+        // 场景 2：读写分离。W 改主库并删缓存，R 去从库回源，从库还没同步
+        reset();
+        cache.put("price", 100);
+        db.put("price", 80); cache.remove("price");              // 主库已是 80
+        int fromReplica = replica.get("price");                  // 从库延迟，还是 100
+        cache.put("price", fromReplica);
+        System.out.println("场景2 结果：主库 80，缓存 " + cache.get("price") + " → 回源必须读主库，或等 binlog 同步后再删");
 ```
 
-#### 第 7 段 · 原文件第 46～48 行
+#### 第 7 段 · 原文件第 34～49 行
 
-```python
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-threading.Thread(target=server.serve_forever, daemon=True).start()
-port = server.server_address[1]
-```
-
-#### 第 8 段 · 原文件第 50～57 行
-
-```python
-first = read_events(port, None, limit=3)
-print("第一次连接收到:", first)
-last_id = first[-1][0]
-second = read_events(port, last_id, limit=99)
-print(f"带 Last-Event-ID: {last_id} 重连收到:", second)
-ids = [e for e, _ in first + second]
-print("拼起来的 id:", ids, "| 不重不漏:", ids == list(range(1, len(EVENTS) + 1)))
-server.shutdown()
+```java
+        // 场景 3：删缓存失败。订阅 binlog，把删除放进带重试的队列，直到成功
+        reset();
+        cache.put("price", 100);
+        db.put("price", 80);
+        Deque<String> retryQueue = new ArrayDeque<>(List.of("price"));   // binlog 消费者投递的"删缓存"任务
+        int attempt = 0; boolean redisUp = false;
+        while (!retryQueue.isEmpty()) {
+            attempt++;
+            if (attempt == 3) redisUp = true;                            // 前两次 Redis 抖动
+            String key = retryQueue.poll();
+            if (redisUp) { cache.remove(key); System.out.println("场景3 第 " + attempt + " 次删除成功"); }
+            else { retryQueue.offer(key); System.out.println("场景3 第 " + attempt + " 次删除失败，重新入队"); }
+        }
+        System.out.println("场景3 结果：缓存 " + cache.get("price") + "，最终一致");
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-第一次连接收到: [(1, 'plan'), (2, 'tool:search'), (3, 'tool:read')]
-带 Last-Event-ID: 3 重连收到: [(4, 'token:退款'), (5, 'token:规则'), (6, 'done')]
-拼起来的 id: [1, 2, 3, 4, 5, 6] | 不重不漏: True
+  R：缓存未命中，读库得到 100
+  W：更新库为 80
+  W：删除缓存（此时缓存本来就是空的）
+  R：把旧值 100 写回缓存
+场景1 结果：库 80，缓存 100 → 脏到 TTL 过期
+延迟双删后：缓存 null，下次读回源拿到 80
+场景2 结果：主库 80，缓存 100 → 回源必须读主库，或等 binlog 同步后再删
+场景3 第 1 次删除失败，重新入队
+场景3 第 2 次删除失败，重新入队
+场景3 第 3 次删除成功
+场景3 结果：缓存 null，最终一致
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# 带 Last-Event-ID: 3 重连后，第一条收到的事件是？
-```
+“先删缓存，再更新数据库”，最主要的问题是？
 
-- A. (1, 'plan')
-- B. (3, 'tool:read')
-- C. (4, 'token:退款')
-- D. (6, 'done')
+- A. 删除太慢
+- B. 删完到更新库之间的读请求会把旧值写回缓存，窗口比先更新库大得多
+- C. Redis 不支持删除
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。服务端跳过 id ≤ 3 的事件，从 4 开始补发。
+**正确答案：B**。这个窗口就是一次写库的耗时，读请求很容易落进去。
 
 </details>
 
 ### 2. 先作答
 
-# 客户端第一次连接收 3 条就断开，服务端的 Handler 会怎样？
+写请求更新主库后删了缓存，但缓存里很快又出现旧值。系统是读写分离架构，最可能的原因？
 
-- A. 抛异常导致服务崩溃
-- B. 写入时遇到 BrokenPipeError / ConnectionResetError，直接 return；Run 本身不受影响
-- C. 把剩下的事件缓存到客户端下次来
+- A. Redis 坏了
+- B. 读请求回源读了还没同步的从库
+- C. TTL 太长
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。代码里捕获了断连异常；事件本来就在日志里，下次按 Last-Event-ID 补发。
+**正确答案：B**。主从延迟场景。刚写过的 key 回源要读主库，或等从库 binlog 同步后再删。
 
 </details>
 
 ### 3. 先作答
 
-前端用 fetch 读 SSE 流（为了带 Authorization 头），断线后会自动重连吗？
+某热点商品详情 key 过期的瞬间，2 万个请求同时打到数据库。这叫？
 
-- A. 会，和 EventSource 一样
-- B. 不会，要自己记最后的 id、退避重试并带上 Last-Event-ID
-- C. fetch 不能读流
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。自动重连和自动带 Last-Event-ID 是 EventSource 的能力，fetch 要自己实现。
-
-</details>
-
-### 4. 先作答
-
-用户点"停止"，前端只调了 AbortController.abort()，结果是？
-
-- A. 后端 Agent 立即停止
-- B. 只是断开了推送连接，Run 还在 Worker 里跑，要另外调 cancel 接口
-- C. 模型请求自动退款
+- A. 缓存穿透
+- B. 缓存击穿
+- C. 缓存雪崩
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Run 和连接已经解耦，断开连接只停止推送。
+**正确答案：B**。单个热点 key 过期是击穿；不存在的数据是穿透；大量 key 同时失效是雪崩。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. SSE 断线怎么续传？</summary>
+<details><summary>1. Cache Aside 写操作为什么先更新库再删缓存？</summary>
 
-生成和推送分离：事件带递增 id 先写日志；重连带 Last-Event-ID，服务端只补发更大的 id；多实例共享事件日志，Nginx 关代理缓冲。
+先删缓存时，删除到写库之间的读会回填旧值，窗口大；先写库再删，出问题需要很窄的并发时序，概率低。
 
 </details>
 
-<details><summary>2. 用户点停止后端做什么？</summary>
+<details><summary>2. 先更新库再删缓存还会有哪些不一致？怎么修？</summary>
 
-调 cancel 接口标记 cancelling；Worker 取消 asyncio Task、SIGTERM 工具子进程；安全点写 Checkpoint，状态改 cancelled；已发生的副作用不回滚只记录。
+读请求回写旧值用延迟双删；主从延迟用回源读主库；删除失败用 binlog + MQ 重试删除；都带 TTL 兜底。
+
+</details>
+
+<details><summary>3. 为什么删缓存而不是更新缓存？</summary>
+
+并发写时更新缓存的顺序可能和写库顺序相反留下旧值；写多读少时更新缓存是浪费。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 给事件加一个 `cancelled` 类型：在 EVENTS 里第 4 条后插入取消，验证重连后客户端能收到 cancelled 并停止读取；② 用 TypeScript 写一个 20 行以内的 `follow(runId)` 函数草稿（fetch + 逐行解析 + 记录 lastId + 指数退避重连），不用真的跑；③ 把薄弱点 1、2 的标准答案用自己的话各写 100 字，录音各讲一遍。交付：改好的 Python 代码和输出、TS 草稿、两段回答稿。
+① 运行 `CacheConsistency.java`，给场景 1 加一个对照组“先删缓存再更新库”，按同样的固定时序写出来，看脏数据窗口差在哪。② 画出你项目里一个缓存 key 的完整读写路径，标出它属于三个场景里的哪几个、现在有没有处理。③ 如果真实面试被问到缓存一致性卡住了，到“求职”页记录追问链，每一层都加一张复习卡。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位前端出身、现在做 Agent 平台的面试官，知道我有 7 年前端经验，所以会在流式交互上按高标准追问。请围绕"SSE 断线续传、用户点停止后的取消传播、SSE / WebSocket / 轮询选型"连环提问，每个话题追问 3 层（多实例部署、Nginx 缓冲、副作用无法回滚、取消落在工具执行中途等）。一次只问一个问题，不给答案；我答错时只告诉我"哪里不对"，让我再想一次；最后列出我答得不够深的点。
+你是腾讯的后端面试官。请从“缓存和数据库怎么保证一致”开始，逐层追问：为什么删不更新、为什么先写库、还有哪些场景会脏、主从延迟怎么办、删除失败怎么办、强一致怎么做。每次只问一个问题，我答完你判断对错并只提示方向，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 339 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

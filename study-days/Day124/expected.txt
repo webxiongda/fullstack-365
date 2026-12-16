@@ -1,13 +1,13 @@
-2026-12-01 10:00:00 INFO request ok
-2026-12-01 10:00:01 INFO request ok
-...[省略 1368 字符，完整内容 artifact://run9/step2.log]...
-ERROR db timeout at pool.acquire
-原始 368 tokens -> 裁剪后 45 tokens
-{"total": 500, "shown": [{"id": 1, "title": "工单1"}, {"id": 2, "title": "工单2"}, {"id": 3, "title": "工单3"}], "truncated": true}
-上下文 1544 -> 288 tokens（预算 600）
-  system    '你是运维 Agent'
-  user      '排查昨晚的告警'
-  tool      '[第 2 条工具结果已压缩，需要时调用 read_art'
-  tool      'CPU 曲线 CPU 曲线 CPU 曲线 CPU 曲线 '
-  assistant '数据库连接池可能耗尽，我去看日志'
-  tool      '2026-12-01 10:00:00 INFO req'
+调用前估算输入 token: 42
+big-model  输入 1200（缓存 0）输出 300 -> 0.009600 元
+big-model  输入 1500（缓存 1024）输出 200 -> 0.006128 元
+mini-model 输入 1500（缓存 0）输出 200 -> 0.000690 元
+第 1 轮 发送 800 token，累计输入 800
+第 2 轮 发送 1300 token，累计输入 2100
+第 3 轮 发送 1800 token，累计输入 3900
+第 4 轮 发送 2300 token，累计输入 6200
+第 5 轮 发送 2800 token，累计输入 9000
+5 轮累计成本: 0.052000 元
+放行
+拒绝：预计 0.024000 元，今天已用 0.04 元
+放行

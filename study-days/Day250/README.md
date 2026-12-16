@@ -1,20 +1,21 @@
-# Day 250 · Agent 工程化场景题
+# Day 250 · 密钥管理与审计日志
 
-> 第 36 周 · Agent 工程化面试串讲 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-08-20（周五） ｜ 类型：课程日
+> 第 36 周 · 安全与沙箱 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-27（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用"止血 → 定位 → 根因 → 修复 → 预防"五步框架回答 10 道 Agent 工程化场景题，并用一段代码从步骤日志里自动找出死循环、上下文膨胀和最贵的一步
+**今天学完你要能做到**：能设计 Agent 的密钥流转：模型和日志里只出现 secret:// 引用，执行时按工具授权注入短期凭据；能写出统一脱敏和哈希链审计日志，并证明篡改能被发现
 
-**为什么值得学**：场景题是社招高级岗的区分题：面试官不想听概念，想听你在线上出事时第一分钟做什么、怎么一步步收敛到根因
+**为什么值得学**："API Key 放哪、模型会不会把密钥说出去、出了事怎么追责"是平台岗面试的固定题；YokeAgent 要接 GitHub、邮箱、各家模型，密钥一旦进了上下文就可能被注入偷走
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 场景题的五步框架？
-2. Token 成本暴涨的三类常见根因？
+1. Agent 平台密钥管理的原则？
+2. 审计日志怎么防篡改？
+3. 发现密钥泄露怎么处理？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,67 +23,62 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 止血 | 先让影响停止扩大：关开关、回滚、限流、降级，根因可以之后再查 |
-| 成本归因 | 把一次 Run 的费用拆到每一步、每次模型调用，找出钱花在哪 |
-| 上下文膨胀 | 某个大结果进了对话历史，之后每一步都重复付费 |
-| Kill Switch | 一键关闭某个功能或 Agent 的开关（第 229 天），出事时最快的止血手段 |
-| 复盘 Postmortem | 事后写的事故报告：时间线、影响、根因、改进项，不追究个人 |
+| Secret Broker 密钥代理 | Runtime 里唯一能接触明文密钥的组件。模型只看到 secret://github_token 这样的引用，执行工具时才由它换成真值 |
+| Vault / KMS | 专门存密钥的服务（HashiCorp Vault、阿里云 KMS / 凭据管家、AWS Secrets Manager），带权限控制、轮换和访问日志 |
+| 短期凭据 | 有效期以分钟、小时计的 token，比如 GitHub App 安装 token（1 小时）、云厂商 STS 临时凭证。泄露了也很快失效 |
+| 脱敏 Redaction | 写日志、Trace、审计之前把密钥、手机号等敏感内容替换掉 |
+| 审计日志 Audit Log | 记录"谁在什么时候用什么权限做了什么、结果如何"，只追加不修改，用来追责 |
+| 哈希链 | 每条记录带上一条的哈希，改了任何一条，后面的哈希都对不上。和区块链、Git 提交的原理一样 |
 
-**结论**：场景题统一用五步回答：**止血**（先控制影响）→ **定位**（用指标和 Trace 缩小范围）→ **根因**（找到第一个出错的环节）→ **修复**（改代码 / 配置并验证）→ **预防**（加检测、门禁或告警，让同类问题不再发生或能更早发现）。每一步都要说出具体用哪个工具、看哪个数，这是和"背答案"拉开差距的地方。
+**结论**：密钥管理的核心是一句话：**密钥永远不进模型上下文**。模型能看到的东西都可能被注入攻击要求它"复述出来"，所以模型只拿引用，执行层按"这个工具能用哪把钥匙"注入真值，日志里再统一脱敏。审计日志解决事后追责，要做到"能证明没被改过"。
 
-**今天代码**：一次 Run 6 步花了 0.1233 美元。自动诊断找到两个问题：第 2 步 read_page 返回约 10500 token 的原文，后面 4 步每步都重复带上（prompt 增量里那个 10500）；search_docs 用同样的参数调了 4 次，是死循环。修复后（重复调用走缓存并终止、大结果截断到 2000 字符）预估 4 步 0.0252 美元，下降 80%。
+**1. 密钥流转全景**
 
-#### 场景题
+```
+模型生成：git_push(repo="yoke/agent", token="secret://github_token")
+   │  模型只知道引用名，不知道真值
+   ▼
+Secret Broker：查授权表 GRANTS[git_push] 包含 github_token？
+   │  是 → 从 Vault 取（或现场签发 1 小时的 GitHub App token）
+   │  否 → 拒绝，并写审计日志
+   ▼
+工具执行：真值只出现在这次 HTTP 请求头里，用完即丢
+   ▼
+日志 / Trace / 审计：统一过 redact()，只留 ghp_*** 这样的前缀
+```
 
-**Q1. 线上 Token 成本一夜之间涨了 3 倍，怎么处理？**
+今天代码的结果：git_push 拿到 github_token，日志里显示 `Bearer ghp_***`；web_fetch 也想用 github_token，没有授权，被拒绝并记进审计日志。web_fetch 会访问外部网页，如果它能带上 GitHub token，一次注入就能把 token 发给攻击者。
 
-**30 秒答：**止血：给单任务和租户预算熔断（第 236 天），必要时对异常租户限流。定位：成本看板按租户、Agent、模型、版本拆，看是哪个维度涨的；再抽几条最贵的 Run 看 Trace。常见根因三类：死循环（同一工具同样参数反复调用）、上下文膨胀（大工具结果进了历史）、路由失效（简单任务都走了大模型）。修复后用评测集确认成功率没降，并加上重复调用检测和单步 token 告警。
+**2. 存在哪里**
 
-- 追问：如果是新版本 Prompt 引起的？→ 先回滚配置版本（第 33 周），再在评测里加成本门禁。
+| 做法 | 评价 |
+| --- | --- |
+| 写在代码或 .env 提交到 Git | 绝对禁止，Git 历史删不干净 |
+| 环境变量注入到 Runtime | 可以用于平台自己的密钥，但**不能透传给沙箱**（第 248 天清空环境变量的原因） |
+| 数据库里加密存用户的第三方 token | 用 KMS 的数据密钥做信封加密，数据库里只有密文 |
+| Vault 动态密钥 / 短期凭据 | 最好：每次现场签发，自动过期，有访问日志 |
 
-**Q2. 任务执行到一半大量失败，怎么排查？**
+前端类比：这和"前端代码里不能放 API Key、要走 BFF 代理"是同一个道理。浏览器是不可信环境，模型上下文也是。
 
-**30 秒答：**止血：如果和刚上线的版本时间吻合，先回滚。定位：按失败原因分组（模型超时、工具报错、状态冲突、OOM），看是集中在某个工具、模型还是某台 Worker。根因确认后修复，已经失败的任务利用检查点从断点重跑，带幂等键保证副作用不重复。预防：故障注入测试和发布前的压测。
+**3. 统一脱敏**：所有出口（日志 handler、Trace 导出、审计、返回给前端的错误信息）都经过同一个 `redact()`，不要指望每个开发者记得手动处理。规则至少覆盖：已知格式的 key（`sk-`、`ghp_`、`AKIA`）、Authorization 头、JWT、手机号、身份证号。还有一个更可靠的办法：Broker 知道自己发出去了哪些真值，可以在输出里**精确查找这些值**并替换，不依赖正则。
 
-- 追问：任务卡在 running 不动？→ 看租约和心跳，Worker 可能死了但租约没过期，或者卡在一个没有超时的调用上，所以每个外部调用都要有超时。
+**4. 审计日志要防篡改**
 
-**Q3. 用户反馈 Agent 变慢了，P95 从 8 秒涨到 20 秒，怎么查？**
+- **记什么**：时间、actor（user:xxx 或 agent:xxx，代表谁）、tenant、run_id、动作、使用的权限 / 密钥名、结果（ok / denied / error）、审批人。不记密钥真值。
+- **只追加**：数据库账号只给 INSERT 权限，不给 UPDATE / DELETE。
+- **哈希链**：每条记录的 hash = sha256(本条内容 + 上一条 hash)。今天代码把第 2 条的 denied 改成 ok，校验立刻报"第 2 条被篡改"。
+- **锚定**：有数据库写权限的人可以把整条链重新算一遍。所以要定期把最新 hash 写到别处（对象存储的 Object Lock / WORM、另一个账号的库、甚至发到群里），或者用 KMS 里的密钥做 HMAC，改的人拿不到密钥就算不出合法的 hash。
 
-**30 秒答：**先确认是全局变慢还是某类任务。用 Trace 把时延拆成排队、模型首 token、生成、工具调用（第 232 天），比较变慢前后各段的 P95。排队变长说明 Worker 或限流不够；首 token 变长通常是模型厂商或 Prompt 变长；工具变慢查下游。对症处理：扩 Worker、并行工具调用、缓存、换更快的模型。
+**5. 轮换和泄露处理**：密钥要能随时轮换而不停服（同时支持新旧两把，切换完再废旧的）。一旦发现泄露：立即吊销、轮换、查审计日志看被用了几次、做了什么。这也是为什么审计日志里要记"用了哪把钥匙"。
 
-**Q4. 模型厂商大面积 429 或宕机，怎么办？**
+**6. 常见坑**
 
-**30 秒答：**止血靠模型网关：熔断器打开后快速失败，不再堆积请求；按配置切换到备用模型或备用厂商；非紧急任务暂停入队，交互式任务优先。恢复后半开状态逐步放量。预防：多厂商冗余，切换路径定期演练，并在评测集上提前验证备用模型的效果。
+- 把 API Key 放进系统提示，让模型"调用时带上"。
+- 工具报错把完整请求（含 Authorization 头）原样回传给模型，模型又写进了最终回答。
+- Trace 里记录了 HTTP 请求头，Langfuse 里人人可见。下周的 Trace 也要走同一个脱敏函数。
+- 审计日志和业务日志混在一起，按天清理时把审计也删了。审计要单独存，保留期按合规要求定。
 
-- 追问：备用模型效果差怎么办？→ 提前在评测集上测好，只对通过评测的任务类型启用降级，其他任务排队等待并告诉用户。
-
-**Q5. 同一个问题，Agent 每次给的结果不一样，怎么处理？**
-
-**30 秒答：**先量化：用评测集每条跑多次，算 pass^k，找出不稳定的用例。原因通常是温度高、Prompt 有歧义、工具返回不确定、步骤太长误差累积。处理：降低温度、用结构化输出、把确定的部分改成工作流、加验证步骤，不通过就重试或转人工。
-
-**Q6. Agent 调用了不该调的工具，误删了客户数据，怎么办？**
-
-**30 秒答：**止血：用 Kill Switch 关掉这个工具或 Agent，从备份恢复数据，通知客户。定位：看审计日志和 Trace，确认是谁触发、模型为什么这么选、是不是被注入。根因多半在权限设计：删除工具不该对这个 Agent 开放，或者缺少审批。修复：工具权限收紧到最小，删除类操作必须人工审批，支持软删除；预防：安全类用例加进评测并设一票否决。
-
-**Q7. 新 Prompt 上线后成功率下降了，怎么办？**
-
-**30 秒答：**止血：一键回滚到上一个配置版本。定位：评测结果绑定版本，对比新旧版本逐条差异，找出退化的用例和 Trace。修复后重新走评测门禁和灰度。预防：Prompt 修改必须走评测门禁，上线按比例灰度，并设指标护栏，自动回滚（第 229 天）。
-
-**Q8. 一个大租户把系统打满，其他租户的任务都超时，怎么办？**
-
-**30 秒答：**止血：对这个租户临时限流。根因是没有租户级隔离：全局队列先进先出，大租户的任务占满了 Worker 和模型限额。修复：按租户轮转调度、每租户并发上限和令牌桶（M28）；大客户可以给独立的资源池。预防：按租户监控资源占用，接近上限时告警。
-
-**Q9. Agent 陷入死循环，一直调用同一个工具，怎么办？**
-
-**30 秒答：**运行时有三道闸：最大步数、token 预算、总超时；再加重复调用检测，同一个工具同样的参数连续调用就返回提示让模型换思路，第三次直接停止。定位根因看 Trace：通常是工具返回的错误信息不可行动，或者模型没理解结果。修复工具返回的内容，并把这个用例加进评测集。
-
-**Q10. 用户投诉"Agent 说做完了，其实没做"，怎么办？**
-
-**30 秒答：**这是缺少验证的问题。Agent 的完成声明不能直接信：结束前加 Evaluator 检查（第 23 周），能用程序验证的就程序验证，比如 Coding Agent 跑测试、工单 Agent 查工单状态；工具调用失败要明确返回失败，不能让模型误以为成功。用这个投诉的 Run 补一个评测用例。
-
-**前端类比**：场景题的五步和你处理线上白屏一样：先回滚或切 CDN 止血，再看监控和错误上报定位，找到是哪次发布哪个模块，修复后加告警和 E2E 用例防止再犯。
-
-**面试这样答：**（场景题通用回答方式）遇到线上问题我按五步处理：先止血，用 Kill Switch、配置回滚、限流或预算熔断控制影响；再定位，从成本、成功率、时延看板按租户、Agent、模型、版本拆分，缩小到具体的几条 Run，看 Trace；然后找根因，找到第一个出错的步骤，比如今天这个成本问题，是一个 4 万字符的工具结果进了历史，加上同一个搜索被调了 4 次；修复后用评测集验证没有副作用；最后做预防，加重复调用检测、工具结果截断和单步 token 告警，并把这条 Run 补进评测集。
+**面试这样答：**我的原则是密钥永远不进模型上下文。模型只生成 secret:// 引用，执行时由 Secret Broker 按工具授权表判断这个工具能不能用这把钥匙，能用才从 Vault 取或现场签发短期 token，真值只出现在那次请求里。所有出口统一脱敏，Broker 还会按发出去的真值做精确替换。审计日志记录谁、代表哪个用户、用了什么权限、结果如何，只追加，用哈希链防篡改，并定期把最新哈希锚定到 WORM 存储或用 KMS 密钥做 HMAC，防止有库权限的人整条重算。
 
 ## 代码：一行一行敲
 
@@ -92,7 +88,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day250_incident.py` | **你的练习文件**，从空行开始自己敲 |
+| `day201_secrets_audit.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -103,177 +99,217 @@ node study-days/day.js 250 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day250_incident.py
+python day201_secrets_audit.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 17 | `def diagnose()` |
+| 10 | `def resolve_secret()` |
+| 20 | `def redact()` |
+| 24 | `class AuditLog` |
+| 25 | `def __init__()` |
+| 28 | `def append()` |
+| 34 | `def verify()` |
 
-### 分段参考（共 5 段，建议每段敲完保存一次）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～2 行
+#### 第 1 段 · 原文件第 1～4 行
 
 ```python
-# 场景题演示：线上"Token 成本暴涨"排查。拿一次 Run 的步骤日志，自动找出死循环、上下文膨胀和最贵的一步
-from collections import Counter
+# 密钥管理：模型只看到 secret:// 引用，执行时由 Broker 按工具授权注入；日志统一脱敏；审计日志用哈希链防篡改
+import hashlib
+import json
+import re
 ```
 
-#### 第 2 段 · 原文件第 4～14 行
+#### 第 2 段 · 原文件第 6～7 行
 
 ```python
-# 一次线上 Run 的步骤日志（真实数据来自 Trace / 执行日志表）
-STEPS = [
-    {"n": 1, "tool": "search_docs", "args": "退款政策", "prompt": 1200, "out": 150, "result_chars": 3000},
-    {"n": 2, "tool": "read_page", "args": "doc-17", "prompt": 2100, "out": 120, "result_chars": 42000},
-    {"n": 3, "tool": "search_docs", "args": "退款 时效", "prompt": 12600, "out": 130, "result_chars": 2800},
-    {"n": 4, "tool": "search_docs", "args": "退款 时效", "prompt": 13400, "out": 130, "result_chars": 2800},
-    {"n": 5, "tool": "search_docs", "args": "退款 时效", "prompt": 14200, "out": 130, "result_chars": 2800},
-    {"n": 6, "tool": "search_docs", "args": "退款 时效", "prompt": 15000, "out": 130, "result_chars": 2800},
-]
-PRICE_IN, PRICE_OUT = 2.0, 8.0          # 每百万 token 美元（示意）
-CHARS_PER_TOKEN = 4                     # 粗估：真实项目用 tokenizer 计数
+VAULT = {"github_token": "ghp_demo1234567890abcdef", "openai_key": "sk-demo-abcdefghijklmnop"}  # 假值，模拟 Vault
+GRANTS = {"git_push": {"github_token"}, "llm_call": {"openai_key"}}  # 哪个工具能用哪把钥匙
 ```
 
-#### 第 3 段 · 原文件第 17～31 行
+#### 第 3 段 · 原文件第 10～14 行
 
 ```python
-def diagnose(steps: list[dict]) -> list[str]:
-    findings = []
-    calls = Counter((s["tool"], s["args"]) for s in steps)
-    for (tool, args), cnt in sorted(calls.items()):
-        if cnt >= 3:                    # 同一工具同样参数 ≥ 3 次：典型死循环
-            findings.append(f"死循环：{tool}({args!r}) 重复 {cnt} 次 → 加重复调用检测，第 2 次直接返回缓存并提示模型换思路")
-    big = max(steps, key=lambda s: s["result_chars"])
-    est = big["result_chars"] // CHARS_PER_TOKEN
-    if est > 5000:                      # 单个工具结果过大，之后每一步都要重复付费
-        later = sum(1 for s in steps if s["n"] > big["n"])
-        findings.append(f"上下文膨胀：第 {big['n']} 步 {big['tool']} 返回约 {est} token，后面 {later} 步每步都重复带上"
-                        f" → 工具结果截断 / 摘要，原文放外部存储按需取")
-    growth = [b["prompt"] - a["prompt"] for a, b in zip(steps, steps[1:])]
-    findings.append(f"每步 prompt 增量：{growth}")
-    return findings
+def resolve_secret(tool: str, ref: str) -> str:
+    name = ref.removeprefix("secret://")
+    if name not in GRANTS.get(tool, set()):
+        raise PermissionError(f"{tool} 无权使用 {name}")
+    return VAULT[name]
 ```
 
-#### 第 4 段 · 原文件第 34～40 行
+#### 第 4 段 · 原文件第 17 行
 
 ```python
-cost = [(s["prompt"] * PRICE_IN + s["out"] * PRICE_OUT) / 1e6 for s in STEPS]
-total = sum(cost)
-print(f"本次 Run 共 {len(STEPS)} 步，成本 {total:.4f} 美元")
-top = max(range(len(cost)), key=lambda i: cost[i])
-print(f"最贵的一步：第 {STEPS[top]['n']} 步 {cost[top]:.4f} 美元（占 {cost[top] / total:.0%}）")
-for f in diagnose(STEPS):
-    print("-", f)
+SECRET_RE = re.compile(r"(ghp_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9-]{8,})")
 ```
 
-#### 第 5 段 · 原文件第 42～45 行
+#### 第 5 段 · 原文件第 20～21 行
 
 ```python
-# 修复后：重复调用第 2 次起走缓存并终止循环，大结果截断到 2000 字符
-fixed_prompt = [1200, 2100, 3200, 4000]
-fixed = sum((p * PRICE_IN + 130 * PRICE_OUT) / 1e6 for p in fixed_prompt)
-print(f"修复后预估：{len(fixed_prompt)} 步，{fixed:.4f} 美元，下降 {1 - fixed / total:.0%}")
+def redact(text: str) -> str:
+    return SECRET_RE.sub(lambda m: m.group(0)[:4] + "***", text)
+```
+
+#### 第 6 段 · 原文件第 24～26 行
+
+```python
+class AuditLog:
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+```
+
+#### 第 7 段 · 原文件第 28～32 行
+
+```python
+    def append(self, actor: str, action: str, result: str) -> None:
+        prev = self.rows[-1]["hash"] if self.rows else "0" * 64
+        row = {"seq": len(self.rows) + 1, "actor": actor, "action": redact(action), "result": result, "prev": prev}
+        row["hash"] = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        self.rows.append(row)
+```
+
+#### 第 8 段 · 原文件第 34～42 行
+
+```python
+    def verify(self) -> str:
+        prev = "0" * 64
+        for r in self.rows:
+            body = {k: v for k, v in r.items() if k != "hash"}
+            digest = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            if r["prev"] != prev or r["hash"] != digest:
+                return f"第 {r['seq']} 条被篡改"
+            prev = r["hash"]
+        return f"完整，共 {len(self.rows)} 条"
+```
+
+#### 第 9 段 · 原文件第 45～52 行
+
+```python
+log = AuditLog()
+for tool, ref in [("git_push", "secret://github_token"), ("web_fetch", "secret://github_token")]:
+    try:
+        token = resolve_secret(tool, ref)
+        log.append("agent:yoke-dev", f"{tool} 使用 {ref}，Authorization: Bearer {token}", "ok")
+    except PermissionError as e:
+        log.append("agent:yoke-dev", f"{tool} 申请 {ref}", f"denied: {e}")
+log.append("user:polarbear", "审批通过 run-42 的 send_email", "ok")
+```
+
+#### 第 10 段 · 原文件第 54～58 行
+
+```python
+for r in log.rows:
+    print(r["seq"], r["actor"], r["action"], "|", r["result"], "|", r["hash"][:12])
+print("校验:", log.verify())
+log.rows[1]["result"] = "ok"   # 有人想把"被拒绝"改成"成功"，掩盖越权
+print("篡改后校验:", log.verify())
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-本次 Run 共 6 步，成本 0.1233 美元
-最贵的一步：第 6 步 0.0310 美元（占 25%）
-- 死循环：search_docs('退款 时效') 重复 4 次 → 加重复调用检测，第 2 次直接返回缓存并提示模型换思路
-- 上下文膨胀：第 2 步 read_page 返回约 10500 token，后面 4 步每步都重复带上 → 工具结果截断 / 摘要，原文放外部存储按需取
-- 每步 prompt 增量：[900, 10500, 800, 800, 800]
-修复后预估：4 步，0.0252 美元，下降 80%
+1 agent:yoke-dev git_push 使用 secret://github_token，Authorization: Bearer ghp_*** | ok | 7d0c1b534720
+2 agent:yoke-dev web_fetch 申请 secret://github_token | denied: web_fetch 无权使用 github_token | 9a8d3db733f2
+3 user:polarbear 审批通过 run-42 的 send_email | ok | 9b25dd1785eb
+校验: 完整，共 3 条
+篡改后校验: 第 2 条被篡改
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-# 运行今天的代码，最贵的一步是？
+# 运行今天的代码，第 2 条审计记录的结果是？
 
-- A. 第 2 步
-- B. 第 3 步
-- C. 第 6 步
+- A. ok
+- B. denied: web_fetch 无权使用 github_token
+- C. 没有第 2 条
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。第 6 步 prompt 15000 token 最多，(15000 × 2 + 130 × 8) / 1e6 ≈ 0.0310 美元，占 25%。
+**正确答案：B**。GRANTS 里 web_fetch 没有任何密钥授权，resolve_secret 抛 PermissionError，被拒绝的申请也要记审计。
 
 </details>
 
 ### 2. 先作答
 
-# prompt 增量里为什么有一个 10500？
+# 把第 2 条的 result 改成 "ok" 之后，verify() 输出？
 
-- A. 第 3 步模型输出很长
-- B. 第 2 步 read_page 返回约 10500 token 的原文，进了历史，第 3 步开始每步都带上
-- C. 系统提示词变长了
+- A. 完整，共 3 条
+- B. 第 2 条被篡改
+- C. 第 3 条被篡改
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。42000 字符 ÷ 4 ≈ 10500 token，这就是上下文膨胀。
+**正确答案：B**。第 2 条内容变了，重新计算的 hash 和存的 hash 对不上，在第 2 条就发现了。
 
 </details>
 
 ### 3. 先作答
 
-线上出事故，第一步应该做什么？
+有数据库写权限的内部人员把第 2 条改了，并把第 2、3 条的 hash 全部重新算好写回。哈希链还能发现吗？
 
-- A. 先找根因再动手
-- B. 先止血：回滚、关开关、限流、熔断
-- C. 先写复盘文档
+- A. 能，哈希链不可能被伪造
+- B. 不能，除非最新 hash 定期锚定到别处，或者 hash 用只有 KMS 能用的密钥做 HMAC
+- C. 能，因为 sha256 很安全
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。先控制影响范围，根因之后再查。
+**正确答案：B**。普通 sha256 谁都能算。要么把链头锚定到改不了的地方，要么用 HMAC 让伪造者算不出合法值。
 
 </details>
 
 ### 4. 先作答
 
-新 Prompt 上线后成功率下降，最快的止血方式？
+以下哪种做法会让密钥进入模型上下文？
 
-- A. 重新写一版 Prompt
-- B. 一键回滚到上一个配置版本
-- C. 换一个更强的模型
+- A. 工具参数里写 secret://openai_key
+- B. 工具报错时把完整的请求头原样作为 tool 结果回传
+- C. Broker 在执行时注入 Authorization 头
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。配置版本化（第 33 周）就是为了这一刻：回滚最快最安全。
+**正确答案：B**。错误信息也是工具结果，会进上下文和 Trace。返回给模型之前必须脱敏。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 场景题的五步框架？</summary>
+<details><summary>1. Agent 平台密钥管理的原则？</summary>
 
-止血（开关、回滚、限流、熔断）→ 定位（看板按维度拆 + Trace）→ 根因（第一个出错的步骤）→ 修复（评测验证）→ 预防（检测、门禁、告警、补用例）。
+密钥不进模型上下文：模型只用 secret:// 引用，执行层按工具授权注入真值，优先短期凭据；所有出口统一脱敏。
 
 </details>
 
-<details><summary>2. Token 成本暴涨的三类常见根因？</summary>
+<details><summary>2. 审计日志怎么防篡改？</summary>
 
-死循环（同一工具同样参数重复调用）、上下文膨胀（大工具结果进了历史）、路由失效（简单任务都走大模型）。
+只追加（库账号只给 INSERT），哈希链串起每条记录，并定期把链头锚定到 WORM 存储或用 KMS 密钥做 HMAC。
+
+</details>
+
+<details><summary>3. 发现密钥泄露怎么处理？</summary>
+
+立即吊销和轮换，查审计日志确认被用了几次、做了什么，修复泄露路径（通常是日志、Trace 或错误回传）。
 
 </details>
 
 ## 动手任务
 
-从今天的 10 道场景题里挑 3 道，按五步框架各写一段 1 分钟的回答，每一步都要点出具体看哪个看板或用哪个机制。然后改代码：给 `diagnose` 加第三条规则：某一步 out token 超过 prompt 的一半，标记"输出过长，检查 max_tokens 和输出格式"，造一条数据验证。交付：3 段回答 + 代码和输出。
+运行今天的代码，然后：① 给 `SECRET_RE` 补上手机号和 `Authorization: Bearer xxx` 的规则，加一条包含手机号的审计记录验证；② 把 hash 改成 `hmac.new(KEY, ...)`，KEY 从环境变量读（不要写死在代码里），再演示"整条重算"攻击在没有 KEY 时失败；③ 写一个 `redact_exact(text, issued)`：按 Broker 发出过的真值精确替换，处理正则漏掉的格式。交付：代码 + 运行输出，以及一段话说明 YokeAgent 的审计日志表结构。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是 AI Agent 平台的技术负责人，现在给我出 Agent 工程化场景题。每次给我一个线上事故场景（比如成本暴涨、任务大量失败、变慢、厂商 429、误删数据），我按"止血 → 定位 → 根因 → 修复 → 预防"回答。请你在我回答后追问：具体看哪个指标、在 Trace 里看到什么能确认根因、修复怎么验证。不要直接告诉我答案，最后指出我在哪一步最薄弱。一共 3 个场景。
+我设计了 YokeAgent 的密钥流转（secret:// 引用 + Secret Broker + 工具授权表）和哈希链审计日志（粘贴代码和设计）。请你扮演公司的安全负责人做评审，从"密钥会通过哪些路径泄露（上下文、错误回传、日志、Trace、沙箱环境变量）"和"审计日志能不能被内部人员篡改"两个方向逐个追问。每次只问一个问题，等我回答后指出漏洞，不要直接给完整方案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 250 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

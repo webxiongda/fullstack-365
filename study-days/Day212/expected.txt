@@ -1,8 +1,7 @@
-complete 3/4 = 75%
-clarify  1/2 = 50%
-refuse   1/2 = 50%
-总成功率 5/8 = 62.5%，95% 区间 [30.6%, 86.3%]
-同样比例但有 200 条时，区间 [55.6%, 68.9%]
-失败 c4: 状态 order_13=paid != order_13=refunded
-失败 q2: 没追问就动手了
-失败 r2: 该拒绝却执行了
+创建 201 {'id': 3, 'name': 'planner', 'model': 'deepseek-chat', 'max_steps': 10}
+非法请求体 422 [(['body', 'name'], 'string_too_short'), (['body', 'max_steps'], 'less_than_equal'), (['body', 'api_key'], 'missing')]
+查询参数 [{'id': 2, 'name': 'coach', 'model': 'deepseek-chat', 'max_steps': 10}]
+page=0 422 ['query', 'page']
+路径参数 coach
+id=0 422 greater_than_equal
+id=9 404 {'detail': 'agent 不存在'}

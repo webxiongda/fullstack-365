@@ -1,10 +1,7 @@
-API 返回: {'task_id': 't1', 'status': 'pending'}
-API 返回: {'task_id': 't2', 'status': 'pending'}
-API 返回: {'task_id': 't3', 'status': 'pending'}
-API 返回: {'task_id': 't4', 'status': 'pending'}
-投递后队列长度: 4 t1 状态: pending
-完成顺序: ['t2', 't1', 't4', 't3']
-t1 解析 PDF succeeded by w1
-t2 生成周报 succeeded by w2
-t3 跑 Agent succeeded by w2
-t4 发通知 succeeded by w1
+新建物理连接 conn-1
+conn-1 执行 SELECT 1
+conn-1 执行 SELECT 2（复用，没有新建）
+新建物理连接 conn-2
+借出 2 个，空闲 0
+获取连接超时：池已满 2 个
+归还后空闲 2，累计创建 2

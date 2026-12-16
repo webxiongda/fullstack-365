@@ -1,59 +1,80 @@
-# 背压与过载保护：请求 4 个/秒，处理能力只有 2 个/秒。对比"无界队列"、"有界 + 拒绝"、"有界 + 等待"、"过期丢弃"
+# 第 12 天：上下文管理器 with 与异常体系
 import asyncio
-import selectors
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 
 
-class FakeTimeLoop(asyncio.SelectorEventLoop):
-    """假时钟：没事可做时直接把时间拨到下一个定时器，顺序完全确定"""
-    def __init__(self) -> None:
-        self.now, sel = 0.0, selectors.DefaultSelector()
-        real = sel.select
-        def select(timeout=None):
-            self.now += timeout or 0
-            return real(0)
-        sel.select = select
-        super().__init__(sel)
-    def time(self) -> float: return self.now
+# 1. 自定义异常体系：业务异常都继承一个根，调用方可以按层级捕获
+class YokeError(Exception): ...  # YokeAgent 所有业务异常的基类
 
 
-async def simulate(mode: str) -> None:
-    loop = asyncio.get_running_loop()
-    q: asyncio.Queue[float] = asyncio.Queue(maxsize=0 if mode in ("无界队列", "过期丢弃") else 4)
-    stats = {"accepted": 0, "rejected": 0, "expired": 0, "max_depth": 0}
-    waits: list[float] = []
-
-    async def worker() -> None:
-        while True:
-            enq_at = await q.get()
-            waited = loop.time() - enq_at
-            if mode == "过期丢弃" and waited > 2:   # 用户早就不等了，做了也白做
-                stats["expired"] += 1
-            else:
-                waits.append(waited)
-                await asyncio.sleep(1)             # 每个请求处理 1 秒，2 个 Worker = 2 个/秒
-            q.task_done()
-
-    workers = [asyncio.create_task(worker()) for _ in range(2)]
-    for _ in range(20):                            # 5 秒内来 20 个请求
-        if mode == "有界 + 等待":
-            await q.put(loop.time())               # 队列满就让生产者等：压力传回上游
-            stats["accepted"] += 1
-        else:
-            try:
-                q.put_nowait(loop.time())
-                stats["accepted"] += 1
-            except asyncio.QueueFull:
-                stats["rejected"] += 1             # 直接回 429 + Retry-After，比让用户干等好
-        stats["max_depth"] = max(stats["max_depth"], q.qsize())
-        await asyncio.sleep(0.25)
-    produced_at = loop.time()
-    await q.join()
-    for w in workers:
-        w.cancel()
-    print(f"{mode:8}| 接收 {stats['accepted']:2} 拒绝 {stats['rejected']:2} 过期 {stats['expired']} "
-          f"| 队列最深 {stats['max_depth']:2} | 最长排队 {max(waits):.2f}s | "
-          f"生产者 {produced_at:.1f}s 发完，全部处理完 {loop.time():.1f}s")
+class ToolError(YokeError): ...
 
 
-for mode in ["无界队列", "有界 + 拒绝", "有界 + 等待", "过期丢弃"]:
-    asyncio.run(simulate(mode), loop_factory=FakeTimeLoop)
+class BudgetExceeded(YokeError): ...
+
+
+# 2. try / except / else / finally 的执行顺序
+for b in (3, 0):
+    try:
+        result = 6 // b
+    except ZeroDivisionError:
+        print("  except：除数为 0")
+    else:
+        print("  else：没出错才执行，结果", result)
+    finally:
+        print("  finally：无论如何都执行")
+
+
+# 3. raise ... from：把底层异常包成业务异常，保留原始原因（类似 JS 的 new Error(msg, { cause })）
+def call_tool(name: str) -> str:
+    try:
+        return {"search": "ok"}[name]
+    except KeyError as e:
+        raise ToolError(f"工具 {name} 未注册") from e
+
+
+try:
+    call_tool("shell")
+except YokeError as e:  # 捕获基类，子类都能接住
+    print(type(e).__name__, "|", e, "| 原因：", repr(e.__cause__))
+
+
+# 4. 类写法的上下文管理器：__enter__ 进入，__exit__ 一定会执行
+class Sandbox:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __enter__(self) -> "Sandbox":
+        print(f"  创建沙箱 {self.name}")
+        return self  # 返回值就是 as 后面的变量
+
+    def __exit__(self, exc_type: type[BaseException] | None, *_: object) -> bool:
+        print(f"  销毁沙箱 {self.name}，异常：{exc_type.__name__ if exc_type else None}")
+        return exc_type is BudgetExceeded  # 返回 True 表示"异常我处理了，别往外抛"
+
+
+with Sandbox("a") as box:
+    print("  在沙箱里运行", box.name)
+with Sandbox("b"):
+    raise BudgetExceeded("超出预算")  # 被 __exit__ 吞掉
+print("BudgetExceeded 被吞掉，程序继续")
+
+
+# 5. 生成器写法：yield 之前是 enter，之后（放 finally 里）是 exit
+@contextmanager
+def run_scope(run_id: str) -> Iterator[list[str]]:
+    logs: list[str] = [f"open {run_id}"]
+    try:
+        yield logs
+    finally:
+        logs.append(f"close {run_id}")
+        print("  run_scope 日志：", logs)
+
+
+with suppress(ToolError), run_scope("r1") as logs:  # suppress：指定的异常直接忽略
+    logs.append("step 1")
+    call_tool("shell")
+# 6. except Exception 接不住 Ctrl+C 和协程取消，这是故意的设计
+print("KeyboardInterrupt 是 Exception 子类吗？", issubclass(KeyboardInterrupt, Exception))
+print("CancelledError 是 Exception 子类吗？", issubclass(asyncio.CancelledError, Exception))

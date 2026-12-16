@@ -1,8 +1,11 @@
-段数: 3
-header: {"alg":"HS256","typ":"JWT"}
-payload: {"sub":"u_1","tid":"t_acme","role":"member","iat":1700000000,"exp":1700000900}
-校验通过: u_1
-篡改角色 -> 签名不匹配
-alg=none -> 不接受的算法 none
-过期 16 分钟后 -> token 已过期
-乱传字符串 -> 格式错误：必须是三段
+age 18          → OK 18
+age 300         → ERROR 1264 Out of range value for column 'age'
+age -1          → ERROR 1264 Out of range value for column 'age'
+nickname 张小明  → OK 3 个字符 / 9 字节
+nickname 小熊😀  → OK 3 个字符 / 10 字节
+utf8 表存 😀     → ERROR 1366 Incorrect string value for column 'nickname'
+nickname 太长了啊啊 → ERROR 1406 Data too long for column 'nickname'
+price 19.995    → OK 20.00
+price 123456789 → ERROR 1264 Out of range value for column 'price'
+views 30 亿     → ERROR 1264 Out of range value for column 'views'
+对比 DOUBLE     → 0.30000000000000004

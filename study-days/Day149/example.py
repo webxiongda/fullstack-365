@@ -1,60 +1,45 @@
-# 长期记忆三类：语义（事实/偏好）、情景（发生过的事）、程序（做事的规则），用假向量检索
-import hashlib
+# 检索指标手算：Hit@k、Recall@k、MRR、nDCG@k；用固定的小评测集对比两种检索
 import math
-from dataclasses import dataclass
 
+# 每题的 gold 片段（无答案题不参与检索指标，单独统计拒答率）
+GOLD = {"q1": {"c1"}, "q2": {"c2"}, "q3": {"c1", "c3"}, "q4": {"c4"}, "q5": {"c5"}}
+# 两种检索器对每道题返回的排序结果（真实项目里是跑出来的，这里固定下来方便核对）
+RUNS = {
+    "纯向量": {"q1": ["c1", "c2", "c3"], "q2": ["c1", "c3", "c2"], "q3": ["c1", "c2", "c4"],
+             "q4": ["c2", "c3", "c1"], "q5": ["c9", "c5", "c1"]},
+    "混合+RRF": {"q1": ["c1", "c3", "c2"], "q2": ["c2", "c1", "c3"], "q3": ["c3", "c1", "c2"],
+               "q4": ["c2", "c4", "c1"], "q5": ["c5", "c9", "c2"]},
+}
 
-def embed(text: str, dim: int = 64) -> list[float]:
-    # 假 Embedding：每个字符按 md5 落到一个桶里计数，再归一化；相同的字越多越相似
-    v = [0.0] * dim
-    for ch in text:
-        v[int(hashlib.md5(ch.encode()).hexdigest(), 16) % dim] += 1
-    n = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [x / n for x in v]
+def hit_at_k(ranked: list[str], gold: set[str], k: int) -> float:
+    return 1.0 if set(ranked[:k]) & gold else 0.0        # top k 里至少命中一个
 
+def recall_at_k(ranked: list[str], gold: set[str], k: int) -> float:
+    return len(set(ranked[:k]) & gold) / len(gold)       # 应命中的片段找回了几成
 
-def cosine(a: list[float], b: list[float]) -> float:
-    return sum(x * y for x, y in zip(a, b))
+def reciprocal_rank(ranked: list[str], gold: set[str]) -> float:
+    for i, c in enumerate(ranked, 1):
+        if c in gold:
+            return 1 / i                                   # 第一个命中排第几，取倒数
+    return 0.0
 
+def ndcg_at_k(ranked: list[str], gold: set[str], k: int) -> float:
+    dcg = sum(1 / math.log2(i + 1) for i, c in enumerate(ranked[:k], 1) if c in gold)
+    ideal = sum(1 / math.log2(i + 1) for i in range(1, min(len(gold), k) + 1))
+    return dcg / ideal
 
-@dataclass
-class Memory:
-    kind: str  # semantic / episodic / procedural
-    text: str
-    vec: list[float]
+def evaluate(run: dict[str, list[str]], k: int) -> dict[str, float]:
+    n = len(GOLD)
+    return {f"Hit@{k}": sum(hit_at_k(run[q], g, k) for q, g in GOLD.items()) / n,
+            f"Recall@{k}": sum(recall_at_k(run[q], g, k) for q, g in GOLD.items()) / n,
+            "MRR": sum(reciprocal_rank(run[q], g) for q, g in GOLD.items()) / n,
+            f"nDCG@{k}": sum(ndcg_at_k(run[q], g, k) for q, g in GOLD.items()) / n}
 
-
-class LongTermMemory:
-    def __init__(self) -> None:
-        self.items: dict[tuple[str, str], list[Memory]] = {}  # 命名空间 (租户, 用户)
-
-    def add(self, ns: tuple[str, str], kind: str, text: str) -> None:
-        self.items.setdefault(ns, []).append(Memory(kind, text, embed(text)))
-
-    def search(self, ns: tuple[str, str], query: str, kind: str, k: int = 1) -> list[tuple[float, str]]:
-        q = embed(query)
-        hits = [(round(cosine(q, m.vec), 3), m.text) for m in self.items.get(ns, []) if m.kind == kind]
-        return sorted(hits, reverse=True)[:k]
-
-
-ltm = LongTermMemory()
-ns = ("acme", "u_bear")
-ltm.add(ns, "semantic", "用户偏好 TypeScript，回答里的代码用 TS 写")
-ltm.add(ns, "semantic", "用户在武汉，时区 Asia/Shanghai")
-ltm.add(ns, "episodic", "12-20 部署 YokeAgent 失败：8000 端口被占用，换 8001 解决")
-ltm.add(ns, "episodic", "12-22 RAG 召回差：切片太大，改成 500 字后变好")
-ltm.add(ns, "procedural", "部署前先跑 lsof -i 检查端口，再 docker compose up")
-ltm.add(ns, "procedural", "改完代码先跑 ruff 和 pytest 再提交")
-
-query = "部署又失败了，端口好像被占用"
-print("query:", query)
-for kind in ["semantic", "episodic", "procedural"]:
-    print(f"{kind:>10}:", ltm.search(ns, query, kind))
-
-# 组装进 Prompt：三类记忆放在不同段落，模型知道哪个是事实、哪个是经验、哪个是规则
-profile = ltm.search(ns, "代码用什么语言写", "semantic")[0][1]
-episode = ltm.search(ns, query, "episodic")[0][1]
-rule = ltm.search(ns, query, "procedural")[0][1]
-print("--- system prompt ---")
-print(f"[用户事实] {profile}\n[相关经历] {episode}\n[操作规程] {rule}")
-print("别的用户查不到:", ltm.search(("acme", "u_other"), query, "episodic"))
+print("q3 纯向量逐题:", "Hit@1", hit_at_k(RUNS["纯向量"]["q3"], GOLD["q3"], 1),
+      "Recall@3", recall_at_k(RUNS["纯向量"]["q3"], GOLD["q3"], 3), "RR", reciprocal_rank(RUNS["纯向量"]["q3"], GOLD["q3"]))
+print("q2 纯向量 RR:", round(reciprocal_rank(RUNS["纯向量"]["q2"], GOLD["q2"]), 4))
+for k in (1, 3):
+    for name, run in RUNS.items():
+        print(f"k={k} {name}", {m: round(v, 4) for m, v in evaluate(run, k).items()})
+bad = [q for q in GOLD if reciprocal_rank(RUNS["纯向量"][q], GOLD[q]) < 1]
+print("纯向量第一名没命中的题:", bad)

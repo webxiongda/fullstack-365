@@ -1,59 +1,52 @@
-# Trace / Span 入门：用 OpenTelemetry SDK 记录一次 Agent Run，导出到内存，再按父子关系打印调用树
-from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import SpanKind, Status, StatusCode
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-
-exporter = InMemorySpanExporter()                     # 测试用：span 结束后存进内存，生产换成 OTLP 导出器
-provider = TracerProvider(resource=Resource.create({"service.name": "yoke-agent"}))
-provider.add_span_processor(SimpleSpanProcessor(exporter))
-tracer = provider.get_tracer("yoke.runtime")
-propagator = TraceContextTextMapPropagator()
+"""GIL：IO 密集用线程，CPU 密集用进程。只打印结果和"快没快"，不打印具体耗时。"""
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 
-def tool_server(headers: dict[str, str], query: str) -> str:
-    # 模拟另一个服务（MCP 工具服务）：从请求头里取出 traceparent，接到同一条 Trace 上
-    ctx = propagator.extract(headers)
-    with tracer.start_as_current_span("mcp.search_jobs", context=ctx, kind=SpanKind.SERVER) as span:
-        span.set_attribute("tool.query", query)
-        return "12 条"
+def fake_io(task_id: int) -> str:
+    time.sleep(0.2)  # 模拟等 HTTP / 数据库：sleep 时会释放 GIL
+    return f"task{task_id}"
 
 
-with tracer.start_as_current_span("agent.run", attributes={"run.id": "run-42", "agent": "job-scout"}):
-    with tracer.start_as_current_span("llm.chat", kind=SpanKind.CLIENT) as span:
-        span.set_attributes({"gen_ai.request.model": "fake-4o", "gen_ai.usage.input_tokens": 820})
-    with tracer.start_as_current_span("tool.search_jobs", kind=SpanKind.CLIENT):
-        headers: dict[str, str] = {}
-        propagator.inject(headers)                    # 把当前 Trace 上下文写进 HTTP 头
-        version, trace_id, parent_id, flags = headers["traceparent"].split("-")
-        print("traceparent 各段长度:", [len(version), len(trace_id), len(parent_id), len(flags)],
-              "| 已采样:", bool(int(flags, 16) & 1))
-        tool_server(headers, "武汉 Agent")
-    with tracer.start_as_current_span("tool.fetch_jd") as span:
-        try:
-            raise TimeoutError("site_a 5s 无响应")
-        except TimeoutError as e:
-            span.record_exception(e)                  # 异常记成 span 上的 event
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-
-spans = exporter.get_finished_spans()                 # 按"结束顺序"排列：子 span 先结束
-print("span 数:", len(spans), "| 同一条 Trace:", len({s.context.trace_id for s in spans}) == 1)
-children: dict[int | None, list] = {}
-for s in spans:
-    children.setdefault(s.parent.span_id if s.parent else None, []).append(s)
+def cpu_heavy(n: int) -> int:
+    return sum(i * i for i in range(n))  # 纯计算，一直占着 GIL
 
 
-def show(span, depth: int = 0) -> None:
-    parts = [span.name, f"[{span.kind.name}]", span.status.status_code.name]
-    if span.status.description:
-        parts.append(f"({span.status.description})")
-    parts += [f"{k}={v}" for k, v in span.attributes.items()]
-    parts += [f"event:{e.name}" for e in span.events]
-    print("  " * depth + " ".join(parts))
-    for c in children.get(span.context.span_id, []):
-        show(c, depth + 1)
+def timed(fn: Callable[[], object]) -> tuple[object, float]:
+    start = time.perf_counter()
+    result = fn()
+    return result, time.perf_counter() - start
 
 
-show(children[None][0])
+if __name__ == "__main__":  # 多进程在 macOS / Windows 用 spawn 启动，必须有这个保护
+    # 1. IO 密集：5 个任务串行约 1 秒，线程池并发约 0.2 秒
+    serial, t_serial = timed(lambda: [fake_io(i) for i in range(5)])
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        threaded, t_thread = timed(lambda: list(pool.map(fake_io, range(5))))
+    print("线程结果:", threaded)
+    print("线程池比串行快 3 倍以上:", t_serial / t_thread > 3)
+
+    # 2. 线程共享内存：多个线程改同一个变量要加锁
+    counter = 0
+    lock = threading.Lock()
+
+    def add_many() -> None:
+        global counter
+        for _ in range(100_000):
+            with lock:  # 不加锁时 counter += 1 不是原子操作，结果可能偏小
+                counter += 1
+
+    threads = [threading.Thread(target=add_many) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print("加锁计数:", counter)
+
+    # 3. CPU 密集：进程池让多个核同时算，每个进程有自己的解释器和 GIL
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(cpu_heavy, [10, 100, 1000, 10_000]))
+    print("进程结果:", results)
+    print("当前线程:", threading.current_thread().name)

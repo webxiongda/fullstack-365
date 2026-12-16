@@ -1,21 +1,21 @@
-# Day 326 · 薄弱点补强（四）
+# Day 326 · 手写代码题
 
-> 第 47 周 · 投递与面试（二） ｜ 阶段 P6 · 投递与面试
-> 日期：2027-11-04（周四） ｜ 类型：课程日
+> 第 47 周 · 面试冲刺（二） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-11-11（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：补齐第二个示例短板：RAG 检索评测指标和 RRF 融合。能手算 Recall@k、MRR、Hit@k，写出 RRF 公式，解释为什么融合后召回上去了但 MRR 没变、下一步该加 Rerank
+**今天学完你要能做到**：15 分钟内手写并讲清 LRU、生产者消费者、线程安全单例、令牌桶四道大厂高频手写题
 
-**为什么值得学**：RAG 面试几乎必问"你怎么评估检索效果""混合检索怎么融合"；只会说"用了 RRF，效果变好了"而说不出指标和公式，会被判断为没做过评测
+**为什么值得学**：手写题是一面的筛子，写不出来基本直接挂；面试官看的不只是能跑，还有边界、并发安全和你边写边讲的能力
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Recall@k、Hit@k、MRR 分别看什么？
-2. RRF 公式和优点？
-3. 融合后召回高了但 MRR 没变怎么办？
+1. LRU 为什么用 HashMap + 双向链表？
+2. DCL 单例为什么要 volatile？
+3. wait 为什么要放在 while 里？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,64 +23,36 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Recall@k | 前 k 条结果里，找回了标准答案的几成（一个问题可以有多个标准答案） |
-| Hit@k（命中率） | 前 k 条里至少有一条是标准答案就算 1，否则 0 |
-| MRR | Mean Reciprocal Rank：第一个正确答案排第几，取倒数再平均。排第 1 得 1，排第 2 得 0.5 |
-| RRF | Reciprocal Rank Fusion：每路检索按名次给分 1 / (k + 名次)，加起来排序，k 常取 60 |
-| Rerank | 召回之后用更贵更准的模型（交叉编码器）对候选重新排序 |
+| DCL | 双重检查锁：锁外判一次空、锁内再判一次，只在第一次创建时加锁 |
+| 指令重排 | CPU 和编译器为了快，会调换互不依赖的指令顺序 |
 
-**结论**：检索评测要分开看**"找没找到"（Recall / Hit）**和**"排得靠不靠前"（MRR）**。RRF 擅长把两路互补的结果合在一起提高召回，但它只看名次、不懂语义，排序质量还要靠 Rerank。这正是今天代码的结果：RRF 把 Recall@3 从 0.75 提到 1.0，MRR 却还是 0.625。
+**先说结论**：手写题的评分顺序是 **正确 → 边界 → 并发安全 → 复杂度 → 好不好测**。动笔前先花 30 秒说思路和数据结构，面试官认可了再写。
 
-#### 1. 薄弱点卡（示例）
+| 题目 | 核心思路 | 必讲的点 | 常见追问 |
+| --- | --- | --- | --- |
+| LRU 缓存 | HashMap 找节点 O(1) + 双向链表调顺序 O(1)，头部最新、尾部最旧 | 哨兵头尾节点省去判空；get 也要把节点移到头部；满了先删尾再插入 | 线程安全怎么做（加锁或分段）；Java 里用 LinkedHashMap 怎么写 |
+| 生产者消费者 | synchronized + wait / notifyAll 实现有界缓冲区 | 判断条件必须用 while：一是防虚假唤醒（没人通知也可能醒）；二是防被抢先，notifyAll 唤醒两个消费者，第一个取走唯一的元素，第二个醒来时队列又空了；用 notifyAll，避免只唤醒同类线程导致卡死 | 换成 ReentrantLock + 两个 Condition；直接用 BlockingQueue |
+| 线程安全单例 | 双重检查锁 + volatile，或静态内部类 | new 分三步：分配内存 → 执行构造 → 把地址赋给引用；后两步没有依赖，可能被重排成先赋值再构造。volatile 禁止这种重排，否则别的线程在锁外判空看到非空，拿到半初始化对象 | 枚举单例为什么能防反射和序列化破坏 |
+| 令牌桶限流 | 按时间差补令牌，上限为桶容量，有令牌才放行 | 时间从参数传入，方便测试；允许突发流量（桶满时一次放行容量个） | 和漏桶、滑动窗口的区别；分布式下用 Redis + Lua |
 
-| 项 | 内容 |
-| --- | --- |
-| 来源 | 面试追问："你说混合检索效果更好，好多少？怎么算的？RRF 里的 60 是什么？" |
-| 当时的回答 | "准确率高了不少，60 是官方推荐值" |
-| 差在哪 | 没区分召回和排序指标；没有基线和数字；不知道 k 的作用 |
-| 对应课程 | 第 81 天（混合检索与 RRF）、第 93 天（召回率、MRR 与命中率）、第 94 天（忠实度） |
-| 补强目标 | 能手算 4 个问题的三种指标；能讲清 RRF 公式和 k 的作用；能说出下一步优化 |
-
-#### 2. 补原理：三个指标手算一遍
-
-以今天代码里 BM25 的结果为例（看前 3 条）：
-
-| 问题 | 标准答案 | BM25 前 3 | Recall@3 | 倒数排名 |
-| --- | --- | --- | --- | --- |
-| q1 退款流程 | d3 | d1, **d3**, d9 | 1 | 1/2 |
-| q2 最大步数配置 | d7, d8 | **d8**, d4, d1 | 0.5 | 1 |
-| q3 错误码 E1024 | d5 | **d5**, d6, d1 | 1 | 1 |
-| q4 申请沙箱权限 | d2 | d6, d4, d9 | 0 | 0 |
-| **平均** |  |  | **0.625** | **MRR 0.625** |
-
-可以看出两路检索的性格：**BM25 擅长精确词**（错误码 E1024 排第 1），**向量擅长同义改写**（"申请"和文档里的"开通"），所以它们漏的问题不一样，这是融合有效的前提。
-
-#### 3. RRF 公式和 k 的作用
+**LRU 追问：LinkedHashMap 版**（面试官常问"如果允许用 JDK 呢"）：
 
 ```
-score(d) = Σ  1 / (k + rank_i(d))      对每一路检索 i 求和，rank 从 1 开始
-k = 60 时：第 1 名 1/61 ≈ 0.0164，第 2 名 1/62 ≈ 0.0161，第 3 名 1/63 ≈ 0.0159
+class LRU<K, V> extends LinkedHashMap<K, V> {
+    private final int cap;
+    LRU(int cap) { super(16, 0.75f, true); this.cap = cap; } // true = 按访问顺序
+    @Override
+    protected boolean removeEldestEntry(Map.Entry<K, V> e) { return size() > cap; }
+}
 ```
 
-- **只用名次不用原始分数**：BM25 分数可能是 12.3，余弦相似度是 0.82，量纲不同没法直接加，RRF 绕开了归一化。
-- **k 越大，名次之间差距越小**，越看重"被几路同时召回"；k 越小越看重"在某一路排第一"。60 是论文里实验效果稳的经验值，可以在自己的评测集上调。
-- q3 融合后 d6 反超了 d5：因为 d6 在两路里都出现（第 2 + 第 1），d5 只在 BM25 里排第 1。这就是 RRF 的副作用，**排序要靠 Rerank 修**。
+**单例追问：静态内部类**：`private static class Holder { static final Config I = new Config(); }`，第一次调用 `Holder.I` 时才加载内部类，类加载本身是线程安全的，不用写锁。
 
-#### 4. 落到 YokeAgent 知识库
+**其他常考**：两个线程交替打印 1～100（wait / notify 或信号量）、手写阻塞队列、写一个会死锁的例子再修复、快排和归并；前端方向还有 Promise.all、防抖节流、深拷贝、发布订阅。
 
-- 评测集：每个问题标 1～3 个标准文档 id，至少 50 题，覆盖错误码、同义改写、多文档答案三类。
-- CI 里跑：Recall@5 和 MRR 低于基线 2 个百分点就报警；改切片、改 Embedding 模型都要重跑。
-- 检索指标只管"找到"，答案对不对还要看**忠实度和答案相关性**（第 94 天，LLM-as-Judge），两层都要有。
+**边写边讲的节奏**：说数据结构 → 写骨架和方法签名 → 写主流程 → 主动说边界（容量为 0、key 已存在、并发）→ 用一个小例子走一遍。写完不说话等面试官看，是最常见的减分项。
 
-#### 5. 检验题
-
-| 题目 | 标准答案 |
-| --- | --- |
-| Recall 高、MRR 低说明什么？ | 能找到但排得靠后，加 Rerank 或调融合权重 |
-| 为什么 RRF 不直接加原始分数？ | 两路分数量纲不同，名次可比，免去归一化 |
-| 一个问题有 2 个标准答案，前 3 只找到 1 个，Recall@3 和 Hit@3 是多少？ | Recall@3 = 0.5，Hit@3 = 1 |
-
-**面试这样答：**（题目：混合检索你怎么评估、怎么融合？）我用 50 题的检索评测集，每题标好标准文档，分两类指标看：Recall@k 和命中率看找没找到，MRR 看第一个正确答案排多靠前。BM25 擅长错误码这种精确词，向量擅长同义改写，两路漏的问题不同，所以用 RRF 融合：每路按 1/(60 + 名次) 给分再相加，只看名次，不用处理分数量纲。融合后召回明显上去，但 MRR 不一定变好，因为 RRF 不懂语义，所以后面再接 Rerank 修排序，每次改动都在 CI 里和基线比。
+**面试这样答：**（LRU）"我用 HashMap 加双向链表。HashMap 存 key 到节点，保证 O(1) 找到；链表头部放最近用的，尾部放最久没用的。get 命中后把节点移到头部；put 时 key 存在就更新并移到头部，不存在时如果满了先删尾节点和它在 Map 里的 key，再插到头部。头尾用哨兵节点，省掉判空。要线程安全的话，最简单是方法加锁，并发高时可以按 key 分段。"
 
 ## 代码：一行一行敲
 
@@ -89,8 +61,8 @@ k = 60 时：第 1 名 1/61 ≈ 0.0164，第 2 名 1/62 ≈ 0.0161，第 3 名 1
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day326_rag_metrics.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `HandWrite.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -101,194 +73,227 @@ node study-days/day.js 326 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day326_rag_metrics.py
+java HandWrite.java
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 24 | `def rrf()` |
-| 32 | `def evaluate()` |
+| 8 | `class Node` |
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```python
-# 薄弱点补强：Recall@k、MRR、命中率怎么算，RRF 融合为什么能互补
-# 检索结果是手写的固定排名（代替真实 BM25 和向量检索），保证输出确定
+```java
+import java.util.*;
+import java.util.concurrent.*;
 ```
 
 #### 第 2 段 · 原文件第 4～19 行
 
-```python
-GOLD: dict[str, set[str]] = {           # 每个问题的标准答案文档
-    "q1 退款流程": {"d3"},
-    "q2 Agent 最大步数配置": {"d7", "d8"},
-    "q3 错误码 E1024": {"d5"},
-    "q4 怎么申请沙箱权限": {"d2"},
+```java
+// 大厂四道高频手写题：LRU、生产者消费者、线程安全单例、令牌桶限流
+public class HandWrite {
+    // ① LRU：HashMap 负责 O(1) 查找，双向链表负责 O(1) 调整顺序；头部最新，尾部最旧
+    static class LRU {
+        class Node { int k, v; Node prev, next; Node(int k, int v) { this.k = k; this.v = v; } }
+        final int cap; final Map<Integer, Node> map = new HashMap<>();
+        final Node head = new Node(0, 0), tail = new Node(0, 0); // 哨兵节点，省掉判空
+        LRU(int cap) { this.cap = cap; head.next = tail; tail.prev = head; }
+        void unlink(Node n) { n.prev.next = n.next; n.next.prev = n.prev; }
+        void addFirst(Node n) { n.next = head.next; n.prev = head; head.next.prev = n; head.next = n; }
+        int get(int k) { Node n = map.get(k); if (n == null) return -1; unlink(n); addFirst(n); return n.v; }
+        void put(int k, int v) {
+            Node n = map.get(k);
+            if (n != null) { n.v = v; unlink(n); addFirst(n); return; }
+            if (map.size() == cap) { Node old = tail.prev; unlink(old); map.remove(old.k); } // 淘汰最久没用的
+            n = new Node(k, v); map.put(k, n); addFirst(n);
+```
+
+#### 第 3 段 · 原文件第 20～22 行
+
+```java
+        }
+        public String toString() { StringBuilder sb = new StringBuilder(); for (Node n = head.next; n != tail; n = n.next) sb.append(n.k).append(' '); return sb.toString().trim(); }
+    }
+```
+
+#### 第 4 段 · 原文件第 24～30 行
+
+```java
+    // ② 生产者消费者：wait / notifyAll 手写有界缓冲区，判断条件必须用 while 防虚假唤醒
+    static class Buffer {
+        final Deque<Integer> q = new ArrayDeque<>(); final int cap;
+        Buffer(int cap) { this.cap = cap; }
+        synchronized void put(int x) throws InterruptedException { while (q.size() == cap) wait(); q.addLast(x); notifyAll(); }
+        synchronized int take() throws InterruptedException { while (q.isEmpty()) wait(); int x = q.removeFirst(); notifyAll(); return x; }
+    }
+```
+
+#### 第 5 段 · 原文件第 32～40 行
+
+```java
+    // ③ 单例：双重检查锁，volatile 防止"先赋值引用、后执行构造"的指令重排
+    static class Config {
+        private static volatile Config instance;
+        private Config() {}
+        static Config get() {
+            if (instance == null) { synchronized (Config.class) { if (instance == null) instance = new Config(); } }
+            return instance;
+        }
+    }
+```
+
+#### 第 6 段 · 原文件第 42～50 行
+
+```java
+    // ④ 令牌桶：按时间差补令牌，有令牌才放行；时间从外部传入，方便测试
+    static class TokenBucket {
+        final long capacity, ratePerSec; double tokens; long lastMs;
+        TokenBucket(long capacity, long ratePerSec, long nowMs) { this.capacity = capacity; this.ratePerSec = ratePerSec; this.tokens = capacity; this.lastMs = nowMs; }
+        synchronized boolean tryAcquire(long nowMs) {
+            tokens = Math.min(capacity, tokens + (nowMs - lastMs) * ratePerSec / 1000.0); lastMs = nowMs;
+            if (tokens >= 1) { tokens -= 1; return true; } return false;
+        }
+    }
+```
+
+#### 第 7 段 · 原文件第 52～54 行
+
+```java
+    public static void main(String[] args) throws Exception {
+        LRU lru = new LRU(2); lru.put(1, 1); lru.put(2, 2); lru.get(1); lru.put(3, 3);
+        System.out.println("① LRU 链表（新→旧）：" + lru + "，get(2)=" + lru.get(2));
+```
+
+#### 第 8 段 · 原文件第 56～60 行
+
+```java
+        Buffer buf = new Buffer(2); int[] sum = {0};
+        Thread producer = new Thread(() -> { try { for (int i = 1; i <= 100; i++) buf.put(i); } catch (InterruptedException ignored) {} });
+        Thread consumer = new Thread(() -> { try { for (int i = 0; i < 100; i++) sum[0] += buf.take(); } catch (InterruptedException ignored) {} });
+        producer.start(); consumer.start(); producer.join(); consumer.join();
+        System.out.println("② 消费总和：" + sum[0] + "（1 加到 100 应为 5050）");
+```
+
+#### 第 9 段 · 原文件第 62～66 行
+
+```java
+        Set<Config> seen = ConcurrentHashMap.newKeySet(); CountDownLatch go = new CountDownLatch(1);
+        List<Thread> ts = new ArrayList<>();
+        for (int i = 0; i < 50; i++) { Thread t = new Thread(() -> { try { go.await(); seen.add(Config.get()); } catch (InterruptedException ignored) {} }); ts.add(t); t.start(); }
+        go.countDown(); for (Thread t : ts) t.join();
+        System.out.println("③ 50 个线程拿到的实例个数：" + seen.size());
+```
+
+#### 第 10 段 · 原文件第 68～73 行
+
+```java
+        TokenBucket tb = new TokenBucket(3, 2, 0); StringBuilder sb = new StringBuilder();
+        long[] times = {0, 0, 0, 0, 500, 1000, 1000, 1000}; // 前 4 个同时到，之后每 500ms 补 1 个
+        for (long t : times) sb.append(tb.tryAcquire(t) ? "通过 " : "拒绝 ");
+        System.out.println("④ 令牌桶（容量 3，每秒 2 个）：" + sb.toString().trim());
+    }
 }
-BM25: dict[str, list[str]] = {          # 关键词检索：精确词（错误码）很强
-    "q1 退款流程": ["d1", "d3", "d9"],
-    "q2 Agent 最大步数配置": ["d8", "d4", "d1"],
-    "q3 错误码 E1024": ["d5", "d6", "d1"],
-    "q4 怎么申请沙箱权限": ["d6", "d4", "d9"],
-}
-VECTOR: dict[str, list[str]] = {        # 向量检索：同义改写（申请 / 开通）很强
-    "q1 退款流程": ["d3", "d1", "d4"],
-    "q2 Agent 最大步数配置": ["d7", "d9", "d8"],
-    "q3 错误码 E1024": ["d6", "d9", "d4"],
-```
-
-#### 第 3 段 · 原文件第 20～21 行
-
-```python
-    "q4 怎么申请沙箱权限": ["d2", "d6", "d1"],
-}
-```
-
-#### 第 4 段 · 原文件第 24～29 行
-
-```python
-def rrf(*rankings: list[str], k: int = 60) -> list[str]:
-    score: dict[str, float] = {}
-    for ranking in rankings:
-        for rank, doc in enumerate(ranking, start=1):
-            score[doc] = score.get(doc, 0.0) + 1 / (k + rank)  # 只看名次，不看原始分数
-    return sorted(score, key=lambda d: (-score[d], d))
-```
-
-#### 第 5 段 · 原文件第 32～42 行
-
-```python
-def evaluate(name: str, runs: dict[str, list[str]], k: int = 3) -> None:
-    recall = mrr = hit = 0.0
-    for q, gold in GOLD.items():
-        top = runs[q][:k]
-        found = gold & set(top)
-        recall += len(found) / len(gold)                     # 标准答案找回了几成
-        hit += 1.0 if found else 0.0                          # 至少命中一个
-        first = next((i for i, d in enumerate(top, 1) if d in gold), None)
-        mrr += 1 / first if first else 0.0                    # 第一个正确答案排第几
-    n = len(GOLD)
-    print(f"[{name}] Recall@{k}={recall / n:.3f}  MRR={mrr / n:.3f}  Hit@{k}={hit / n:.2f}")
-```
-
-#### 第 6 段 · 原文件第 45～50 行
-
-```python
-FUSED = {q: rrf(BM25[q], VECTOR[q]) for q in GOLD}
-evaluate("BM25", BM25)
-evaluate("向量", VECTOR)
-evaluate("RRF", FUSED)
-print("q2 融合后前 3：", FUSED["q2 Agent 最大步数配置"][:3])
-print("q3 融合后前 3：", FUSED["q3 错误码 E1024"][:3])
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-[BM25] Recall@3=0.625  MRR=0.625  Hit@3=0.75
-[向量] Recall@3=0.750  MRR=0.750  Hit@3=0.75
-[RRF] Recall@3=1.000  MRR=0.625  Hit@3=1.00
-q2 融合后前 3： ['d8', 'd7', 'd4']
-q3 融合后前 3： ['d6', 'd5', 'd9']
+① LRU 链表（新→旧）：3 1，get(2)=-1
+② 消费总和：5050（1 加到 100 应为 5050）
+③ 50 个线程拿到的实例个数：1
+④ 令牌桶（容量 3，每秒 2 个）：通过 通过 通过 拒绝 通过 通过 拒绝 拒绝
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# RRF 融合后的 Recall@3 和 MRR 分别是？
-```
+LRU 容量 2：put(1) put(2) get(1) put(3)，被淘汰的是？
 
-- A. 0.750 / 0.750
-- B. 1.000 / 0.625
-- C. 1.000 / 1.000
-- D. 0.625 / 0.625
+- A. 1
+- B. 2
+- C. 3
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。融合后 4 个问题的标准答案都进了前 3，召回到 1.0；但 q1、q3、q4 的正确答案都排在第 2，MRR 只有 0.625。
+**正确答案：B**。get(1) 让 1 变成最近使用，put(3) 时淘汰最久没用的 2。
 
 </details>
 
 ### 2. 先作答
 
-# q3 融合后为什么 d6 排在 d5 前面？
+生产者消费者里写成 if (q.isEmpty()) wait(); 会有什么问题？
 
-- A. d6 的 BM25 分数更高
-- B. d6 在两路里都出现，RRF 分数相加更高
-- C. RRF 会随机打散
-- D. d5 被过滤了
+- A. 没问题
+- B. 虚假唤醒或被其他消费者抢先时，醒来后队列仍是空的，直接取会出错
+- C. 编译不通过
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。d6 在向量第 1、BM25 第 2，得分 1/61 + 1/62；d5 只在 BM25 第 1，得分 1/61。
+**正确答案：B**。被唤醒不代表条件成立，必须用 while 重新检查。
 
 </details>
 
 ### 3. 先作答
 
-问题有 2 个标准答案，前 3 条里只找到 1 个，Recall@3 和 Hit@3 是？
+双重检查锁单例里，instance 不加 volatile 可能出现什么？
 
-- A. 0.5 / 0.5
-- B. 1 / 1
-- C. 0.5 / 1
-- D. 1 / 0.5
+- A. 创建出两个实例
+- B. 其他线程拿到还没执行完构造的半初始化对象
+- C. 死锁
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。Recall 看找回几成（1/2），Hit 只看有没有命中（有就是 1）。
+**正确答案：B**。new 可能被重排成"分配内存 → 赋值引用 → 执行构造"，第一次判空在锁外，会看到非空但未初始化的对象。
 
 </details>
 
 ### 4. 先作答
 
-RRF 公式里的 k 调大，效果是？
+令牌桶容量 3、每秒补 2 个，t=0 同时来 4 个请求，结果是？
 
-- A. 名次之间分差变小，更看重被多路同时召回
-- B. 只保留前 k 条
-- C. 分差变大，更看重第一名
-- D. 没有影响
+- A. 4 个都通过
+- B. 前 3 个通过，第 4 个拒绝
+- C. 只通过 2 个
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。1/(k+1) 和 1/(k+2) 的差随 k 增大而变小，"多路都出现"就更重要。
+**正确答案：B**。桶初始是满的，允许 3 个突发请求；第 4 个没有令牌被拒，500ms 后才补回 1 个。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Recall@k、Hit@k、MRR 分别看什么？</summary>
+<details><summary>1. LRU 为什么用 HashMap + 双向链表？</summary>
 
-Recall 看前 k 找回了几成标准答案，Hit 看至少命中一个没有，MRR 看第一个正确答案排第几（取倒数平均）。
-
-</details>
-
-<details><summary>2. RRF 公式和优点？</summary>
-
-score = Σ 1/(k + 名次)，k 常取 60；只看名次，不用处理不同检索器分数的量纲。
+HashMap 保证 O(1) 找到节点，双向链表保证 O(1) 删除和移到头部；单向链表删节点要找前驱，做不到 O(1)。
 
 </details>
 
-<details><summary>3. 融合后召回高了但 MRR 没变怎么办？</summary>
+<details><summary>2. DCL 单例为什么要 volatile？</summary>
 
-说明找得到但排序不准，加 Rerank（交叉编码器）修排序，并在评测集上和基线对比。
+防止 new 被重排成先赋值引用再执行构造，导致其他线程拿到半初始化对象。
+
+</details>
+
+<details><summary>3. wait 为什么要放在 while 里？</summary>
+
+被唤醒不代表条件成立（虚假唤醒、被别的线程抢先），醒来要重新检查条件。
 
 </details>
 
 ## 动手任务
 
-① 不看代码，手算向量检索那一列的 Recall@3、MRR、Hit@3，再跑代码核对；② 把 `rrf` 的 k 改成 1 和 1000 各跑一次，记录 q3 前 3 名的变化，写一句话解释；③ 给 YokeAgent 知识库评测集补 5 道"错误码 / 同义改写 / 多答案"题，标好标准文档 id。交付：手算表 + 两次运行结果 + 5 道新题。
+关掉今天的代码，计时 15 分钟在空白文件里手写 LRU 和令牌桶，写完运行 `HandWrite.java` 的 main 做对照。然后改一道追问：把生产者消费者改成 ReentrantLock + notFull / notEmpty 两个 Condition，确认消费总和仍是 5050。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在补强 RAG 检索评测的短板。请你当考官：先给我一组 3 个问题的标准答案和两路检索的前 3 名结果（自己编数据），让我手算 Recall@3、MRR 和 RRF 融合后的排序；我算完后你只告诉我哪个数错了，不告诉我正确值，让我重算。最后追问我 2 个问题：为什么 RRF 不用原始分数、召回高但 MRR 低时下一步做什么。不要提前讲解。
+你是腾讯的面试官，现在进入手写代码环节。请从 LRU、生产者消费者、线程安全单例、令牌桶里随机出一道，限时 15 分钟。我会先口述思路再贴代码。请检查：正确性、边界情况、并发安全、复杂度，并像真实面试一样追问一个变体（比如"要支持过期时间呢"）。只指出问题，不要直接给出完整代码。
 ```
 
 ## 完成标准（今天算学会的证据）

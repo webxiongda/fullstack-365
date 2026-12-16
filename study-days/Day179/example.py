@@ -1,75 +1,60 @@
-# Memory 与 RAG 结合的高频点：混合检索 + RRF 融合、记忆按 key 更新解决冲突、按预算拼上下文、用户删除记忆
+# 首 Token 时延（TTFT）与吞吐：用可注入的假时钟埋点，再用简化模型看并发怎么影响两者
 import math
 
-DOCS = {
-    "d1": "退款规则：未发货订单可全额退款",
-    "d2": "发票规则：订单完成后 30 天内可开发票",
-    "d3": "退货流程：已发货订单需先寄回商品",
-    "d4": "会员规则：年费会员享受免运费",
-}
-# 假 Embedding：手写的 3 维向量，维度大致代表 [退款退货, 发票, 会员]
-VEC = {"d1": [0.9, 0.1, 0.0], "d2": [0.1, 0.9, 0.1], "d3": [0.8, 0.0, 0.2], "d4": [0.0, 0.1, 0.9]}
 
+class FakeClock:
+    """线上用 time.perf_counter()，测试和演示注入假时钟，结果每次都一样"""
 
-def cosine(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    return dot / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
-
-
-def keyword_rank(query: str) -> list[str]:  # 关键词检索：命中的二字词越多越靠前（BM25 的极简版）
-    grams = {query[i:i + 2] for i in range(len(query) - 1)}
-    score = {d: sum(g in t for g in grams) for d, t in DOCS.items()}
-    return [d for d in sorted(score, key=lambda d: (-score[d], d)) if score[d] > 0]
-
-
-def vector_rank(qvec: list[float]) -> list[str]:
-    return sorted(DOCS, key=lambda d: (-cosine(qvec, VEC[d]), d))[:3]
-
-
-def rrf(*ranks: list[str], k: int = 60) -> list[tuple[str, float]]:  # 只看名次不看分数，两路分数量纲不同也能合
-    score: dict[str, float] = {}
-    for rank in ranks:
-        for i, d in enumerate(rank):
-            score[d] = score.get(d, 0) + 1 / (k + i + 1)
-    return sorted(((d, round(s, 4)) for d, s in score.items()), key=lambda x: (-x[1], x[0]))
-
-
-class MemoryStore:  # 长期记忆：同一个 key 新值覆盖旧值，旧值进历史，避免"住武汉"和"住北京"同时存在
     def __init__(self) -> None:
-        self.facts: dict[str, str] = {}
-        self.history: list[tuple[str, str]] = []
+        self.ms = 0
 
-    def upsert(self, key: str, value: str) -> None:
-        if key in self.facts and self.facts[key] != value:
-            self.history.append((key, self.facts[key]))
-        self.facts[key] = value
+    def now(self) -> int:
+        return self.ms
 
-    def forget(self, key: str) -> None:  # 用户说"忘掉"，事实和历史都删
-        self.facts.pop(key, None)
-        self.history = [h for h in self.history if h[0] != key]
+    def sleep(self, ms: int) -> None:
+        self.ms += ms
 
 
-def build_context(mem: MemoryStore, hits: list[tuple[str, float]], budget: int) -> str:
-    parts = [f"[记忆] {k}={v}" for k, v in sorted(mem.facts.items())] + [f"[{d}] {DOCS[d]}" for d, _ in hits]
-    out, used = [], 0
-    for p in parts:  # 记忆优先，文档按融合名次往后排，超预算就停
-        if used + len(p) > budget:
-            break
-        out.append(p)
-        used += len(p)
-    return "\n".join(out)
+def fake_stream(clock: FakeClock, prompt_tokens: int, out_tokens: int, tpot: int):
+    clock.sleep(80 + prompt_tokens // 10)  # 网关 + 网络 80ms，prefill 和 prompt 长度成正比
+    yield "tok"
+    for _ in range(out_tokens - 1):
+        clock.sleep(tpot)  # decode：每个 token 的生成间隔
+        yield "tok"
 
 
-q = "未发货订单怎么退款"
-kw, vec = keyword_rank(q), vector_rank([1.0, 0.0, 0.1])
-print("关键词:", kw, "向量:", vec)
-fused = rrf(kw, vec)
-print("RRF:", fused)
-mem = MemoryStore()
-mem.upsert("城市", "北京")
-mem.upsert("城市", "武汉")
-mem.upsert("会员", "年费会员")
-print("记忆:", mem.facts, "历史:", mem.history)
-print(build_context(mem, fused, budget=60))
-mem.forget("城市")
-print("删除后:", mem.facts, "历史:", mem.history)
+def measure(clock: FakeClock, stream) -> dict:
+    """埋点逻辑：从发出请求到第一个 delta 是 TTFT，之后的平均间隔是 TPOT"""
+    start, first, n = clock.now(), None, 0
+    for _ in stream:
+        n += 1
+        if first is None:
+            first = clock.now() - start
+    total = clock.now() - start
+    return {"ttft_ms": first, "tpot_ms": round((total - first) / (n - 1), 1), "total_ms": total, "tokens": n}
+
+
+def p(values: list[int], q: float) -> int:  # 最近秩法求分位数：P50 / P95
+    s = sorted(values)
+    return s[math.ceil(q * len(s)) - 1]
+
+
+print("== 1. 埋点：prompt 长度对首 token 的影响（输出 200 token）")
+for prompt in (2000, 8000):
+    clock = FakeClock()
+    print(f"  prompt {prompt}:", measure(clock, fake_stream(clock, prompt, 200, tpot=25)))
+print("  不开流式：用户要等 total_ms 才看到第一个字；开流式只等 ttft_ms")
+
+print("== 2. 8 个请求同时到达，服务端并发槽位不同（prompt 2000，输出 200）")
+PREFILL, OUT, REQS = 280, 200, 8
+for slots in (1, 2, 4, 8):
+    tpot = 20 + 4 * (slots - 1)  # 批越大，单个用户每个 token 越慢，但总吞吐更高
+    wave = PREFILL + (OUT - 1) * tpot  # 一批请求从开始到结束的时间
+    ttfts = [(i // slots) * wave + PREFILL for i in range(REQS)]  # 排在后面批次的要先排队
+    makespan = math.ceil(REQS / slots) * wave
+    print(f"  槽位 {slots}: TTFT P50={p(ttfts, 0.5)}ms P95={p(ttfts, 0.95)}ms "
+          f"TPOT={tpot}ms 单用户 {1000 // tpot} tok/s 总吞吐 {REQS * OUT * 1000 // makespan} tok/s")
+
+print("== 3. 平均值会骗人")
+ttfts = [300] * 18 + [4000, 9000]
+print(f"  平均 {sum(ttfts) // len(ttfts)}ms，P50 {p(ttfts, 0.5)}ms，P95 {p(ttfts, 0.95)}ms，最慢 {max(ttfts)}ms")

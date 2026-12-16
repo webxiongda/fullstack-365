@@ -1,11 +1,9 @@
-lang {'value': 'Python', 'confidence': 0.63, 'evidence': 3}
-level {'value': 'senior', 'confidence': 1.0, 'evidence': 1}
-style {'value': '先结论后细节', 'confidence': 0.72, 'evidence': 1}
---- 个性化 system prompt ---
-你是 YokeAgent 助手。
-示例代码默认用 Python。
-用户水平：senior，跳过入门解释。
-回答风格：先结论后细节。
---- 用户纠正：'还是用 TS 写' ---
-lang -> {'value': 'TypeScript', 'confidence': 0.63, 'evidence': 2}
-示例代码默认用 TypeScript。
+q1 ✅ 正常
+q2 ② 解析/切片丢失：原文有、切片没有，查解析器和切片
+q3 ① 知识缺失还编了答案：补文档 + 加拒答约束
+q4 ③ 召回失败：查 Embedding、查询改写、加关键词召回
+q5 ④ 排序失败：查 Rerank 模型和 top k
+q6 ⑤ 上下文被裁掉：查 token 预算和片段排序
+q7 ⑥ 生成问题：资料给了但没用上或答错，查 Prompt 和模型
+q8 ✅ 正确拒答：知识库本来就没有
+按环节统计: {'① 知识缺失还编了答案': 1, '② 解析/切片丢失': 1, '③ 召回失败': 1, '④ 排序失败': 1, '⑤ 上下文被裁掉': 1, '⑥ 生成问题': 1, '✅ 正常': 1, '✅ 正确拒答': 1}

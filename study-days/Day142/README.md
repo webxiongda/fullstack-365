@@ -1,21 +1,20 @@
-# Day 142 · Human-in-the-loop：interrupt 与恢复
+# Day 142 · 切片策略：固定长度、语义与父子块
 
-> 第 21 周 · LangGraph（下） ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-04（周二） ｜ 类型：课程日
+> 第 21 周 · RAG 工程 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-11（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 interrupt 在危险工具执行前暂停图，等人审批后用 Command(resume=...) 走通"批准 / 拒绝"两条路径，并知道恢复时节点会从头重跑
+**今天学完你要能做到**：能实现固定长度、递归分隔符、父子块三种切片，并说清 chunk_size、overlap 怎么定
 
-**为什么值得学**：企业 Agent 一定有删库、退款、发外部邮件这类不能让模型自己拍板的操作；Human-in-the-loop 是 YokeAgent 工具权限分级（第 18 周）真正落地的地方
+**为什么值得学**：切片决定检索的颗粒度，切太碎丢上下文，切太大向量不专一；面试问 RAG 必问"你怎么切的、为什么这么切"，M22 还要用评测数字对比两种切法
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. interrupt 和 Command(resume) 是怎么配合的？
-2. Human-in-the-loop 最容易踩的坑？
-3. interrupt() 和 interrupt_before 怎么选？
+1. chunk_size 太大和太小分别有什么问题？
+2. 父子块是怎么工作的？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,75 +22,53 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Human-in-the-loop | 人参与到 Agent 循环里：关键步骤停下来让人确认、修改或拒绝 |
-| interrupt(value) | 在节点里调用，图停在这里并把 value 抛给调用方（审批卡片要展示的内容） |
-| Command(resume=x) | 恢复图的输入：带着人给的答复 x 重新 invoke，节点里的 interrupt() 返回 x |
-| Command(goto, update) | 节点的返回值，同时"改状态 + 指定下一个节点"，用来按审批结果分流 |
-| 静态断点 | compile 时写 `interrupt_before=["tool"]`，每次跑到这个节点前都停，适合调试 |
-| __interrupt__ | invoke 的返回值里多出来的 key，里面是 Interrupt 对象列表，`.value` 就是你抛出的内容 |
+| 切片 chunk | 把长文档切成一段段，每段单独向量化、单独被检索 |
+| chunk_size | 每段的长度上限，按字符或 token 算 |
+| overlap 重叠 | 相邻两段共享的部分，减少一句话被切断后两边都看不懂 |
+| 递归切分 | 先按大分隔符（段落）切，太长再按小分隔符（句号）切，最后才硬切 |
+| 语义切分 | 算相邻句子的向量相似度，相似度突然下降的地方切开 |
+| 父子块 | 小的子块用来检索，命中后把它所在的大父块交给模型 |
 
-**结论**：`interrupt()` 让图在节点内部暂停，状态存进 Checkpoint，调用方拿到 `__interrupt__`；之后哪怕过了一天、进程重启过，只要用同一个 thread_id 调 `invoke(Command(resume=答复))`，图就从这个节点**从头**重新执行，这一次 `interrupt()` 直接返回答复，继续往下走。以 langgraph==1.3.2 为准。
+**结论**：切片要在"**检索准**"和"**上下文全**"之间取舍。小块向量专一、容易召回，但信息不全；大块信息全，但一块里混了多个主题，向量被"平均"掉。工程上的默认答案是：**按结构递归切 + 适量重叠**，长文档再加**父子块**。
 
-**1. 一次审批的完整时序**
+**1. 固定长度切**：每 N 个字切一刀，步长 N - overlap。实现最简单，速度最快，缺点是不管语义。看今天代码的输出，第 3 块是 `' 天内可退款。\n\n发票说明。电子发票在付'`，开头半句、结尾半句，两个主题混在一起。适合格式很乱、没有结构的文本兜底使用。
 
-```
-invoke(输入, thread=t-yes)
-  llm 节点：假模型决定调 drop_table
-  approve 节点：interrupt({...})  → 图暂停，Checkpoint 记下 next=('approve',)
-  返回 {"__interrupt__": [Interrupt(value={...})]}   ← 前端把它渲染成审批卡片
+**2. 递归分隔符切**：分隔符从大到小试：`\n\n`（段落）→ `。`（句子）→ 硬切。相邻的小片段会尽量合并到不超过 size。今天输出的 4 块每块都是完整的句子，而且同一主题的句子在一起。LangChain 的 `RecursiveCharacterTextSplitter` 就是这个思路，中文要把 `。！？；` 加进分隔符列表。
 
-……人点了"批准"（可能是第二天，进程已经重启）……
+**3. 按结构切**：Markdown 按标题、HTML 按 `h1~h3`、代码按函数 / 类（用 AST）。第 141 天保留的**标题路径**在这里用上：给每个切片前面拼上"产品手册 > 退款："，短句也有了上下文。这招叫 **contextual chunk header**，成本几乎为零，效果很明显。
 
-invoke(Command(resume={"approved": True}), thread=t-yes)
-  approve 节点从第一行重新执行，interrupt() 这次直接返回 {"approved": True}
-  return Command(goto="run_tool") → run_tool 执行 → 结束
-```
+**4. 语义切分**：逐句算 Embedding，相邻句子相似度低于阈值就切。好处是主题边界准；坏处是入库时要对每句话调一次 Embedding，慢且贵，阈值也要调。适合没有标题结构的长文（会议纪要、访谈稿）。
 
-**2. 最重要的坑：恢复时节点从头重跑**
+**5. 父子块（small-to-big）**：子块是一句话，向量很"专一"，问"纸质发票多久"能精准命中；命中后返回它的父块（整个"发票说明"段落），模型拿到完整上下文。实现上子块表存 `parent_id`，检索后按 parent_id 去重再取父块。今天代码里命中 `P2-3`，喂给模型的是整段 P2。
 
-今天代码里 `approve 节点进入次数: 4`：两个 thread，每个都是"暂停进入一次 + 恢复再进入一次"。所以 interrupt **之前**的代码会执行两遍。规则：
+**6. 参数怎么定**
 
-- interrupt 前面不要放副作用（写库、发消息、计费），要做就拆成独立节点放在审批节点之后。
-- 一个节点里有多个 interrupt 时，恢复值按**调用顺序**匹配，所以不要用 if 让 interrupt 的个数和顺序在两次执行间变化。
-- 不要用 `except Exception` 包住 interrupt：它是靠抛 `GraphInterrupt`（Exception 的子类）实现的，被你吞掉图就不会暂停。
-- interrupt 的 value 和 resume 的值都要能 JSON 序列化，因为要存进 Checkpoint、传给前端。
-- 必须配 checkpointer。不配的话 invoke 也会返回 `__interrupt__`，但状态没地方存，之后无法恢复。
-
-**3. 三种审批动作**
-
-| 动作 | resume 值 | 节点里怎么处理 |
+| 参数 | 经验起点 | 怎么调 |
 | --- | --- | --- |
-| 批准 | `{"approved": True}` | `Command(goto="run_tool")` |
-| 拒绝 | `{"approved": False, "reason": "..."}` | 把原因写进状态或回传给模型，让它换方案；今天代码直接结束 |
-| 改参数后批准 | `{"approved": True, "args": {...}}` | `Command(goto="run_tool", update={"args": 新参数})` |
+| chunk_size | 中文 300～500 字（约 200～400 token） | FAQ 类短一点，合同 / 手册长一点；最终看第 149 天的 recall 数字 |
+| overlap | size 的 10%～20% | 按句切时可以用"重叠 1 句"代替按字符重叠 |
+| Embedding 模型上限 | 不能超过模型最大输入长度 | 超了会被静默截断，后半段等于没入库 |
 
-**4. 动态 interrupt 和静态断点**
-
-|  | interrupt() | interrupt_before / after |
-| --- | --- | --- |
-| 写在哪 | 节点代码里，可以按条件触发（只有危险工具才停） | compile 参数，到这个节点一律停 |
-| 能带数据给人看吗 | 能，value 任意 JSON | 不能，只能自己去读 State |
-| 适合 | 生产里的人工审批 | 调试、单步执行 |
-
-**5. 接到 API 上（参考）**
+**7. 一定要存的元数据**：`doc_id、chunk_index、标题路径、页码、parent_id、chunker_version`。chunker_version 的意义和 parser_version 一样：换了切法可以只重建受影响的文档，M22 对比两种切法时也靠它区分。
 
 ```
-@router.post("/runs/{run_id}/approval")
-async def decide(run_id: str, body: Decision, user = Depends(require_perm("run:approve"))):
-    cfg = {"configurable": {"thread_id": run_id}}
-    snap = await app.aget_state(cfg)
-    if not snap.interrupts:
-        raise HTTPException(409, "这个任务当前没有待审批的操作")   # 防重复点击
-    await app.ainvoke(Command(resume=body.model_dump()), cfg)   # 真实项目丢给 Worker 执行
+-- PostgreSQL 里的切片表（第 20 周的 pgvector 表加几列）
+CREATE TABLE chunks (
+  id BIGSERIAL PRIMARY KEY,
+  doc_id BIGINT NOT NULL REFERENCES documents(id),
+  parent_id BIGINT,                  -- 父子块时指向父块
+  chunk_index INT NOT NULL,
+  heading_path TEXT,                 -- 产品手册 > 退款
+  page INT,
+  content TEXT NOT NULL,
+  embedding vector(1024),
+  chunker_version TEXT NOT NULL
+);
 ```
 
-注意 409：用户连点两次"批准"，第二次时任务已经不在审批状态了，要拒绝，不能再 resume 一次。
+**在 YokeAgent 里**：知识库默认用"按标题 + 递归分隔符"切，文档超过 20 页时开父子块；chunker 做成可配置项，M22 用评测集对比效果。
 
-**前端类比**：像 `await` 一个永远不会自己 resolve 的 Promise，resolve 函数被存进了数据库，审批人点按钮时才调用它；区别是 LangGraph 恢复时会把整个节点函数重跑一遍。
-
-**在 YokeAgent 里**：Tool Registry 里标记为"危险"的工具，执行前统一经过 approve 节点；前端的待审批列表就是查所有 `interrupts` 不为空的 run。
-
-**面试这样答：**我在危险工具执行前放一个审批节点，节点里调用 interrupt 把工具名和参数抛给前端，图暂停并把状态存进 Checkpoint。审批人操作后，后端用同一个 thread_id 调 invoke(Command(resume=决定))，节点从头重新执行，这次 interrupt 直接返回决定，再用 Command(goto=...) 分流到执行或结束。要注意三点：恢复时节点会重跑，所以 interrupt 前不能有副作用；不能用 except Exception 吞掉中断；接口要校验当前确实处于待审批状态，防止重复审批。
+**面试这样答：**切片是在检索精度和上下文完整度之间取舍。我默认按文档结构递归切：先按标题和段落，太长再按句子，相邻小段合并到 300～500 字，加 10%～20% 重叠，并把标题路径拼到切片前面。长文档用父子块，小块检索、命中后返回父块。参数不靠感觉定，我用评测集对比不同切法的 recall@5 和 MRR 再决定。另外切片长度不能超过 Embedding 模型的输入上限，否则会被静默截断。
 
 ## 代码：一行一行敲
 
@@ -101,7 +78,7 @@ async def decide(run_id: str, body: Decision, user = Depends(require_perm("run:a
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day142_interrupt_approval.py` | **你的练习文件**，从空行开始自己敲 |
+| `day86_chunking.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -112,239 +89,212 @@ node study-days/day.js 142 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langgraph-checkpoint-sqlite==3.2.0 python day142_interrupt_approval.py
+python day86_chunking.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 12 | `class State` |
-| 21 | `def fake_llm()` |
-| 26 | `def approve()` |
-| 34 | `def run_tool()` |
+| 8 | `def fixed_chunks()` |
+| 13 | `def recursive_chunks()` |
+| 31 | `class Child` |
+| 36 | `def parent_child()` |
 
-### 分段参考（共 11 段，建议每段敲完保存一次）
+### 分段参考（共 7 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～5 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# Human-in-the-loop：危险工具执行前 interrupt 暂停，人审批后用 Command(resume=...) 恢复
-import sqlite3
-import tempfile
-from pathlib import Path
-from typing import TypedDict
+# 三种切片策略对比：固定长度 + 重叠、递归按分隔符、父子块（小块检索，大块喂给模型）
+from dataclasses import dataclass
 ```
 
-#### 第 2 段 · 原文件第 7～9 行
+#### 第 2 段 · 原文件第 4～6 行
 
 ```python
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+DOC = ("退款政策。普通用户 7 天内可无理由退款。VIP 用户 30 天内可退款。\n\n"
+       "发票说明。电子发票在付款后 24 小时内开出。纸质发票需要联系财务，邮寄 5 个工作日。\n\n"
+       "账号安全。密码连续输错 5 次锁定 15 分钟。")
 ```
 
-#### 第 3 段 · 原文件第 12～15 行
+#### 第 3 段 · 原文件第 8～11 行
 
 ```python
-class State(TypedDict):
-    tool: str
-    args: dict
-    result: str
+def fixed_chunks(text: str, size: int, overlap: int) -> list[str]:
+    # 按字符数硬切，step = size - overlap；简单，但会把一句话拦腰切断
+    step = size - overlap
+    return [text[i:i + size] for i in range(0, len(text), step) if text[i:i + size].strip()]
 ```
 
-#### 第 4 段 · 原文件第 18 行
+#### 第 4 段 · 原文件第 13～28 行
 
 ```python
-ENTER = {"approve": 0}  # 记录审批节点被进入了几次
+def recursive_chunks(text: str, size: int, seps: tuple[str, ...] = ("\n\n", "。")) -> list[str]:
+    # 先按大的分隔符（段落）切，太长再用小的（句号）切，最后才硬切；和 LangChain 的 RecursiveCharacterTextSplitter 同一思路
+    if len(text) <= size:
+        return [text.strip()] if text.strip() else []
+    if not seps:
+        return fixed_chunks(text, size, 0)
+    sep, rest = seps[0], seps[1:]
+    parts = [p + (sep if sep == "。" else "") for p in text.split(sep) if p.strip()]
+    chunks, buf = [], ""
+    for p in parts:
+        if len(buf) + len(p) <= size:
+            buf += p        # 相邻的小片段尽量合并，避免碎成一句一个块
+        else:
+            chunks += recursive_chunks(buf, size, rest) if buf else []
+            buf = p
+    return chunks + recursive_chunks(buf, size, rest)
 ```
 
-#### 第 5 段 · 原文件第 21～23 行
+#### 第 5 段 · 原文件第 30～34 行
 
 ```python
-def fake_llm(state: State) -> dict:
-    # 假模型：固定决定调用危险工具 drop_table
-    return {"tool": "drop_table", "args": {"table": "orders_2023"}}
+@dataclass
+class Child:
+    id: str
+    parent_id: str
+    text: str
 ```
 
-#### 第 6 段 · 原文件第 26～31 行
+#### 第 6 段 · 原文件第 36～42 行
 
 ```python
-def approve(state: State) -> Command:
-    ENTER["approve"] += 1  # 注意：恢复时这个节点会从头再跑一遍
-    decision = interrupt({"question": "允许执行危险工具吗？", "tool": state["tool"], "args": state["args"]})
-    if decision["approved"]:
-        return Command(goto="run_tool")
-    return Command(goto=END, update={"result": f"已拒绝：{decision['reason']}"})
+def parent_child(text: str) -> tuple[dict[str, str], list[Child]]:
+    # 父块 = 一个段落（上下文完整），子块 = 一句话（向量更"专一"，好召回）
+    parents = {f"P{i}": p.strip() for i, p in enumerate(text.split("\n\n"), 1)}
+    children = [Child(f"{pid}-{j}", pid, s + "。")
+                for pid, p in parents.items()
+                for j, s in enumerate([s for s in p.split("。") if s], 1)]
+    return parents, children
 ```
 
-#### 第 7 段 · 原文件第 34～35 行
+#### 第 7 段 · 原文件第 44～55 行
 
 ```python
-def run_tool(state: State) -> dict:
-    return {"result": f"已执行 {state['tool']}({state['args']['table']})"}
-```
-
-#### 第 8 段 · 原文件第 38～44 行
-
-```python
-g = StateGraph(State)
-g.add_node("llm", fake_llm)
-g.add_node("approve", approve, destinations=("run_tool", END))
-g.add_node("run_tool", run_tool)
-g.add_edge(START, "llm")
-g.add_edge("llm", "approve")
-g.add_edge("run_tool", END)
-```
-
-#### 第 9 段 · 原文件第 46～48 行
-
-```python
-db = Path(tempfile.mkdtemp()) / "hitl.sqlite"
-conn = sqlite3.connect(db, check_same_thread=False)
-app = g.compile(checkpointer=SqliteSaver(conn))
-```
-
-#### 第 10 段 · 原文件第 50～54 行
-
-```python
-for tid in ["t-yes", "t-no"]:
-    out = app.invoke({"tool": "", "args": {}, "result": ""}, {"configurable": {"thread_id": tid}})
-    intr = out["__interrupt__"][0]
-    print(tid, "暂停，等待审批:", intr.value["tool"], intr.value["args"])
-    print(tid, "next =", app.get_state({"configurable": {"thread_id": tid}}).next)
-```
-
-#### 第 11 段 · 原文件第 56～63 行
-
-```python
-# 审批人第二天才点按钮：重新编译图（模拟重启），同一个 thread_id 恢复
-app2 = g.compile(checkpointer=SqliteSaver(conn))
-yes = app2.invoke(Command(resume={"approved": True}), {"configurable": {"thread_id": "t-yes"}})
-no = app2.invoke(Command(resume={"approved": False, "reason": "生产表不能删"}), {"configurable": {"thread_id": "t-no"}})
-print("t-yes 结果:", yes["result"])
-print("t-no 结果:", no["result"])
-print("approve 节点进入次数:", ENTER["approve"])
-conn.close()
+print("== 固定长度 size=20 overlap=5")
+for c in fixed_chunks(DOC, 20, 5)[:4]:
+    print(repr(c))
+print("== 递归分隔符 size=40")
+for c in recursive_chunks(DOC, 40):
+    print(len(c), repr(c))
+print("== 父子块")
+parents, children = parent_child(DOC)
+print("父块", len(parents), "个，子块", len(children), "个")
+hit = next(c for c in children if "纸质发票" in c.text)   # 假设检索命中这个子块
+print("命中子块:", hit.id, hit.text)
+print("喂给模型:", parents[hit.parent_id])
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-t-yes 暂停，等待审批: drop_table {'table': 'orders_2023'}
-t-yes next = ('approve',)
-t-no 暂停，等待审批: drop_table {'table': 'orders_2023'}
-t-no next = ('approve',)
-t-yes 结果: 已执行 drop_table(orders_2023)
-t-no 结果: 已拒绝：生产表不能删
-approve 节点进入次数: 4
+== 固定长度 size=20 overlap=5
+'退款政策。普通用户 7 天内可无理由退款'
+'无理由退款。VIP 用户 30 天内可退'
+' 天内可退款。\n\n发票说明。电子发票在付'
+'子发票在付款后 24 小时内开出。纸质发'
+== 递归分隔符 size=40
+37 '退款政策。普通用户 7 天内可无理由退款。VIP 用户 30 天内可退款。'
+23 '发票说明。电子发票在付款后 24 小时内开出。'
+21 '纸质发票需要联系财务，邮寄 5 个工作日。'
+24 '账号安全。密码连续输错 5 次锁定 15 分钟。'
+== 父子块
+父块 3 个，子块 8 个
+命中子块: P2-3 纸质发票需要联系财务，邮寄 5 个工作日。
+喂给模型: 发票说明。电子发票在付款后 24 小时内开出。纸质发票需要联系财务，邮寄 5 个工作日。
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-print("approve 节点进入次数:", ENTER["approve"])
-```
+print(fixed_chunks("abcdefghij", size=4, overlap=1))
 
-- A. 2
-- B. 4
-- C. 6
+- A. ['abcd', 'efgh', 'ij']
+- B. ['abcd', 'defg', 'ghij', 'j']
+- C. ['abcd', 'defg', 'ghij']
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。两个 thread，每个都在暂停时进入一次、恢复时从头再进入一次，共 4 次。
+**正确答案：B**。步长 = 4 - 1 = 3，起点是 0、3、6、9，最后一块只剩 'j'。所以真实项目里常把太短的尾块合并到前一块。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-# t-yes 暂停后
-app.get_state({"configurable": {"thread_id": "t-yes"}}).next
+# 今天代码：父子块
+parents, children = parent_child(DOC)
+print(len(parents), len(children))
 ```
 
-- A. ()
-- B. ('run_tool',)
-- C. ('approve',)
+- A. 3 3
+- B. 3 8
+- C. 8 3
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。图停在 approve 节点里面，这个节点还没完成，所以 next 仍然是 approve，恢复时从它开始。
+**正确答案：B**。按空行切出 3 个段落做父块，按句号切出 8 句做子块，输出"父块 3 个，子块 8 个"。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-def approve(state):
-    try:
-        ok = interrupt({"tool": "drop_table"})
-    except Exception:
-        ok = False
-    ...
-# 这样写会怎样？
-```
+Embedding 模型最大输入 512 token，你的切片有 900 token，会怎样？
 
-- A. 和不写 try 一样，正常暂停
-- B. 图不会暂停，ok 直接变成 False
-- C. 编译时报错
+- A. 模型报错，入库失败
+- B. 通常被静默截断，后半段相当于没入库
+- C. 模型自动切成两段分别向量化
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。interrupt 通过抛 GraphInterrupt 实现，它是 Exception 的子类，被 except 吞掉后图就不会暂停。
+**正确答案：B**。多数 Embedding 接口会截断而不是报错，所以切片长度要按 token 控制在模型上限以内。
 
 </details>
 
 ### 4. 先作答
 
-下面哪段代码放在 interrupt() 之前最危险？
+"问得很细、需要完整段落才能回答好"的场景，最合适的切法？
 
-- A. 读取 state["tool"] 拼审批文案
-- B. 调用支付接口预扣款
-- C. 计算参数的哈希用于展示
+- A. 一律切成一句话
+- B. 父子块：子块检索，返回父块
+- C. 整篇文档一个块
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。恢复时节点从头重跑，interrupt 前的扣款会执行两次；只读操作重跑没有问题。
+**正确答案：B**。子块向量专一好召回，父块给模型完整上下文，两头兼顾。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. interrupt 和 Command(resume) 是怎么配合的？</summary>
+<details><summary>1. chunk_size 太大和太小分别有什么问题？</summary>
 
-interrupt(value) 让图在节点里暂停并把 value 交给调用方，状态存进 Checkpoint；用同一个 thread_id 调 invoke(Command(resume=x))，节点从头重跑，interrupt 这次直接返回 x。
-
-</details>
-
-<details><summary>2. Human-in-the-loop 最容易踩的坑？</summary>
-
-恢复时节点从头重跑，interrupt 前的副作用会执行两次；except Exception 会吞掉中断；没配 checkpointer 无法恢复；接口不校验状态会被重复审批。
+太小信息不全、一句话被切断；太大一块混多个主题，向量被平均，检索不准，还浪费上下文 token。
 
 </details>
 
-<details><summary>3. interrupt() 和 interrupt_before 怎么选？</summary>
+<details><summary>2. 父子块是怎么工作的？</summary>
 
-interrupt() 写在节点里、可按条件触发、能带数据给审批人，用于生产审批；interrupt_before 是编译参数、到节点一律停，用于调试。
+子块（句子级）用来做向量检索，命中后按 parent_id 取它所在的父块（段落级）交给模型。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 增加"改参数后批准"：resume 值为 `{"approved": True, "args": {"table": "orders_2023_bak"}}` 时，用 `Command(goto=..., update=...)` 把新参数写进状态再执行；② 在 approve 节点里 interrupt 之前加一行 `print("发送审批通知")`，跑一遍数一数打印了几次，再把通知挪到一个独立的 `notify` 节点里，确认只打印一次；③ 写一个 `pending(app, thread_ids)` 函数，返回所有待审批的 thread 和工具名。交付：代码 + 输出截图。
+在今天的代码上做 2 件事：① 给 `recursive_chunks` 加一个参数 `header`，每个切片前面拼上"所属标题："（标题取段落第一句，例如"退款政策"）；② 写一个 `fixed_chunks` 的尾块合并：最后一块短于 size 的一半时并入前一块。交付：两种切法的新输出，各自说一句"这种切法适合什么文档"。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在学 LangGraph 的 Human-in-the-loop：用 interrupt 暂停、Command(resume=...) 恢复，代码在下面。请你当 Code Reviewer，专门找我这段代码在生产环境会出的问题（重复执行、重复审批、审批超时、多个 interrupt 顺序等）。每次只指出一个问题并问我打算怎么改，等我回答后再点评，不要直接给出修改后的代码。
+我今天学了 RAG 切片：固定长度、递归分隔符、语义切分和父子块，代码如下（粘贴）。请你出 3 种不同的文档（比如 FAQ、合同、会议纪要），每次只给一种，让我说出切法和 chunk_size、overlap 的取值和理由；我答完后你追问一个反例场景，不要直接告诉我标准答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 142 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

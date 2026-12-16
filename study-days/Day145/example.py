@@ -1,62 +1,59 @@
-# 时间旅行：翻 checkpoint 历史 → 回到某一步 → 改状态分叉重跑（原历史保留）
-import sqlite3
-import tempfile
-from pathlib import Path
-from typing import TypedDict
+# 引用来源与答案溯源：编号喂片段 → 模型按 [n] 引用 → 程序校验引用 → 生成前端可点的来源列表
+import re
+from dataclasses import dataclass
 
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.graph import END, START, StateGraph
+@dataclass
+class Hit:
+    chunk_id: str
+    source: str
+    loc: str
+    text: str
+    score: float
 
+def build_prompt(question: str, hits: list[Hit]) -> str:
+    ctx = "\n".join(f"[{i}] {h.text}" for i, h in enumerate(hits, 1))
+    return ("只根据<资料>回答，每句话末尾用 [编号] 标注来源；资料里没有就回答\"不知道\"。\n"
+            f"<资料>\n{ctx}\n</资料>\n问题：{question}")
 
-class State(TypedDict):
-    question: str
-    query: str
-    answer: str
+def fake_llm(prompt: str) -> str:
+    # 假模型：第二句故意编了一个资料里没有的数字，第三句故意引用不存在的 [5]
+    return "VIP 用户 30 天内可以退款[1]。退款 3 个工作日到账[2]。退款不收手续费[5]。"
 
+def check(answer: str, hits: list[Hit]) -> list[dict]:
+    report = []
+    for sent in [s for s in re.split(r"(?<=[。！？])", answer) if s.strip()]:
+        ids = [int(x) for x in re.findall(r"\[(\d+)\]", sent)]
+        claim = re.sub(r"\[\d+\]", "", sent)
+        if not ids:
+            report.append({"句子": claim, "结论": "无引用"})
+            continue
+        if any(i < 1 or i > len(hits) for i in ids):
+            report.append({"句子": claim, "结论": f"引用越界 {ids}"})
+            continue
+        cited = "".join(hits[i - 1].text for i in ids)
+        # 便宜的硬校验：句子里的数字必须在被引用的原文里出现；语义层面的支持度交给第 94 天的 Judge
+        bad_nums = [n for n in re.findall(r"\d+", claim) if n not in re.findall(r"\d+", cited)]
+        report.append({"句子": claim, "结论": f"数字不符 {bad_nums}" if bad_nums else "通过", "引用": ids})
+    return report
 
-RUNS = {"plan": 0, "search": 0}
+def answer(question: str, hits: list[Hit], min_score: float = 0.5) -> dict:
+    hits = [h for h in hits if h.score >= min_score]
+    if not hits:   # 检索不到可信片段就不调模型，直接说不知道，省钱也防幻觉
+        return {"answer": "不知道：知识库里没有找到相关内容。", "sources": []}
+    raw = fake_llm(build_prompt(question, hits))
+    report = check(raw, hits)
+    kept = "".join(r["句子"].rstrip("。") + "".join(f"[{i}]" for i in r["引用"]) + "。" for r in report if r["结论"] == "通过")
+    used = sorted({i for r in report if r["结论"] == "通过" for i in r["引用"]})
+    return {"answer": kept, "report": report,
+            "sources": [{"n": i, "doc": hits[i - 1].source, "loc": hits[i - 1].loc, "chunk": hits[i - 1].chunk_id} for i in used]}
 
-
-def plan(s: State) -> dict:
-    RUNS["plan"] += 1
-    return {"query": "langgraph 0.2 checkpoint"}  # 假模型：生成了一个过时的查询词
-
-
-def search(s: State) -> dict:
-    RUNS["search"] += 1
-    return {"answer": f"按「{s['query']}」检索到的结论"}
-
-
-g = StateGraph(State)
-g.add_node("plan", plan)
-g.add_node("search", search)
-g.add_edge(START, "plan")
-g.add_edge("plan", "search")
-g.add_edge("search", END)
-
-conn = sqlite3.connect(Path(tempfile.mkdtemp()) / "tt.sqlite", check_same_thread=False)
-app = g.compile(checkpointer=SqliteSaver(conn))
-cfg = {"configurable": {"thread_id": "debug-7"}}
-print("第一次:", app.invoke({"question": "怎么持久化", "query": "", "answer": ""}, cfg)["answer"])
-
-print("--- 历史（新 → 旧）---")
-history = list(app.get_state_history(cfg))
-for snap in history:
-    print(f"step={snap.metadata['step']:>2} next={snap.next} query={snap.values.get('query')!r}")
-
-# 找到"plan 刚跑完、search 还没跑"的那一刻
-before_search = next(s for s in history if s.next == ("search",))
-
-# 1) 回放：从这个 checkpoint 继续，plan 不会重跑，search 会重跑
-app.invoke(None, before_search.config)
-print("回放后执行次数:", RUNS)
-
-# 2) 分叉：改掉错误的 query，生成一个新 checkpoint，再从它继续
-fork_cfg = app.update_state(before_search.config, {"query": "langgraph 1.3 checkpoint"})
-print("分叉后:", app.invoke(None, fork_cfg)["answer"])
-print("分叉后执行次数:", RUNS)
-print("当前最新状态:", app.get_state(cfg).values["answer"])
-after = list(app.get_state_history(cfg))
-print("历史条数:", len(history), "->", len(after))
-print("新增的 (step, source)，新 → 旧:", [(s.metadata["step"], s.metadata["source"]) for s in after[:4]])
-conn.close()
+hits = [Hit("c7", "退款政策.pdf", "p2", "VIP 用户 30 天内可退款。", 0.82),
+        Hit("c9", "退款政策.pdf", "p3", "退款原路退回，5 个工作日内到账。", 0.71),
+        Hit("c2", "发票.md", "开票 > 电子发票", "电子发票付款后开出。", 0.31)]
+print(build_prompt("VIP 怎么退款？", [h for h in hits if h.score >= 0.5]).splitlines()[1:4])
+res = answer("VIP 怎么退款？", hits)
+for r in res["report"]:
+    print(r["结论"], "|", r["句子"])
+print("最终回答:", res["answer"])
+print("来源:", res["sources"])
+print(answer("公司年会在哪办？", [Hit("c2", "发票.md", "开票", "电子发票付款后开出。", 0.12)]))

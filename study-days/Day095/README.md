@@ -1,20 +1,21 @@
-# Day 095 · RAG 常见失败模式与排查
+# Day 095 · Function Calling 原理
 
-> 第 14 周 · RAG 评测与优化 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-03-18（周四） ｜ 类型：课程日
+> 第 14 周 · LLM 原理（面试向） ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-03-25（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能按链路从前往后定位 RAG 失败的根因：知识缺失、解析丢失、召回失败、排序失败、上下文被裁、生成出错
+**今天学完你要能做到**：说清 Function Calling 的完整流程，能写出带步数上限、参数校验、错误回传的工具调度循环
 
-**为什么值得学**：线上 RAG 答错是常态，能不能快速说出"问题出在哪一环、怎么验证、怎么修"是高级工程师和调包工程师的区别，面试场景题必考
+**为什么值得学**：Agent、MCP 都建立在 Function Calling 之上；"模型是怎么调用工具的""工具调用怎么保证安全"是 AI 应用岗核心题
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. RAG 答错的排查顺序？
-2. 排查 RAG 问题的前提是什么？
+1. Function Calling 的完整流程？
+2. 工具调用的安全措施？
+3. MCP 是什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,54 +23,58 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 失败模式 | RAG 答错的典型原因分类 |
-| Trace 链路记录 | 一次问答每一步的输入输出：改写结果、召回列表、Rerank 结果、最终 Prompt、答案 |
-| 知识缺失 | 知识库里本来就没有答案 |
-| lost in the middle | 长上下文中间的内容容易被模型忽略 |
-| 坏例集 bad case | 线上答错的问题汇总，排查后加进评测集 |
+| finish_reason | 停止原因：stop 正常结束，tool_calls 要调工具，length 超长 |
+| ReAct | 思考→调工具→看结果→再思考的循环，第 113 天细讲 |
+| MCP | 把工具接入标准化的协议，第 115 天细讲 |
+| LSP | 编辑器和语言服务之间的标准协议，VS Code 靠它支持各种语言 |
+| @Tool | Spring AI 注解，标在方法上就成为模型可调用的工具，第 102 天细讲 |
 
-**结论**：排查 RAG 不要一上来就改 Prompt。**沿着链路从前往后查，第一个断掉的环节就是根因**：原文有没有 → 切片有没有 → 召回 top 50 有没有 → Rerank top 5 有没有 → 进 Prompt 了没有 → 模型用对了没有。前提是每次问答都记了完整的 Trace。
+**结论**：模型**从来不会自己执行函数**。你把工具清单（名字、描述、参数 Schema）发给它，它只返回"我想调用哪个工具、参数是什么"；**你的代码**去执行，把结果作为 tool 消息塞回对话，再请求一次，直到它给出最终回答。这个循环就是最简单的 Agent。
 
-**1. 六个环节，六种修法（今天代码的判断顺序）**
-
-| 环节 | 怎么判断 | 典型原因 | 修法 |
-| --- | --- | --- | --- |
-| ① 知识缺失 | 原文里搜不到关键事实 | 文档没上传、过期 | 补文档；加拒答约束，别让模型编（今天的 q3 编了个电话号码） |
-| ② 解析 / 切片丢失 | 原文有，所有切片里都没有 | 表格被拍平、扫描件、关键句被切断 | 换解析器、表格转行、调切片（今天的 q2） |
-| ③ 召回失败 | gold 不在 top 50 | 口语和文档用词不同、专有名词、代词 | 查询改写、加 BM25、换 Embedding 模型 |
-| ④ 排序失败 | 在 top 50，不在 top 5 | Rerank 模型弱、top k 太小 | 换 Rerank、调 k、加元数据加权 |
-| ⑤ 上下文被裁 | 在 top 5，但没进 Prompt | token 预算太紧、片段太长 | 压缩片段、调预算、重要的放前面 |
-| ⑥ 生成出错 | 资料进了 Prompt，答案还是错 | 模型忽略资料、理解错、被其他片段干扰 | 改 Prompt、换模型、减少干扰片段、引用校验 |
-
-这个分类和论文 **Seven Failure Points When Engineering a RAG System**（Barnett 等，2024）的思路一致：内容缺失、排名靠后没被选中、没进上下文、没被模型抽取出来、格式错误、具体程度不对、答案不完整。
-
-**2. 为什么顺序很重要**：今天的 q2（银行卡几天到账）答"不知道"，表面看像生成问题，往前查才发现表格在解析时就丢了，改 Prompt 改一周也没用。同理，召回没找到的问题，换更强的模型也答不对。**越靠前的环节越便宜也越根本**。
-
-**3. 前提：Trace 要记全**
+**1. 一次完整的调用**
 
 ```
-{"trace_id": "t-81f", "tenant": "acme", "question": "VIP 退款多久到账",
- "rewrite": "VIP 会员退款到账时间",
- "recall_top50": ["c1", "c3", ...], "rerank_top5": ["c1", "c3"],
- "in_prompt": ["c1"], "prompt_tokens": 1830,
- "answer": "...", "citation_check": "passed", "feedback": "thumb_down"}
+// 第 1 次请求：带上 tools
+{ "model": "...", "messages": [{ "role": "user", "content": "订单 1001 到哪了" }],
+  "tools": [{ "type": "function", "function": {
+      "name": "get_order", "description": "按订单号查询订单状态",
+      "parameters": { "type": "object", "properties": { "orderId": { "type": "string" } }, "required": ["orderId"] } } }] }
+
+// 模型返回：finish_reason = "tool_calls"
+{ "role": "assistant", "tool_calls": [{ "id": "call_1", "type": "function",
+    "function": { "name": "get_order", "arguments": "{\"orderId\":\"1001\"}" } }] }
+
+// 第 2 次请求：把 assistant 消息和工具结果都追加进去
+{ "role": "tool", "tool_call_id": "call_1", "content": "{\"status\":\"已发货\"}" }
 ```
 
-第 30 周会用 OpenTelemetry 和 Langfuse 把这些做成可视化 Trace，现在先把这些字段写进日志表。
+- `arguments` 是**字符串**，可能不是合法 JSON，也可能缺参数、类型不对，必须解析 + 校验。
+- `tool_call_id` 要和请求里的 id 对上，一轮里有多个调用时靠它对应结果。
+- 模型是根据 **description** 决定用哪个工具的，描述写清"什么时候用、参数是什么格式"，比改 Prompt 更管用。
 
-**4. 其他常见失败模式**
+**2. 控制参数**
 
-- **新旧版本冲突**：2024 版和 2026 版制度都在库里，模型引用了旧的。修法：元数据带生效日期，检索时过滤或加权最新版本。
-- **片段互相矛盾**：不同部门文档说法不同。修法：Prompt 要求指出冲突并分别引用，而不是挑一个。
-- **问得太宽**："总结一下所有报销制度"，top 5 覆盖不了。修法：识别成"总结类"问题，走 map-reduce 或第 96 天的 GraphRAG 全局检索。
-- **答案不完整**：多跳题只找到一半资料（第 93 天 Recall 0.5 的 q3）。修法：问题分解、多查询。
-- **中间被忽略**：关键片段在长 Prompt 中间。修法：最相关的放最前或最后，减少片段数量。
+| 参数 | 作用 |
+| --- | --- |
+| `tool_choice: 'auto'` | 模型自己决定调不调（默认） |
+| `tool_choice: 'required'` 或指定函数名 | 强制调用，常用来做结构化抽取 |
+| `parallel_tool_calls` | 一次返回多个调用（查北京和上海天气），可以用 Promise.all 并行执行 |
 
-**5. 排查流程固定下来**：线上点"踩"的问题进坏例池 → 每周拿 Trace 自动跑一遍诊断脚本按环节分类 → 按数量最多的环节排优先级 → 修完把这些题加进评测集（第 92 天），跑评测确认没有带坏别的题。
+**3. 调度循环必须有的工程保护**
 
-**在 YokeAgent 里**：问答接口把上面的 Trace 字段写进 `qa_traces` 表，后台有一个"诊断"按钮，对选中的坏例跑今天的 diagnose，输出按环节统计的饼图。
+- **步数上限**：防止模型反复调用陷入死循环、烧光 Token。
+- **工具白名单 + 参数校验**：未知工具、非法参数直接返回错误。
+- **错误回传**：工具报错时把错误信息作为结果返回给模型，它通常会换参数重试或向用户澄清，而不是整个请求崩掉。
+- **权限与确认**：工具以**当前登录用户的身份**执行，只能查自己的订单；转账、删除、发邮件这类写操作要用户二次确认。
+- **超时与日志**：每次调用记录工具名、参数、耗时、结果，方便排查和计费。
 
-**面试这样答：**RAG 答错我不会先改 Prompt，而是按链路从前往后查：原文有没有，切片有没有，召回 top 50 有没有，Rerank 后的 top 5 有没有，最终进 Prompt 没有，最后才是模型有没有用对。第一个断掉的环节就是根因，对应的修法分别是补文档、换解析和切片、改写和混合检索、调 Rerank、调上下文预算、改 Prompt 和模型。前提是每次问答都记完整 Trace。坏例修完要加进评测集回归，确认没有把别的题带坏。
+**4. 和 Agent、MCP 的关系**
+
+- **ReAct**：思考（Reason）→ 行动（Act，调用工具）→ 观察结果 → 再思考，本质就是这个循环。
+- **MCP**（Model Context Protocol）：把"工具清单 + 调用"标准化成协议，工具写一次，任何支持 MCP 的客户端都能用。前端类比：像 LSP 让编辑器和语言服务解耦。
+- Java 生态里 Spring AI 用 `@Tool` 注解声明方法，框架自动生成 Schema 并跑这个循环。
+
+**面试这样答：**Function Calling 是把工具的名称、描述和参数 JSON Schema 随请求发给模型，模型判断需要时返回 tool_calls，里面有工具名和字符串形式的参数；由我们的代码解析校验参数、执行工具，再把结果用 tool 角色和对应的 tool_call_id 追加进对话发回去，循环直到模型给出最终回答。工程上要加步数上限、工具白名单、参数校验、错误回传、按用户身份做权限控制，写操作要人工确认。Agent 的 ReAct 就是这个循环，MCP 是把工具接入标准化的协议。
 
 ## 代码：一行一行敲
 
@@ -78,8 +83,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day95_rag_diagnose.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.mjs` | 完整参考代码，运行输出就是课程真实输出 |
+| `toolLoop.mjs` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -90,192 +95,193 @@ node study-days/day.js 95 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day95_rag_diagnose.py
+node toolLoop.mjs
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 11 | `class Trace` |
-| 20 | `def diagnose()` |
+| 3 | `const tools` |
+| 18 | `function mockModel` |
+| 49 | `const r` |
 
 ### 分段参考（共 5 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～14 行
 
-```python
-# RAG 失败排查：按链路从前往后逐段检查，第一个断掉的环节就是根因
-from collections import Counter
-from dataclasses import dataclass
+```javascript
+// Function Calling 的本质：模型只负责"决定调哪个工具、传什么参数"，真正执行的是你的代码
+// 这里用 mockModel 模拟模型的决策，重点看调度循环（不调用真实模型）
+const tools = {
+  get_order: {
+    description: '按订单号查询订单状态',
+    parameters: { type: 'object', properties: { orderId: { type: 'string' } }, required: ['orderId'] },
+    run: ({ orderId }) => ({ orderId, status: '已发货', company: '顺丰' }),
+  },
+  get_logistics: {
+    description: '按快递公司查询物流',
+    parameters: { type: 'object', properties: { company: { type: 'string' } }, required: ['company'] },
+    run: ({ company }) => ({ company, at: '深圳转运中心', eta: '明天' }),
+  },
+}
 ```
 
-#### 第 2 段 · 原文件第 5～8 行
+#### 第 2 段 · 原文件第 16～24 行
 
-```python
-RAW_DOCS = {"refund.pdf": "VIP 用户 30 天内可退款。到账时间见下表：| 渠道 | 天数 | | 微信 | 1 | | 银行卡 | 5 |",
-            "invoice.md": "电子发票付款后 24 小时开出。"}
-CHUNKS = {"c1": "VIP 用户 30 天内可退款。", "c2": "到账时间见下表：",          # 表格解析时丢了
-          "c3": "电子发票付款后 24 小时开出。"}
+```javascript
+// 模拟模型：看最后一条消息决定下一步（真实模型会根据 tools 的 description 和 parameters 自己判断）
+// 返回结构和真实接口一致：tool_calls[i].function.name / .function.arguments
+function mockModel(messages) {
+  const last = messages.at(-1)
+  if (last.role === 'user') return { tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_order', arguments: '{"orderId":"1001"}' } }] }
+  const data = JSON.parse(last.content)
+  if (data.status) return { tool_calls: [{ id: 'call_2', type: 'function', function: { name: 'get_logistics', arguments: `{"company":"${data.company}"}` } }] }
+  return { content: `您的订单已发货（${data.company}），目前在${data.at}，预计${data.eta}送达。` }
+}
 ```
 
-#### 第 3 段 · 原文件第 10～18 行
+#### 第 3 段 · 原文件第 26～41 行
 
-```python
-@dataclass
-class Trace:              # 一次问答的完整链路记录，线上要落日志 / Trace 才能这样排查
-    qid: str
-    key_fact: str         # 标准答案里的关键事实
-    gold: str | None      # 标注的应命中片段
-    recall_top50: list[str]
-    rerank_top5: list[str]
-    in_prompt: list[str]  # 按 token 预算裁剪后真正进 prompt 的片段
-    answer: str
+```javascript
+async function agent(question, maxSteps = 5) {
+  const messages = [{ role: 'user', content: question }]
+  for (let step = 1; step <= maxSteps; step++) {             // 必须有步数上限，防止死循环烧 token
+    const res = mockModel(messages)
+    if (!res.tool_calls) { messages.push({ role: 'assistant', content: res.content }); return { answer: res.content, steps: step, messages } }
+    messages.push({ role: 'assistant', tool_calls: res.tool_calls })
+    for (const call of res.tool_calls) {
+      const { name, arguments: argStr } = call.function      // 和真实接口一样，从 function 字段里取
+      const tool = tools[name]
+      let result
+      try {
+        if (!tool) throw new Error('未知工具 ' + name)
+        const args = JSON.parse(argStr)               // 参数是模型生成的字符串，必须解析 + 校验
+        for (const k of tool.parameters.required) if (!(k in args)) throw new Error('缺少参数 ' + k)
+        result = await tool.run(args)
+      } catch (e) { result = { error: e.message } }           // 错误也回给模型，让它自己调整
 ```
 
-#### 第 4 段 · 原文件第 20～35 行
+#### 第 4 段 · 原文件第 42～47 行
 
-```python
-def diagnose(t: Trace) -> str:
-    if not any(t.key_fact in d for d in RAW_DOCS.values()):
-        if t.answer == "不知道":
-            return "✅ 正确拒答：知识库本来就没有"
-        return "① 知识缺失还编了答案：补文档 + 加拒答约束"
-    if not any(t.key_fact in c for c in CHUNKS.values()):
-        return "② 解析/切片丢失：原文有、切片没有，查解析器和切片"
-    if t.gold not in t.recall_top50:
-        return "③ 召回失败：查 Embedding、查询改写、加关键词召回"
-    if t.gold not in t.rerank_top5:
-        return "④ 排序失败：查 Rerank 模型和 top k"
-    if t.gold not in t.in_prompt:
-        return "⑤ 上下文被裁掉：查 token 预算和片段排序"
-    if t.key_fact not in t.answer:
-        return "⑥ 生成问题：资料给了但没用上或答错，查 Prompt 和模型"
-    return "✅ 正常"
+```javascript
+      console.log(`第 ${step} 步 调用 ${name}(${argStr}) → ${JSON.stringify(result)}`)
+      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) })
+    }
+  }
+  return { answer: '步骤过多，已停止', steps: maxSteps, messages }
+}
 ```
 
-#### 第 5 段 · 原文件第 37～51 行
+#### 第 5 段 · 原文件第 49～52 行
 
-```python
-traces = [
-    Trace("q1", "30 天", "c1", ["c1", "c3"], ["c1"], ["c1"], "VIP 30 天内可退款[1]"),
-    Trace("q2", "银行卡 | 5", "c2", ["c2"], ["c2"], ["c2"], "不知道"),
-    Trace("q3", "客服电话", None, ["c1"], ["c1"], ["c1"], "VIP 客服电话 400-800-1234"),
-    Trace("q4", "24 小时", "c3", ["c1", "c2"], ["c1"], ["c1"], "不知道"),
-    Trace("q5", "24 小时", "c3", ["c1", "c2", "c3"], ["c1", "c2"], ["c1"], "不知道"),
-    Trace("q6", "24 小时", "c3", ["c3", "c1"], ["c1", "c3"], ["c1"], "不知道"),
-    Trace("q7", "30 天", "c1", ["c1"], ["c1"], ["c1"], "VIP 7 天内可退款[1]"),
-    Trace("q8", "年会地点", None, ["c3"], ["c3"], ["c3"], "不知道"),
-]
-results = {t.qid: diagnose(t) for t in traces}
-for qid, r in results.items():
-    print(qid, r)
-stage = Counter(r.split("：")[0] for r in results.values())
-print("按环节统计:", dict(sorted(stage.items())))
+```javascript
+const r = await agent('我的订单 1001 到哪了？')
+console.log(`第 ${r.steps} 步 模型给出最终回答：${r.answer}`)
+console.log('消息序列：' + r.messages.map(m => m.role).join(' → '))
+console.log('发给模型的工具清单：' + Object.entries(tools).map(([n, t]) => `${n}(${t.parameters.required})`).join(', '))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-q1 ✅ 正常
-q2 ② 解析/切片丢失：原文有、切片没有，查解析器和切片
-q3 ① 知识缺失还编了答案：补文档 + 加拒答约束
-q4 ③ 召回失败：查 Embedding、查询改写、加关键词召回
-q5 ④ 排序失败：查 Rerank 模型和 top k
-q6 ⑤ 上下文被裁掉：查 token 预算和片段排序
-q7 ⑥ 生成问题：资料给了但没用上或答错，查 Prompt 和模型
-q8 ✅ 正确拒答：知识库本来就没有
-按环节统计: {'① 知识缺失还编了答案': 1, '② 解析/切片丢失': 1, '③ 召回失败': 1, '④ 排序失败': 1, '⑤ 上下文被裁掉': 1, '⑥ 生成问题': 1, '✅ 正常': 1, '✅ 正确拒答': 1}
+第 1 步 调用 get_order({"orderId":"1001"}) → {"orderId":"1001","status":"已发货","company":"顺丰"}
+第 2 步 调用 get_logistics({"company":"顺丰"}) → {"company":"顺丰","at":"深圳转运中心","eta":"明天"}
+第 3 步 模型给出最终回答：您的订单已发货（顺丰），目前在深圳转运中心，预计明天送达。
+消息序列：user → assistant → tool → assistant → tool → assistant
+发给模型的工具清单：get_order(orderId), get_logistics(company)
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 今天代码：q5 的 gold=c3，召回 top50 有 c3，Rerank top5 = [c1, c2]
-print(diagnose(q5))
-```
+Function Calling 中，get_weather 函数是谁执行的？
 
-- A. ③ 召回失败
-- B. ④ 排序失败
-- C. ⑥ 生成问题
+- A. 大模型在云端执行
+- B. 我们自己的代码执行，模型只给出函数名和参数
+- C. 浏览器执行
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。候选池里有 c3，Rerank 之后没进前 5，问题出在排序。
+**正确答案：B**。模型只做决策，执行权始终在应用代码手里，这也是能做权限控制的前提。
 
 </details>
 
 ### 2. 先作答
 
-原文 PDF 里有"银行卡 | 5"，所有切片里都找不到这段，这是哪个环节的问题？
+模型返回的 tool_calls[0].function.arguments 的类型是？
 
-- A. 召回失败
-- B. 解析 / 切片丢失
-- C. 生成问题
+- A. 对象，可以直接用
+- B. JSON 字符串，要解析并校验
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。原文有、切片没有，内容在入库前就丢了，检索和模型都救不回来。
+**正确答案：B**。可能是非法 JSON 或缺字段，一定要 try/catch 加校验。
 
 </details>
 
 ### 3. 先作答
 
-知识库里没有客服电话，模型回答"客服电话 400-800-1234"，最该做的两件事？
+调度循环为什么要设最大步数？
 
-- A. 换更大的模型
-- B. 补文档 + 加强拒答约束（阈值和 Prompt）
-- C. 调大 top k
+- A. 厂商规定
+- B. 防止模型反复调用工具死循环，浪费 Token 和时间
+- C. 提升回答质量
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。知识缺失时模型用自己的知识编了答案，一要补内容，二要让它在资料不足时说不知道。
+**正确答案：B**。达到上限时返回兜底回答或转人工。
 
 </details>
 
 ### 4. 先作答
 
-为什么排查顺序要从前往后？
+工具执行抛了异常，最好的处理是？
 
-- A. 前面的代码更好改
-- B. 前面的环节断了，后面怎么调都没用，而且越前越便宜
-- C. 论文规定的
+- A. 直接给用户返回 500
+- B. 把错误信息作为 tool 结果回传给模型，让它调整或向用户澄清
+- C. 忽略这次调用
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。比如解析丢了内容，改 Prompt 改再多也答不对。
+**正确答案：B**。模型看到"缺少参数 orderId"之类的错误，往往会主动追问用户。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. RAG 答错的排查顺序？</summary>
+<details><summary>1. Function Calling 的完整流程？</summary>
 
-原文有没有 → 切片有没有 → 召回 top 50 有没有 → Rerank top 5 有没有 → 进 Prompt 没有 → 模型用对没有，第一个断掉的就是根因。
+发送 tools Schema → 模型返回 tool_calls → 代码解析校验并执行 → 结果以 tool 消息带 tool_call_id 回传 → 循环到最终回答。
 
 </details>
 
-<details><summary>2. 排查 RAG 问题的前提是什么？</summary>
+<details><summary>2. 工具调用的安全措施？</summary>
 
-每次问答记完整 Trace：改写结果、召回列表、Rerank 结果、进 Prompt 的片段、答案和用户反馈。
+白名单 + 参数校验、按当前用户身份做权限、写操作二次确认、步数上限、超时和日志。
+
+</details>
+
+<details><summary>3. MCP 是什么？</summary>
+
+把工具发现和调用标准化的协议，工具写一次就能被所有支持 MCP 的客户端使用。
 
 </details>
 
 ## 动手任务
 
-在今天的代码上：① 加一个环节"新旧版本冲突"：Trace 里加 `versions` 字段，进 Prompt 的片段里同时有 2024 和 2026 版本时判为这一类；② 编 3 条你在 M13 里真实遇到（或能想到）的坏例，写成 Trace 跑诊断；③ 输出按环节统计。交付：代码 + 输出 + 每条坏例的修法一句话。
+给 `toolLoop.mjs` 加一个"并行调用"场景：用户问"订单 1001 和 1002 都到哪了"，`mockModel` 一次返回两个 `get_order` 调用，循环里用 `Promise.all` 并行执行，并确保 tool 消息的 `tool_call_id` 顺序与请求一致。再加一个 `cancel_order` 工具，要求执行前检查 `confirmed: true`，否则返回错误让模型先向用户确认。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 RAG 失败模式的排查方法（粘贴代码）。请你扮演线上值班的同事，给我描述 4 个用户投诉（只描述现象，比如"问银行卡到账时间总说不知道"），每次一个，让我说先看 Trace 里的哪个字段、怎么判断是哪一环、怎么修；我答完你再告诉我真实原因，并追问一个验证方法。
+我在学 Function Calling 和 Agent。请你扮演面试官，给我出一道设计题："设计一个能查订单、改地址、申请退款的客服 Agent"。先让我讲整体流程，再追问：工具描述怎么写、参数怎么校验、怎么防止越权改别人的订单、退款这种写操作怎么确认、死循环怎么防。一次只问一个问题，不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 95 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

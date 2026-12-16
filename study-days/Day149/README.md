@@ -1,21 +1,20 @@
-# Day 149 · 长期记忆：语义、情景与程序记忆
+# Day 149 · 召回率、MRR 与命中率
 
-> 第 22 周 · Agent Memory ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-11（周二） ｜ 类型：课程日
+> 第 22 周 · RAG 评测与优化 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-18（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能区分长期记忆的三类（语义、情景、程序），按 (租户, 用户) 命名空间存储并按类型检索，再分段组装进 system prompt
+**今天学完你要能做到**：能手算 Hit@k、Recall@k、MRR、nDCG，说清它们各自衡量什么，并用固定数据对比两种检索器
 
-**为什么值得学**："Agent 记住用户"是产品体验的分水岭，也是面试必问的 Memory 设计题；分清三类记忆，才能回答"存什么、怎么用、和 RAG 有什么区别"
+**为什么值得学**：检索指标是 RAG 优化的"体温计"：先看检索有没有问题，再看生成；面试官会让你解释 MRR 的计算方式和"为什么 recall 高但答案还是不对"
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 长期记忆的三种类型？
-2. 长期记忆和 RAG 有什么区别？
-3. 长期记忆怎么检索才稳？
+1. Recall@k 和 MRR 分别衡量什么？
+2. 为什么要分召回和 Rerank 两段测指标？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,70 +22,53 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 长期记忆 | 跨会话保留的信息，新开一个对话还能用上 |
-| 语义记忆 semantic | 关于用户和世界的**事实**：偏好 TypeScript、在武汉、公司用 PostgreSQL |
-| 情景记忆 episodic | **发生过的事**：上次部署失败是因为端口被占用、上周帮他改过简历 |
-| 程序记忆 procedural | **怎么做事的规则**：部署前先查端口、提交前跑 ruff，通常体现为 system prompt 或技能说明 |
-| 命名空间 namespace | 记忆的"文件夹路径"，如 `("acme", "u_bear", "semantic")`，隔离和检索都靠它 |
-| Store | LangGraph 里跨 thread 的长期存储，和按 thread 存的 Checkpoint 是两回事 |
+| Hit@k 命中率 | 前 k 个结果里至少有一个是对的，这题就算命中 |
+| Recall@k 召回率 | 应命中的片段里，有几成出现在前 k 个结果里 |
+| Precision@k 精确率 | 前 k 个结果里有几成是对的 |
+| MRR | 第一个正确结果排第几，取倒数，再对所有题求平均 |
+| nDCG@k | 考虑所有正确结果的位置，越靠前得分越高，归一化到 0～1 |
 
-**结论**：短期记忆跟着会话走，长期记忆跟着**人**走。长期记忆按用途分三类：语义记忆回答"他是谁、喜欢什么"，情景记忆回答"以前遇到过什么"，程序记忆回答"应该怎么做"。存的时候按 **(租户, 用户, 类型)** 分命名空间，用的时候按类型分别检索，再分段放进 prompt，让模型知道哪句是事实、哪句是经验、哪句是规则。
+**结论**：**Recall@k 看"找没找到"，MRR 看"排得靠不靠前"**。RAG 只把前 k 个片段喂给模型，所以 k 要和线上真正用的 top k 一致。检索指标不好，生成再好也没用；检索指标好但答案还错，问题在生成。
 
-**1. 三类记忆对照**
+**1. 四个指标怎么算（对照今天代码）**
 
-| 类型 | 例子 | 什么时候写 | 怎么用 |
-| --- | --- | --- | --- |
-| 语义 | 偏好 TypeScript；在武汉 | 用户说出稳定事实或偏好时 | 放进 system 的"用户信息"段，或更新成结构化画像（第 151 天） |
-| 情景 | 12-20 部署失败，换端口解决 | 一次任务结束后，总结成"情况 → 做法 → 结果" | 遇到相似任务时检索出来当 few-shot 示例 |
-| 程序 | 部署前先跑 lsof 查端口 | 从多次成功 / 失败中归纳出规则，或用户明确要求 | 直接改写 system prompt 或技能文件 |
-
-这套分法来自认知科学，后来被 CoALA 等 Agent 架构论文采用，LangGraph 的 Memory 文档也用这三个词。你每天用的 `AGENTS.md` 就是一份程序记忆。
-
-**2. 今天代码在做什么**
-
-- 假 Embedding：每个字符按 md5 分到 64 个桶里计数再归一化，相同的字越多余弦相似度越高。真实项目换成 Embedding 模型（第 12 周）。
-- 先按命名空间取出这个用户的记忆，再按类型过滤，最后算相似度。**先过滤再排序**，别的用户的记忆根本不会参与计算，`("acme", "u_other")` 查出来是空列表。
-- query"部署又失败了，端口好像被占用"命中了情景记忆（0.476）和程序记忆（0.382），语义记忆最高只有 0.291，和问题关系不大。真实项目要设**最低分阈值**，低于阈值就不放进 prompt，否则会塞进无关信息。
-
-**3. 长期记忆和 RAG 的区别**
-
-|  | RAG 知识库 | 长期记忆 |
+| 指标 | 公式 | q3 纯向量：排序 c1, c2, c4，gold = {c1, c3} |
 | --- | --- | --- |
-| 内容来源 | 文档、手册，管理员上传 | 和用户的交互中抽取 |
-| 归属 | 租户共享 | 属于某个用户 |
-| 变化 | 文档更新时批量重建 | 每次对话都可能增、改、删 |
-| 难点 | 切片、召回、重排 | 写什么、冲突怎么合并、什么时候忘、用户删除权 |
+| Hit@1 | 前 1 个里有没有 gold | c1 是 gold → 1 |
+| Recall@3 | \|前 3 ∩ gold\| / \|gold\| | 只找到 c1 → 1/2 = 0.5 |
+| RR | 1 / 第一个 gold 的名次 | c1 排第 1 → 1.0 |
+| nDCG@3 | Σ 1/log2(名次+1) ÷ 理想情况 | 1 ÷ (1 + 1/log2 3) ≈ 0.613 |
 
-底层技术相同（Embedding + 向量检索，YokeAgent 都用 pgvector），区别在写入和生命周期。
+q3 是多跳题，Hit@1 和 RR 都是满分，但 Recall 只有 0.5，说明**只找到一半资料**，模型最多答对一半。这就是只看 Hit 会被骗的地方：多跳题一定要看 Recall。
 
-**4. LangGraph Store 写法（参考，以 1.3.2 为准，已实测）**
+**2. 今天的对比结果**
 
-```
-from langgraph.store.memory import InMemoryStore   # 生产换 PostgresStore
-from langgraph.runtime import Runtime
+| 检索器 | Hit@3 | Recall@3 | MRR | nDCG@3 |
+| --- | --- | --- | --- | --- |
+| 纯向量 | 0.8 | 0.7 | 0.5667 | 0.5488 |
+| 混合 + RRF | 1.0 | 1.0 | 0.9 | 0.9262 |
 
-store = InMemoryStore(index={"embed": embed_fn, "dims": 1536, "fields": ["text"]})
-store.put(("acme", "u_bear", "semantic"), "lang", {"text": "偏好 TypeScript"})
-hits = store.search(("acme", "u_bear"), query="用什么语言写", limit=3)   # 按前缀检索
+纯向量的 MRR 只有 0.57：q2 排第 3（RR = 0.333），q5 排第 2（0.5），q4 压根没找到（0）。混合检索把这些都提到了前面。**报告里不要只给平均数**，把"第一名没命中的题"列出来（今天输出的 q2、q4、q5），逐题看原因才知道下一步改哪。
 
-def answer(state: State, runtime: Runtime) -> dict:
-    mems = runtime.store.search(("acme", state["user_id"]), query=state["question"], limit=3)
-    ...
-app = graph.compile(checkpointer=saver, store=store)   # Checkpoint 管会话，Store 管长期
-```
+**3. 怎么选指标**
 
-**5. 坑**
+- **Recall@k**：RAG 的主指标。k 取线上 Rerank 之后真正喂给模型的数量（YokeAgent 是 5）。
+- **MRR**：模型对前面的片段注意力更高（lost in the middle），而且上下文预算紧张时会裁掉后面的片段，排序很重要。
+- **Hit@k**：单跳题为主时最直观，和"用户能不能得到答案"最接近。
+- **nDCG**：有多个正确片段、而且有"更相关 / 一般相关"等级时用，搜索团队常用。
+- **Precision@k**：RAG 里不太看重，多塞几个无关片段影响有限；但上下文很贵时要看。
 
-- **所有记忆混在一起检索**：事实、经历、规则一起按相似度排序，规则类记忆常常被挤掉。按类型分别取 top-k。
-- **不设阈值**：每次都塞 3 条进去，哪怕都不相关，模型会被误导。
-- **把情景记忆当事实**：上次换了 8001 端口不代表以后都用 8001，放进 prompt 时标明"这是过去的经历"。
-- **命名空间从请求参数取**：和第 7 周的租户隔离一样，user_id 只从登录态取（第 152 天细讲）。
+**4. 分两段测**：召回阶段（top 50）看 Recall@50，判断"有没有进候选池"；Rerank 之后（top 5）看 Recall@5 和 MRR，判断"排序有没有把它提上来"。两段一对比就知道该改召回还是改 Rerank（第 151 天的排查就用这个思路）。
 
-**前端类比**：短期记忆像组件 state，刷新就没；长期记忆像存在服务端的用户设置，换设备登录还在。三类记忆像 localStorage 里分开的三个 key：`profile`、`history`、`rules`。
+**5. 注意事项**
 
-**在 YokeAgent 里**：memories 表带 `tenant_id`、`user_id`、`kind` 三列；回答前按 kind 各检索 top-2、过阈值后分段写进 system prompt；程序记忆积累到一定数量由管理员审核后合并进 Agent 的系统提示。
+- 无答案题不参与检索指标（gold 为空，Recall 没法算），单独统计"拒答率"。
+- 题量少时一两道题就能让指标跳 0.1 以上，50 题的评测集，差异小于 0.02～0.04 不要下结论，看逐题变化。
+- 指标按题型拆开看：总分涨了，可能是单跳涨了、多跳跌了。
 
-**面试这样答：**短期记忆是会话内的上下文，长期记忆跨会话、跟着用户走。长期记忆我按用途分三类：语义记忆存事实和偏好，情景记忆存过去的任务经历，程序记忆存做事的规则，通常体现为 system prompt。存储按租户、用户、类型分命名空间，检索时先按命名空间过滤再算相似度，各类型分别取 top-k 并设最低分阈值，分段放进 prompt。它和 RAG 底层技术一样，区别在于记忆来自交互、归属个人、会频繁增改删，难点是写入策略和生命周期。
+**在 YokeAgent 里**：评测脚本对每个知识库输出 Recall@5、MRR、按题型拆分的表格和"没命中题清单"，M22 报告直接用。
+
+**面试这样答：**检索我主要看 Recall@k 和 MRR。Recall@k 是应命中的片段有几成出现在前 k 个，k 和线上喂给模型的数量一致；MRR 是第一个正确片段名次的倒数求平均，反映排序好不好，因为模型对靠前的内容更敏感，裁剪时也是先丢后面的。多跳题要看 Recall 而不只是 Hit。我会分召回和 Rerank 两段测，判断问题出在哪一段，报告里除了平均值还列出没命中的题逐题分析，题量少时小于几个百分点的差异不下结论。
 
 ## 代码：一行一行敲
 
@@ -96,7 +78,7 @@ app = graph.compile(checkpointer=saver, store=store)   # Checkpoint 管会话，
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day149_long_term_memory.py` | **你的练习文件**，从空行开始自己敲 |
+| `day93_retrieval_metrics.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -107,227 +89,205 @@ node study-days/day.js 149 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day149_long_term_memory.py
+python day93_retrieval_metrics.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 7 | `def embed()` |
-| 16 | `def cosine()` |
-| 21 | `class Memory` |
-| 27 | `class LongTermMemory` |
-| 28 | `def __init__()` |
-| 31 | `def add()` |
-| 34 | `def search()` |
+| 14 | `def hit_at_k()` |
+| 17 | `def recall_at_k()` |
+| 20 | `def reciprocal_rank()` |
+| 26 | `def ndcg_at_k()` |
+| 31 | `def evaluate()` |
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～4 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# 长期记忆三类：语义（事实/偏好）、情景（发生过的事）、程序（做事的规则），用假向量检索
-import hashlib
+# 检索指标手算：Hit@k、Recall@k、MRR、nDCG@k；用固定的小评测集对比两种检索
 import math
-from dataclasses import dataclass
 ```
 
-#### 第 2 段 · 原文件第 7～13 行
+#### 第 2 段 · 原文件第 4～12 行
 
 ```python
-def embed(text: str, dim: int = 64) -> list[float]:
-    # 假 Embedding：每个字符按 md5 落到一个桶里计数，再归一化；相同的字越多越相似
-    v = [0.0] * dim
-    for ch in text:
-        v[int(hashlib.md5(ch.encode()).hexdigest(), 16) % dim] += 1
-    n = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [x / n for x in v]
+# 每题的 gold 片段（无答案题不参与检索指标，单独统计拒答率）
+GOLD = {"q1": {"c1"}, "q2": {"c2"}, "q3": {"c1", "c3"}, "q4": {"c4"}, "q5": {"c5"}}
+# 两种检索器对每道题返回的排序结果（真实项目里是跑出来的，这里固定下来方便核对）
+RUNS = {
+    "纯向量": {"q1": ["c1", "c2", "c3"], "q2": ["c1", "c3", "c2"], "q3": ["c1", "c2", "c4"],
+             "q4": ["c2", "c3", "c1"], "q5": ["c9", "c5", "c1"]},
+    "混合+RRF": {"q1": ["c1", "c3", "c2"], "q2": ["c2", "c1", "c3"], "q3": ["c3", "c1", "c2"],
+               "q4": ["c2", "c4", "c1"], "q5": ["c5", "c9", "c2"]},
+}
 ```
 
-#### 第 3 段 · 原文件第 16～17 行
+#### 第 3 段 · 原文件第 14～15 行
 
 ```python
-def cosine(a: list[float], b: list[float]) -> float:
-    return sum(x * y for x, y in zip(a, b))
+def hit_at_k(ranked: list[str], gold: set[str], k: int) -> float:
+    return 1.0 if set(ranked[:k]) & gold else 0.0        # top k 里至少命中一个
 ```
 
-#### 第 4 段 · 原文件第 20～24 行
+#### 第 4 段 · 原文件第 17～18 行
 
 ```python
-@dataclass
-class Memory:
-    kind: str  # semantic / episodic / procedural
-    text: str
-    vec: list[float]
+def recall_at_k(ranked: list[str], gold: set[str], k: int) -> float:
+    return len(set(ranked[:k]) & gold) / len(gold)       # 应命中的片段找回了几成
 ```
 
-#### 第 5 段 · 原文件第 27～29 行
+#### 第 5 段 · 原文件第 20～24 行
 
 ```python
-class LongTermMemory:
-    def __init__(self) -> None:
-        self.items: dict[tuple[str, str], list[Memory]] = {}  # 命名空间 (租户, 用户)
+def reciprocal_rank(ranked: list[str], gold: set[str]) -> float:
+    for i, c in enumerate(ranked, 1):
+        if c in gold:
+            return 1 / i                                   # 第一个命中排第几，取倒数
+    return 0.0
 ```
 
-#### 第 6 段 · 原文件第 31～32 行
+#### 第 6 段 · 原文件第 26～29 行
 
 ```python
-    def add(self, ns: tuple[str, str], kind: str, text: str) -> None:
-        self.items.setdefault(ns, []).append(Memory(kind, text, embed(text)))
+def ndcg_at_k(ranked: list[str], gold: set[str], k: int) -> float:
+    dcg = sum(1 / math.log2(i + 1) for i, c in enumerate(ranked[:k], 1) if c in gold)
+    ideal = sum(1 / math.log2(i + 1) for i in range(1, min(len(gold), k) + 1))
+    return dcg / ideal
 ```
 
-#### 第 7 段 · 原文件第 34～37 行
+#### 第 7 段 · 原文件第 31～36 行
 
 ```python
-    def search(self, ns: tuple[str, str], query: str, kind: str, k: int = 1) -> list[tuple[float, str]]:
-        q = embed(query)
-        hits = [(round(cosine(q, m.vec), 3), m.text) for m in self.items.get(ns, []) if m.kind == kind]
-        return sorted(hits, reverse=True)[:k]
+def evaluate(run: dict[str, list[str]], k: int) -> dict[str, float]:
+    n = len(GOLD)
+    return {f"Hit@{k}": sum(hit_at_k(run[q], g, k) for q, g in GOLD.items()) / n,
+            f"Recall@{k}": sum(recall_at_k(run[q], g, k) for q, g in GOLD.items()) / n,
+            "MRR": sum(reciprocal_rank(run[q], g) for q, g in GOLD.items()) / n,
+            f"nDCG@{k}": sum(ndcg_at_k(run[q], g, k) for q, g in GOLD.items()) / n}
 ```
 
-#### 第 8 段 · 原文件第 40～47 行
+#### 第 8 段 · 原文件第 38～45 行
 
 ```python
-ltm = LongTermMemory()
-ns = ("acme", "u_bear")
-ltm.add(ns, "semantic", "用户偏好 TypeScript，回答里的代码用 TS 写")
-ltm.add(ns, "semantic", "用户在武汉，时区 Asia/Shanghai")
-ltm.add(ns, "episodic", "12-20 部署 YokeAgent 失败：8000 端口被占用，换 8001 解决")
-ltm.add(ns, "episodic", "12-22 RAG 召回差：切片太大，改成 500 字后变好")
-ltm.add(ns, "procedural", "部署前先跑 lsof -i 检查端口，再 docker compose up")
-ltm.add(ns, "procedural", "改完代码先跑 ruff 和 pytest 再提交")
-```
-
-#### 第 9 段 · 原文件第 49～52 行
-
-```python
-query = "部署又失败了，端口好像被占用"
-print("query:", query)
-for kind in ["semantic", "episodic", "procedural"]:
-    print(f"{kind:>10}:", ltm.search(ns, query, kind))
-```
-
-#### 第 10 段 · 原文件第 54～60 行
-
-```python
-# 组装进 Prompt：三类记忆放在不同段落，模型知道哪个是事实、哪个是经验、哪个是规则
-profile = ltm.search(ns, "代码用什么语言写", "semantic")[0][1]
-episode = ltm.search(ns, query, "episodic")[0][1]
-rule = ltm.search(ns, query, "procedural")[0][1]
-print("--- system prompt ---")
-print(f"[用户事实] {profile}\n[相关经历] {episode}\n[操作规程] {rule}")
-print("别的用户查不到:", ltm.search(("acme", "u_other"), query, "episodic"))
+print("q3 纯向量逐题:", "Hit@1", hit_at_k(RUNS["纯向量"]["q3"], GOLD["q3"], 1),
+      "Recall@3", recall_at_k(RUNS["纯向量"]["q3"], GOLD["q3"], 3), "RR", reciprocal_rank(RUNS["纯向量"]["q3"], GOLD["q3"]))
+print("q2 纯向量 RR:", round(reciprocal_rank(RUNS["纯向量"]["q2"], GOLD["q2"]), 4))
+for k in (1, 3):
+    for name, run in RUNS.items():
+        print(f"k={k} {name}", {m: round(v, 4) for m, v in evaluate(run, k).items()})
+bad = [q for q in GOLD if reciprocal_rank(RUNS["纯向量"][q], GOLD[q]) < 1]
+print("纯向量第一名没命中的题:", bad)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-query: 部署又失败了，端口好像被占用
-  semantic: [(0.291, '用户偏好 TypeScript，回答里的代码用 TS 写')]
-  episodic: [(0.476, '12-20 部署 YokeAgent 失败：8000 端口被占用，换 8001 解决')]
-procedural: [(0.382, '部署前先跑 lsof -i 检查端口，再 docker compose up')]
---- system prompt ---
-[用户事实] 用户偏好 TypeScript，回答里的代码用 TS 写
-[相关经历] 12-20 部署 YokeAgent 失败：8000 端口被占用，换 8001 解决
-[操作规程] 部署前先跑 lsof -i 检查端口，再 docker compose up
-别的用户查不到: []
+q3 纯向量逐题: Hit@1 1.0 Recall@3 0.5 RR 1.0
+q2 纯向量 RR: 0.3333
+k=1 纯向量 {'Hit@1': 0.4, 'Recall@1': 0.3, 'MRR': 0.5667, 'nDCG@1': 0.4}
+k=1 混合+RRF {'Hit@1': 0.8, 'Recall@1': 0.7, 'MRR': 0.9, 'nDCG@1': 0.8}
+k=3 纯向量 {'Hit@3': 0.8, 'Recall@3': 0.7, 'MRR': 0.5667, 'nDCG@3': 0.5488}
+k=3 混合+RRF {'Hit@3': 1.0, 'Recall@3': 1.0, 'MRR': 0.9, 'nDCG@3': 0.9262}
+纯向量第一名没命中的题: ['q2', 'q4', 'q5']
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-"上周三帮用户排查过 Redis 连接超时，原因是连接池太小"属于哪类记忆？
+```python
+ranked = ["c2", "c4", "c1"]; gold = {"c4"}
+print(reciprocal_rank(ranked, gold))
+```
 
-- A. 语义记忆
-- B. 情景记忆
-- C. 程序记忆
+- A. 1.0
+- B. 0.5
+- C. 0.3333
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。描述的是一次发生过的事（情况 → 原因），是情景记忆。
+**正确答案：B**。第一个正确结果 c4 排第 2，RR = 1/2 = 0.5。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-# 运行今天的代码
-print(ltm.search(("acme", "u_other"), query, "episodic"))
+ranked = ["c1", "c2", "c4"]; gold = {"c1", "c3"}
+print(recall_at_k(ranked, gold, 3), hit_at_k(ranked, gold, 3))
 ```
 
-- A. []
-- B. [(0.476, '12-20 部署 YokeAgent 失败……')]
-- C. 报 KeyError
+- A. 1.0 1.0
+- B. 0.5 1.0
+- C. 0.5 0.5
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。先按命名空间取记忆，u_other 没有任何记忆，get 返回空列表，结果为空。
+**正确答案：B**。两个 gold 只找到 c1，Recall = 0.5；但 top 3 里有命中，Hit = 1.0。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-今天的 query 命中语义记忆的最高分只有 0.291，生产里应该怎么处理？
+```python
+# 今天代码：纯向量检索 k=3 的 MRR
+# q1=1, q2=1/3, q3=1, q4=0, q5=1/2
+```
 
-- A. 照样放进 prompt，多总比少好
-- B. 设最低分阈值，低于阈值的不放进 prompt
-- C. 把 k 调大到 10
+- A. 0.5667
+- B. 0.7
+- C. 0.8
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。不相关的记忆会误导模型，要用阈值过滤。
+**正确答案：A**。(1 + 0.3333 + 1 + 0 + 0.5) / 5 = 0.5667，和代码输出一致。
 
 </details>
 
 ### 4. 先作答
 
-"提交代码前先跑 ruff 和 pytest"最适合怎么使用？
+Recall@5 从 0.92 提升到 0.94，评测集只有 50 题，应该怎么看？
 
-- A. 当成用户事实放进画像
-- B. 作为程序记忆写进 system prompt 或技能说明
-- C. 只在用户问到 ruff 时检索
+- A. 明显提升，马上上线
+- B. 只差 1 道题，先看逐题变化再下结论
+- C. 说明评测集有 bug
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。这是做事的规则，属于程序记忆，应当在相关任务中始终生效。
+**正确答案：B**。50 题里 1 道题就是 0.02，可能是随机波动，要看具体哪道题变了、其他题有没有变差。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 长期记忆的三种类型？</summary>
+<details><summary>1. Recall@k 和 MRR 分别衡量什么？</summary>
 
-语义记忆：事实和偏好；情景记忆：发生过的事和经验；程序记忆：做事的规则，通常体现为 system prompt 或技能。
-
-</details>
-
-<details><summary>2. 长期记忆和 RAG 有什么区别？</summary>
-
-底层都是 Embedding + 向量检索；RAG 内容来自文档、租户共享、批量更新，记忆来自交互、归属个人、频繁增改删，难点在写入策略和生命周期。
+Recall@k：应命中的片段有几成进了前 k 个，看找没找到；MRR：第一个正确结果名次倒数的平均，看排得靠不靠前。
 
 </details>
 
-<details><summary>3. 长期记忆怎么检索才稳？</summary>
+<details><summary>2. 为什么要分召回和 Rerank 两段测指标？</summary>
 
-按 (租户, 用户, 类型) 命名空间先过滤再算相似度，各类型分别取 top-k，设最低分阈值，分段标明来源放进 prompt。
+Recall@50 低说明候选池里就没有，要改召回；Recall@50 高但 Recall@5 低说明排序没提上来，要改 Rerank。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 给 `search` 加 `min_score` 参数（默认 0.35），重新跑，确认语义记忆那条被过滤掉；② 加一个 `search_all(ns, query)`，三类各取 top-1、过阈值后按"[用户事实] / [相关经历] / [操作规程]"拼成 prompt 段落，没有命中的段落不输出；③ 自己写 2 条情景记忆和 1 条程序记忆，换一个 query（比如"RAG 回答不准"）验证命中。交付：代码 + 输出截图。
+在今天的代码上：① 加一个 `precision_at_k`，输出两个检索器的 Precision@3；② 给 RUNS 加一个"混合 + Rerank"，自己编排序结果，让它的 Recall@3 和混合一样、但 MRR 更高；③ 把结果打印成 Markdown 表格。交付：代码 + 表格 + 一句话说明"为什么 MRR 提高了而 Recall 没变"。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Agent 长期记忆的三种类型（语义、情景、程序），并用假向量做了按命名空间和类型的检索（代码在下面）。请你给我 6 条真实对话片段，让我逐条判断该不该存、存成哪一类、命名空间怎么写。每次只给一条，等我回答后再点评，最后总结我判断错的规律，不要提前给出答案。
+我今天学了检索评测指标 Hit@k、Recall@k、MRR、nDCG，代码如下（粘贴）。请你给我出 3 道手算题：每题给一个排序列表和 gold 集合，让我算出这几个指标，算完你只告诉我对错和哪一步错了，不要直接给答案；最后问我一个"这种情况该看哪个指标"的场景题。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 149 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

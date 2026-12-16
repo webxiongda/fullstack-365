@@ -1,21 +1,21 @@
-# Day 031 · 依赖注入 Depends
+# Day 031 · IoC / DI 与第一个 Spring Boot 项目
 
-> 第 5 周 · FastAPI 入门 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-13（周三） ｜ 类型：课程日
+> 第 5 周 · Java 工程化与 Spring Boot 入门 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-20（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会用 Depends 注入存储层、数据库会话和当前用户，并在测试里用 dependency_overrides 替换
+**今天学完你要能做到**：说清 IoC 和 DI 是什么、为什么推荐构造器注入，并跑起第一个 Spring Boot 项目
 
-**为什么值得学**：依赖注入决定了代码能不能测、存储能不能换；M5 验收要求"依赖注入提供存储层，测试里可以替换"
+**为什么值得学**：Spring 的一切都建立在 IoC 容器上；"什么是 IoC / DI"、"@Autowired 和 @Resource 区别"、"为什么推荐构造器注入"几乎每场 Java 面试都会问
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. yield 依赖的执行时机？
-2. 测试里怎么替换依赖？
-3. FastAPI 的 DI 和 NestJS 有什么区别？
+1. 什么是 IoC 和 DI？
+2. 为什么推荐构造器注入？
+3. @Autowired 和 @Resource 的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,53 +23,66 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 依赖注入 DI | 函数需要什么东西，不自己 new，而是声明出来让框架递给它 |
-| Depends | FastAPI 的依赖声明：Depends(get_repo) 表示"调用 get_repo，把结果传进来" |
-| yield 依赖 | 带 yield 的依赖函数，yield 前打开资源，yield 后清理资源 |
-| 依赖缓存 | 同一个请求里，同一个依赖被多处用到时只执行一次 |
-| dependency_overrides | 一个 dict，测试时把真依赖换成假依赖 |
+| Tomcat | Java 的 Web 服务器，Spring Boot 把它内嵌在 jar 里 |
+| start.spring.io | Spring 官方脚手架网站，类似 create-vite |
+| @EnableAutoConfiguration | 按 classpath 里有哪些 jar 自动配置 Bean |
+| RestClient | Spring 6.1 的同步 HTTP 客户端，类似 axios |
+| @Resource 按名字找 | 先按字段名找同名 Bean，找不到再按类型 |
+| Lombok | 编译期自动生成 getter、构造器等样板代码的库 |
 
-**先说结论**：Depends 就是"在路由函数执行前，先帮你调用一串函数，把结果作为参数传进来"。它能嵌套成一棵树，能用 yield 管理资源的打开和关闭，测试时能整体替换。NestJS 用类和容器做 DI，FastAPI 只用函数，更像 Express 中间件往 req 上挂东西，但类型是明确的。
+结论：**IoC（控制反转）是把"创建对象、组装依赖"这件事从你的代码里交给容器**；**DI（依赖注入）是实现 IoC 的方式**：你只声明"我需要什么"，容器把它送进来。
 
-#### 三种常见依赖
-
-| 用途 | 写法 | 前端 / Node 类比 |
+|  | 不用 IoC | 用 IoC |
 | --- | --- | --- |
-| 提供服务对象 | `def get_repo() -> AgentRepo` | NestJS 的 Provider |
-| 管理资源生命周期 | `def get_session(): yield session` | Express 中间件里 try { next() } finally { release() } |
-| 鉴权、取当前用户 | `def current_user(x_token: Header())` | Passport 往 req.user 挂用户 |
+| 写法 | `new UserService(new MysqlUserRepository())` | 构造器参数声明 `UserRepository repo` |
+| 谁来 new | 调用方自己 | Spring 容器 |
+| 换实现 | 所有 new 的地方都要改 | 换一个 @Component 实现类即可 |
+| 写单测 | 很难替换依赖 | 构造器传一个 mock 进去 |
 
-#### 执行顺序（对照今天的输出）
+前端类比：React 的 Context / Vue 的 provide-inject 是"手动版"的依赖注入；NestJS、Angular 的 DI 和 Spring 几乎一样。
 
-1. FastAPI 分析路由函数签名，发现要 repo、user、session。
-2. user 依赖 current_user，current_user 又依赖 get_session：先执行 get_session 到 yield，打印"打开数据库会话"。
-3. 路由函数自己也要 session，**同一请求内复用缓存**，不会再打开一次。所以输出里只有一次"打开"。
-4. 依赖里 raise HTTPException(401)：路由函数不执行，但 yield 后面的 finally 照样执行，会话一定会关。
-5. 请求结束后执行 yield 后面的代码，打印"关闭数据库会话"。
+**Bean** 就是容器管理的对象。几个关键点：
 
-想让同一请求里拿到两个不同实例，可以写 `Depends(get_session, use_cache=False)`，实际很少用。
+- **注册方式**：自己写的类贴 `@Component`，或语义更明确的 `@Service`、`@Repository`、`@Controller`（本质相同，@Repository 还会把数据库异常转成 Spring 统一异常）；第三方库的类在 `@Configuration` 类里用 `@Bean` 方法注册。
+- **默认单例**：整个应用只有一个实例，所有请求共享。所以 Service 里**不能放和请求相关的成员变量**，否则多线程互相覆盖。
+- **按类型注入**：一个接口有多个实现时，用 `@Primary` 指定默认，或 `@Qualifier("名字")` 指定具体哪个。两者都不加时，Spring 会拿参数名或字段名当 Bean 名兜底匹配（Bean 默认名是类名首字母小写，如 wechatPay）；名字也对不上就**启动报错** `NoUniqueBeanDefinitionException`。
+- `@Autowired` 是 Spring 的，先按类型找；`@Resource` 是 Java 标准注解，先按名字找。
 
-#### Annotated 别名：少写重复代码
+**三种注入方式，推荐构造器注入**：
+
+- 依赖可以声明成 `final`，对象创建完就是完整的，不会出现字段为 null 的半成品。
+- 依赖一眼可见，构造器参数太多说明这个类职责太多，该拆了。
+- 单测时直接 `new UserService(mockRepo)`，不需要启动容器。
+- 只有一个构造器时可以省略 @Autowired（Spring 4.3+），配合 Lombok 的 `@RequiredArgsConstructor` 更简洁。字段上直接 `@Autowired` 不推荐。
+- Spring Boot 2.6 起默认禁止循环依赖，启动时直接报错。构造器注入的循环依赖本来就无法解决，下面的迷你容器也会检测出来。
+
+**第一个项目**：到 start.spring.io 选 Maven、Java 21、依赖勾 Spring Web，下载后执行 `mvn spring-boot:run`，内嵌 Tomcat 默认监听 8080。
 
 ```
-RepoDep = Annotated[AgentRepo, Depends(get_repo)]
-UserDep = Annotated[str, Depends(current_user)]
+@SpringBootApplication   // = @Configuration + @EnableAutoConfiguration + @ComponentScan
+public class BearApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(BearApplication.class, args);
+    }
+}
 
-@app.get("/agents")
-def list_agents(repo: RepoDep, user: UserDep): ...
+@Service
+@RequiredArgsConstructor           // Lombok 为 final 字段生成构造器
+public class UserService {
+    private final UserRepository repo;   // 构造器注入，Spring 自动传入
+    public String hello(long id) { return "Hello, " + repo.findName(id); }
+}
+
+@Configuration
+public class HttpConfig {
+    @Bean                              // 第三方类注册成 Bean
+    public RestClient restClient() { return RestClient.create("https://api.example.com"); }
+}
 ```
 
-别名定义一次，所有路由复用，改依赖时只改一处。这是 FastAPI 官方推荐的写法。
+注意：`@ComponentScan` 默认只扫描**启动类所在包及子包**，所以启动类要放在根包（如 `com.bear`），否则别的包里的 @Service 不会被注册。
 
-#### 测试替换
-
-`app.dependency_overrides[get_repo] = FakeRepo` 之后，所有用到 get_repo 的地方都会调用 FakeRepo()。key 必须是**原依赖函数本身**，不是别名。测试结束记得 `clear()`，否则会影响别的测试；pytest 里一般写成 fixture，yield 之后清理。注意 value 是"每次请求都会调用的函数"：如果你想让多个请求共享同一个假存储，要写 `lambda: test_repo`，不能直接写类名，否则每个请求都是一个全新的空存储。
-
-#### 在 YokeAgent 里
-
-第 34 天的分层就靠它：router 只依赖 service，service 依赖 repository，repository 依赖数据库会话。下周把内存存储换成 PostgreSQL，只改 get_repo 一个函数；第 7 周的 JWT 鉴权就是一个 current_user 依赖。
-
-**面试这样答：**FastAPI 的依赖注入通过 Depends 声明，框架在调用路由前按依赖树依次解析，同一请求内同一个依赖默认只执行一次。带 yield 的依赖用来管理数据库会话这类资源，yield 之后的代码在请求结束时执行，即使中途抛异常也会执行。测试时用 app.dependency_overrides 把真实依赖换成假实现，这样不用改业务代码就能隔离数据库。
+**面试这样答：**IoC 是把对象的创建和依赖组装交给容器，DI 是它的实现方式，类只声明需要什么，由容器注入。好处是解耦、方便替换实现和写单测。我推荐构造器注入：依赖可以是 final，对象创建完就完整，依赖关系清晰，也方便不启动容器直接 new 着测。Bean 默认单例，所以 Service 要设计成无状态。@Autowired 按类型注入，多个实现时用 @Primary 或 @Qualifier 区分。
 
 ## 代码：一行一行敲
 
@@ -78,8 +91,8 @@ def list_agents(repo: RepoDep, user: UserDep): ...
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day31_depends.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `MiniIoC.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -90,149 +103,150 @@ node study-days/day.js 31 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 python day31_depends.py
+java MiniIoC.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 8 | `class AgentRepo` |
-| 9 | `def list()` |
-| 13 | `def get_repo()` |
-| 17 | `def get_session()` |
-| 26 | `def current_user()` |
-| 43 | `def list_agents()` |
-| 58 | `class FakeRepo` |
-| 59 | `def list()` |
 
 ### 分段参考（共 12 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～2 行
+#### 第 1 段 · 原文件第 1～3 行
 
-```python
-"""依赖注入 Depends：存储层、yield 资源、鉴权、测试替换"""
-from typing import Annotated, Iterator
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 4～5 行
+#### 第 2 段 · 原文件第 5～7 行
 
-```python
-from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.testclient import TestClient
+```java
+public class MiniIoC {
+    // 模拟 Spring 的 @Component：贴了它的类交给容器管理
+    @Retention(RetentionPolicy.RUNTIME) @interface Component {}
 ```
 
-#### 第 3 段 · 原文件第 8～10 行
+#### 第 3 段 · 原文件第 9～13 行
 
-```python
-class AgentRepo:
-    def list(self) -> list[str]:
-        return ["planner", "coder"]
+```java
+    // 迷你容器：登记类 → 按类型找实现 → 构造器注入 → 单例缓存
+    static class Container {
+        private final List<Class<?>> registry = new ArrayList<>();
+        private final Map<Class<?>, Object> singletons = new HashMap<>();
+        private final LinkedHashSet<Class<?>> creating = new LinkedHashSet<>(); // 正在创建的，用来发现循环依赖
 ```
 
-#### 第 4 段 · 原文件第 13～14 行
+#### 第 4 段 · 原文件第 15～17 行
 
-```python
-def get_repo() -> AgentRepo:
-    return AgentRepo()
+```java
+        Container(Class<?>... classes) {
+            for (Class<?> c : classes) if (c.isAnnotationPresent(Component.class)) registry.add(c);
+        }
 ```
 
-#### 第 5 段 · 原文件第 17～23 行
+#### 第 5 段 · 原文件第 19～34 行
 
-```python
-def get_session() -> Iterator[str]:
-    # yield 之前是"打开资源"，之后是"清理资源"，相当于 try/finally
-    print("  打开数据库会话")
-    try:
-        yield "session-1"
-    finally:
-        print("  关闭数据库会话")
+```java
+        @SuppressWarnings("unchecked")
+        <T> T getBean(Class<T> type) {
+            // 按类型找：接口也能找到它唯一的实现类
+            List<Class<?>> found = registry.stream().filter(type::isAssignableFrom).toList();
+            if (found.isEmpty()) throw new IllegalStateException("找不到 Bean: " + type.getSimpleName());
+            if (found.size() > 1) throw new IllegalStateException("有 " + found.size() + " 个实现，不知道注入哪个: " + type.getSimpleName());
+            Class<?> impl = found.get(0);
+            if (singletons.containsKey(impl)) return (T) singletons.get(impl);
+            if (!creating.add(impl)) {
+                List<String> chain = new ArrayList<>(creating.stream().map(Class::getSimpleName).toList());
+                chain.add(impl.getSimpleName());
+                throw new IllegalStateException("循环依赖: " + String.join(" -> ", chain));
+            }
+            try {
+                Constructor<?> ctor = impl.getDeclaredConstructors()[0];
+                // 构造器要什么参数，就先去容器里拿什么（递归）
 ```
 
-#### 第 6 段 · 原文件第 26～32 行
+#### 第 6 段 · 原文件第 35～46 行
 
-```python
-def current_user(
-    session: Annotated[str, Depends(get_session)],
-    x_token: Annotated[str | None, Header()] = None,
-) -> str:
-    if x_token != "demo-token":
-        raise HTTPException(status_code=401, detail="未登录")
-    return "bear"
+```java
+                Object[] deps = Arrays.stream(ctor.getParameterTypes()).map(this::getBean).toArray();
+                Object bean = ctor.newInstance(deps);
+                singletons.put(impl, bean);
+                System.out.println("创建 Bean: " + impl.getSimpleName());
+                return (T) bean;
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            } finally {
+                creating.remove(impl);
+            }
+        }
+    }
 ```
 
-#### 第 7 段 · 原文件第 35～37 行
+#### 第 7 段 · 原文件第 48 行
 
-```python
-RepoDep = Annotated[AgentRepo, Depends(get_repo)]
-UserDep = Annotated[str, Depends(current_user)]
-SessionDep = Annotated[str, Depends(get_session)]
+```java
+    interface UserRepository { String findName(long id); }
 ```
 
-#### 第 8 段 · 原文件第 39 行
+#### 第 8 段 · 原文件第 50～52 行
 
-```python
-app = FastAPI()
+```java
+    @Component static class MemoryUserRepository implements UserRepository {
+        public String findName(long id) { return id == 1 ? "Bear" : "游客"; }
+    }
 ```
 
-#### 第 9 段 · 原文件第 42～46 行
+#### 第 9 段 · 原文件第 54～58 行
 
-```python
-@app.get("/agents")
-def list_agents(repo: RepoDep, user: UserDep, session: SessionDep) -> dict:
-    # get_session 被 current_user 和这里各依赖一次，同一请求内只执行一次
-    print(f"  处理请求 user={user} session={session}")
-    return {"user": user, "agents": repo.list()}
+```java
+    @Component static class UserService {
+        private final UserRepository repo; // 只依赖接口，不关心具体实现
+        UserService(UserRepository repo) { this.repo = repo; }
+        String hello(long id) { return "Hello, " + repo.findName(id); }
+    }
 ```
 
-#### 第 10 段 · 原文件第 49～55 行
+#### 第 10 段 · 原文件第 60～64 行
 
-```python
-client = TestClient(app)
-print("1) 带 token：")
-r = client.get("/agents", headers={"X-Token": "demo-token"})
-print(" ", r.status_code, r.json())
-print("2) 不带 token：")
-r = client.get("/agents")
-print(" ", r.status_code, r.json())
+```java
+    @Component static class UserController {
+        private final UserService service;
+        UserController(UserService service) { this.service = service; }
+        String get(long id) { return service.hello(id); }
+    }
 ```
 
-#### 第 11 段 · 原文件第 58～60 行
+#### 第 11 段 · 原文件第 66～67 行
 
-```python
-class FakeRepo(AgentRepo):
-    def list(self) -> list[str]:
-        return ["fake-agent"]
+```java
+    @Component static class A { A(B b) {} }
+    @Component static class B { B(A a) {} }
 ```
 
-#### 第 12 段 · 原文件第 63～68 行
+#### 第 12 段 · 原文件第 69～80 行
 
-```python
-print("3) 测试里替换依赖：")
-app.dependency_overrides[get_repo] = FakeRepo
-app.dependency_overrides[current_user] = lambda: "test-user"
-r = client.get("/agents")
-print(" ", r.status_code, r.json())
-app.dependency_overrides.clear()
+```java
+    public static void main(String[] args) {
+        Container ctx = new Container(UserController.class, UserService.class, MemoryUserRepository.class);
+        UserController controller = ctx.getBean(UserController.class);
+        System.out.println(controller.get(1));
+        System.out.println("单例: " + (ctx.getBean(UserService.class) == controller.service));
+        try {
+            new Container(A.class, B.class).getBean(A.class);
+        } catch (IllegalStateException e) {
+            System.out.println(e.getMessage());
+        }
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-1) 带 token：
-  打开数据库会话
-  处理请求 user=bear session=session-1
-  关闭数据库会话
-  200 {'user': 'bear', 'agents': ['planner', 'coder']}
-2) 不带 token：
-  打开数据库会话
-  关闭数据库会话
-  401 {'detail': '未登录'}
-3) 测试里替换依赖：
-  打开数据库会话
-  处理请求 user=test-user session=session-1
-  关闭数据库会话
-  200 {'user': 'test-user', 'agents': ['fake-agent']}
+创建 Bean: MemoryUserRepository
+创建 Bean: UserService
+创建 Bean: UserController
+Hello, Bear
+单例: true
+循环依赖: A -> B -> A
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -240,80 +254,77 @@ app.dependency_overrides.clear()
 ### 1. 看代码，猜输出
 
 ```python
-current_user 依赖 get_session，路由函数也依赖 get_session。
-一次请求里 get_session 执行几次？
+@Service 默认是单例。下面的写法有什么问题？
+@Service class OrderService {
+  private Long currentUserId;
+  void handle(Long uid) { currentUserId = uid; ... }
+}
 ```
 
-- A. 1 次
-- B. 2 次
-- C. 取决于调用顺序
+- A. 没问题
+- B. 多个请求共享同一个实例，currentUserId 会被互相覆盖
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。同一请求内依赖结果会缓存复用，输出里"打开数据库会话"只出现一次。需要不同实例时用 use_cache=False。
+**正确答案：B**。单例 Bean 要无状态，请求相关数据放方法参数或局部变量。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-current_user 里 raise HTTPException(401)，
-get_session 里 yield 之后的清理代码会执行吗？
-```
+接口 PayService 有两个实现 WechatPay 和 AliPay，都贴了 @Service（默认 Bean 名是 wechatPay、aliPay）。构造器注入 private final PayService pay; 会怎样？
 
-- A. 不会，请求已经失败了
-- B. 会，就像 finally 一样
+- A. 随机注入一个
+- B. 启动报错：找到 2 个候选 Bean
+- C. 注入先扫描到的
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。今天第 2 个请求的输出：先"打开"，再"关闭"，然后返回 401。资源一定会被清理。
+**正确答案：B**。按类型找到 2 个实现，字段名 pay 又和 Bean 名 wechatPay、aliPay 都对不上，启动报 NoUniqueBeanDefinitionException。用 @Primary 或 @Qualifier 指定。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-app.dependency_overrides[RepoDep] = FakeRepo
-这样写能替换成功吗？（RepoDep = Annotated[AgentRepo, Depends(get_repo)]）
-```
+启动类在 com.bear.app，UserService 在 com.bear.service。UserService 会被扫描到吗？
 
-- A. 能
-- B. 不能，key 要写原依赖函数 get_repo
+- A. 会
+- B. 不会
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。overrides 的 key 是 Depends 里的那个可调用对象，也就是 get_repo 本身。
+**正确答案：B**。@ComponentScan 默认只扫描启动类所在包 com.bear.app 及其子包。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. yield 依赖的执行时机？</summary>
+<details><summary>1. 什么是 IoC 和 DI？</summary>
 
-yield 之前在路由执行前运行，yield 之后在请求结束时运行，异常时也会执行，适合管理数据库会话。
-
-</details>
-
-<details><summary>2. 测试里怎么替换依赖？</summary>
-
-app.dependency_overrides[原依赖函数] = 假函数，测试结束 clear()。
+IoC 是把对象创建和依赖组装交给容器；DI 是实现方式，类只声明需要的依赖，由容器注入。
 
 </details>
 
-<details><summary>3. FastAPI 的 DI 和 NestJS 有什么区别？</summary>
+<details><summary>2. 为什么推荐构造器注入？</summary>
 
-NestJS 用类 + IoC 容器 + 模块注册；FastAPI 只用函数和 Depends 声明，按请求解析依赖树，更轻。
+依赖可声明为 final、对象创建即完整、依赖清晰、不启动容器也能 new 着测试，循环依赖启动时就暴露。
+
+</details>
+
+<details><summary>3. @Autowired 和 @Resource 的区别？</summary>
+
+@Autowired 是 Spring 注解，先按类型；@Resource 是 Java 标准注解，先按名称。
 
 </details>
 
 ## 动手任务
 
-把你的 agents 路由改成依赖注入：① 写 `AgentRepo` 内存实现和 `get_repo`；② 写 `current_user`，请求头 `X-Token` 不对就 401；③ 用 `Annotated` 定义 `RepoDep`、`UserDep`；④ 写一个 pytest fixture，用 `dependency_overrides` 注入测试存储和固定用户，测试结束后清理。交付：代码 + 至少 2 个用到 fixture 的测试。
+① 到 start.spring.io 生成项目（Maven、Java 21、Spring Web），`mvn spring-boot:run` 跑起来。② 写 `UserRepository` 接口和一个内存实现、`UserService`（构造器注入），在启动类里用 `CommandLineRunner` 打印 `userService.hello(1)`。③ 再加一个实现类，观察启动报错，用 @Primary 修好。交付：报错信息截图和修复后的输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在学 FastAPI 的依赖注入 Depends。请你出 3 道题考我：一道问 yield 依赖的执行顺序，一道问依赖缓存，一道给我一段 dependency_overrides 写错的测试让我找问题。一次只出一道，等我回答后告诉我对不对、哪里理解偏了，用提示引导我，不要直接给答案。
+我是前端，刚学 Spring 的 IoC / DI。请先让我用 React Context 或 Vue provide-inject 做类比解释 IoC，然后你指出我类比里不准确的地方（比如单例、生命周期、按类型注入），一次指出一个，让我自己修正说法，不要直接给标准答案。
 ```
 
 ## 完成标准（今天算学会的证据）

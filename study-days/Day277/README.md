@@ -1,20 +1,21 @@
-# Day 277 · 用 STAR 讲 YokeDev
+# Day 277 · 高可用：超时、重试、隔离
 
-> 第 40 周 · 简历与项目包装 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-16（周四） ｜ 类型：课程日
+> 第 40 周 · 高并发实战（140 万用户） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-09-23（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：用 STAR 写出 YokeDev 的 2 分钟讲稿，讲清"分阶段 + 人工介入点 + 测试作为完成标准"的设计，用评测集算出成功率、平均轮数、成本和人工介入次数，并准备好 AI Coding 方向的高频追问
+**今天学完你要能做到**：能解释服务雪崩是怎么发生的，并用超时、重试（指数退避）、隔离舱三件套阻止它扩散
 
-**为什么值得学**：AI 研发 Agent 是 2026 年最热的 Agent 落地方向之一，面试官大多用过 AI 编程工具，会拿它们和你的设计比；能讲出失败案例和责任边界，比只讲成功更有说服力
+**为什么值得学**："下游服务变慢，你的服务怎么不被拖垮"是高可用面试的核心题；线上大部分事故都和没设超时、乱重试有关
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. YokeDev 的三个核心设计？
-2. YokeDev 和 Cursor 这类工具的区别？
+1. 服务雪崩怎么发生的？
+2. 重试要注意什么？
+3. 线程池隔离和信号量隔离的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,52 +23,57 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| YokeDev | 跑在 YokeAgent 上的 AI 研发 Agent：需求 → 方案 → 编码 → 测试 → 修复 → Review → 发布 |
-| 人工介入点 | 流程里必须由人确认才能继续的地方：方案确认、高危意见处理、合并 |
-| 客观完成标准 | 用测试是否全绿判断"做完了"，而不是让模型自己说"已修复" |
-| 修复轮数 | 编码 → 测试 → 修复循环跑了几轮，超过上限就停下转人工 |
-| 评测集 | 一组固定的需求，每次改动 YokeDev 后都跑一遍，看成功率有没有变化 |
+| P99 | 耗时从小到大排第 99% 位置的值，最慢 1% 的体验；第 278 天细讲 |
+| 虚拟线程 | JDK 21 的轻量线程，可开上万个；第 239 天细讲 |
+| Semaphore | 信号量，限制同时进入的数量，像只有 N 个号的取号机 |
+| CompletableFuture | Java 的异步结果，类似 Promise；见第 76 天 |
 
-**结论**：讲 YokeDev 要突出三个设计：**像真实研发一样分阶段**，每个阶段的产物都能让人检查；**用测试当客观的完成标准**，Fix Agent 只看失败的测试输出；**合并必须由人决定**。然后用评测集的数字说话，并主动讲失败的案例和原因。
+**结论**：雪崩不是因为下游挂了，而是因为**下游变慢，上游一直等**。线程全卡在等待上，线程池满了，上游也不能服务了，再传给它的上游。三件套的分工是：**超时**让你不要一直等，**重试**处理偶发失败，**隔离舱**让一个下游的问题只影响自己那一块。
 
-**1. 2 分钟标准版**
+**① 超时**：每一次远程调用（HTTP、RPC、数据库、Redis）都必须有超时，包括连接超时和读超时。
+
+- 取值参考下游的 P99，比如 P99 是 80ms，超时设 150～200ms。设成 10 秒等于没设。
+- **超时预算**：入口接口总共 1 秒，调用链上每一跳的超时加起来不能超过它，越往下越短。
+
+**② 重试**：用好了提高成功率，用错了就是自己 DDoS 自己。口径和第 72 天一致："重试 N 次"不含第一次调用，最多调用 N+1 次。
+
+- 只重试**幂等**操作和**可恢复**的错误（超时、连接失败、503、429）；4xx 参数错误重试多少次都没用。
+- **指数退避 + 随机抖动**：等 100、200、400ms……再加随机值，避免所有客户端同一时刻一起重试。
+- **重试放大**：调用链 A → B → C → D 有 3 跳，每一跳都"重试 2 次"（最多调用 3 次），D 彻底挂了时，A 的 1 个请求会让 D 收到 3×3×3 = 27 次调用。原则是**只在一层重试**，并设重试预算（重试请求不超过总量的 10%）。
+
+**③ 隔离舱（Bulkhead）**：名字来自船舱隔板，一个舱进水船不沉。
+
+|  | 线程池隔离 | 信号量隔离 |
+| --- | --- | --- |
+| 做法 | 每个下游一个独立线程池 | 每个下游一个计数器，限制同时调用数 |
+| 能否超时中断 | 能，调用线程不被卡住 | 不能，靠下游自己的超时 |
+| 开销 | 线程切换、线程数多 | 几乎为零 |
+| 适合 | 慢、不可靠的外部调用 | 本地或快速调用；虚拟线程下首选 |
+
+三件套再加上**熔断**（失败率超过阈值直接快速失败，过一会儿放少量请求试探）和**降级**（返回缓存、默认值），就是完整的容错方案。Spring Cloud 里常用 Resilience4j：
 
 ```
-【S】YokeAgent 做成平台以后，我想验证它能不能承载一个真正复杂的 Agent，就选了 AI 研发这个场景。
-     直接让模型"一次写完一个功能"有两个问题：写偏了没人能中途纠正，模型说"写好了"也不代表真的能跑。
-【T】目标是把一个需求从方案走到测试全绿、可以合并，每个阶段都有人能介入，成本和人工介入次数可以统计。
-【A】我用 LangGraph 把流程拆成 需求分析 → 方案设计 → 编码 → 测试 → 修复 → Review → 发布。
-     方案阶段输出数据模型和接口文档，人确认或修改后才进入编码；
-     编码和测试在独立的 git worktree 和 Docker 沙箱里跑，测试是唯一的完成标准，
-     失败时 Fix Agent 只拿失败的测试输出和相关代码，最多 3 轮，超过就停下并给出失败原因；
-     测试文件对 Coding Agent 只读，Review 时规则检查"有没有改弱断言"，防止它靠改测试过关；
-     Review Agent 按高中低分级，高危必须修完，合并接口只接受人类令牌。
-【R】在 10 个 CRUD 类需求的评测集上，3 轮内测试全绿 [8/10]，成功需求平均 [1.9] 轮，
-     单需求费用中位数 [1.70] 元，平均人工介入 [2.1] 次；
-     失败的 2 个，一个是依赖外部对象存储而沙箱没网络，一个是测试数据构造不对、修复在原地打转，
-     后者让我加了"连续两轮失败的测试相同就提前停"的规则。
+@CircuitBreaker(name = "recommend", fallbackMethod = "defaultList")
+@Bulkhead(name = "recommend", type = Bulkhead.Type.SEMAPHORE)
+@Retry(name = "recommend")
+public List<Item> recommend(long userId) { return client.recommend(userId); }
+
+# application.yml
+resilience4j:
+  retry.instances.recommend:
+    max-attempts: 3
+    wait-duration: 100ms
+    enable-exponential-backoff: true
+    enable-randomized-wait: true
+  bulkhead.instances.recommend.max-concurrent-calls: 20
+  timelimiter.instances.recommend.timeout-duration: 200ms
 ```
 
-方括号里是今天代码的**示例数据**，换成你自己评测集跑出来的数字。数字小不要紧，**说得清测试条件**更重要：多少个需求、什么类型、用的什么模型、轮数上限是多少。
+**示例代码**：下游要 500ms，我们只等 100ms 然后降级；一个不稳定的查询前两次失败，按 100ms、200ms 退避后第 3 次成功；推荐服务的信号量上限 2，5 个请求同时到达，放行 2 个，立刻拒绝 3 个。
 
-**2. AI Coding 方向的高频追问**
+**和前端的对比**：超时就是 `AbortController` + `setTimeout`；重试就是 axios-retry 的指数退避；隔离舱像 p-limit 这类"并发请求池"，限制同一个接口最多同时发几个。
 
-| 面试官会问 | 答题要点 |
-| --- | --- |
-| 和 Cursor、Claude Code 这类工具有什么区别？ | 它们是开发者身边的交互式助手；YokeDev 是平台上的**无人值守流程**，重点是分阶段、可审计、可统计成本，人在关键节点审批。不比谁写代码更强 |
-| 怎么防止 Agent 改测试让它通过？ | 测试目录对 Coding Agent 只读挂载；Review 阶段用规则检查测试文件的 diff；验收测试由方案阶段生成、人确认后锁定 |
-| 修复一直不收敛怎么办？ | 轮数上限 + 连续两轮相同失败提前停 + 转人工时附上每轮 diff 和失败原因 |
-| 上下文放不下整个仓库怎么办？ | 不全量放：先用 ripgrep 和文件树定位相关文件，按需读；方案文档作为每一轮的固定上下文 |
-| 成本怎么控制？ | 方案和 Review 用大模型，测试结果解析和变更说明用小模型或规则；单需求预算超限熔断 |
-| Agent 写的代码出了线上问题谁负责？ | 合并的人负责，所以合并必须人工确认并记录审批人；Agent 是提效工具，不是责任主体 |
-
-**3. 主动讲失败**：面试官对"全都成功"的项目会怀疑。讲失败用这个结构：**失败现象 → 原因分析 → 做了什么改进 → 改进后的效果**。例如"头像上传失败是因为沙箱默认无网络，我没有为了通过去开网络，而是给对象存储做了一个本地 mock 服务"，这同时体现了你对安全边界的坚持。
-
-**4. YokeAgent 和 YokeDev 怎么一起讲**：先讲 YokeAgent（平台能力），再说"为了验证平台，我在上面做了 YokeDev"，这样两个项目是**一个故事**：平台提供 Checkpoint、沙箱、Trace、评测，YokeDev 是它的第一个复杂用户。面试时间短就只讲 YokeAgent，把 YokeDev 作为钩子留给面试官问。
-
-**今天的代码**：把 10 条运行记录算成讲稿里的数字：成功率、平均轮数、轮数分布、费用中位数、人工介入次数和失败原因。**用中位数而不是平均数说费用**，因为失败的需求会跑满轮数，平均数会被拉高。
-
-**面试这样答：**（题目：你的 AI 研发 Agent 怎么保证代码质量）三层保证。第一是流程：先出方案文档，人确认后才编码，避免写偏。第二是客观标准：测试在沙箱里跑，全绿才算完成，Fix Agent 只看失败输出，测试文件对它只读，防止改测试过关。第三是审查和责任边界：Review Agent 分级，高危必须修完，合并接口只接受人类令牌。在我的 10 个需求的评测集上，3 轮内全绿 8 个，失败的 2 个都有明确原因并做了改进。
+**面试这样答：**"雪崩的根因是下游变慢、上游线程一直等待，最终资源耗尽层层传导。我会做三件事：所有远程调用都设超时，参考下游 P99 并按调用链做超时预算；重试只针对幂等操作和可恢复错误，用指数退避加随机抖动，并且只在一层重试，避免流量逐层放大；用隔离舱按下游拆分资源，慢的外部调用用线程池隔离，快的用信号量隔离。再配合熔断和降级，下游故障时快速失败并返回兜底数据。"
 
 ## 代码：一行一行敲
 
@@ -76,8 +82,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day277_yokedev_metrics.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Resilience.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -88,178 +94,212 @@ node study-days/day.js 277 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day277_yokedev_metrics.py
+java Resilience.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 7 | `class DevRun` |
+#### 第 1 段 · 原文件第 1～3 行
 
-### 分段参考（共 4 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～4 行
-
-```python
-# 把 YokeDev 的运行记录算成讲稿里能说的数字（示例数据，换成你自己评测集跑出来的）
-from collections import Counter
-from dataclasses import dataclass
-from statistics import median
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 ```
 
-#### 第 2 段 · 原文件第 6～14 行
+#### 第 2 段 · 原文件第 5～15 行
 
-```python
-@dataclass
-class DevRun:
-    req: str  # 需求名
-    rounds: int  # 编码 → 测试 → 修复 跑了几轮
-    passed: bool  # 测试是否全绿
-    cost_yuan: float  # 模型调用总费用
-    human: int  # 人工介入次数（改方案、审批合并、处理高危意见）
-    minutes: int  # 从需求到可合并的总耗时
-    fail_reason: str = ""
+```java
+// 高可用三件套：超时（不无限等）+ 重试（指数退避）+ 隔离舱（信号量限制并发）
+public class Resilience {
+    // ① 超时：下游要 500ms，我们只等 100ms，超时就降级
+    static String callWithTimeout() {
+        return CompletableFuture.supplyAsync(() -> {
+                    try { Thread.sleep(500); } catch (InterruptedException e) { }
+                    return "推荐结果";
+                })
+                .completeOnTimeout("默认推荐（降级）", 100, TimeUnit.MILLISECONDS)
+                .join();
+    }
 ```
 
-#### 第 3 段 · 原文件第 16～27 行
+#### 第 3 段 · 原文件第 17～32 行
 
-```python
-RUNS = [
-    DevRun("用户管理 CRUD", 2, True, 1.0, 3, 9),
-    DevRun("登录限流", 1, True, 0.9, 1, 8),
-    DevRun("导出 CSV", 3, True, 2.6, 2, 21),
-    DevRun("分页与排序", 1, True, 0.7, 1, 7),
-    DevRun("软删除", 2, True, 1.5, 2, 12),
-    DevRun("头像上传", 3, False, 3.4, 3, 30, "依赖对象存储，沙箱无网络"),
-    DevRun("审计日志", 2, True, 1.9, 2, 15),
-    DevRun("批量导入", 3, False, 3.9, 3, 33, "测试数据构造不对，修复在原地打转"),
-    DevRun("修改密码", 1, True, 0.8, 1, 9),
-    DevRun("角色权限", 3, True, 2.9, 3, 26),
-]
+```java
+    // ② 重试：只重试幂等的读请求；退避时间 base * 2^(n-1)，封顶 cap
+    static final AtomicInteger calls = new AtomicInteger();
+    static String flakyQuery() {
+        if (calls.incrementAndGet() < 3) throw new RuntimeException("连接被重置");
+        return "查询成功";
+    }
+    static String retry(int maxAttempts, long base, long cap) {
+        for (int i = 1; ; i++) {
+            try { return flakyQuery() + "（第 " + i + " 次）"; }
+            catch (RuntimeException e) {
+                if (i == maxAttempts) return "放弃：" + e.getMessage();
+                long backoff = Math.min(cap, base << (i - 1));  // 线上还要加随机抖动，防止重试风暴
+                System.out.println("  第 " + i + " 次失败：" + e.getMessage() + "，等 " + backoff + "ms 后重试");
+                try { Thread.sleep(backoff / 10); } catch (InterruptedException ie) { } // 演示时缩短 10 倍
+            }
+        }
 ```
 
-#### 第 4 段 · 原文件第 29～41 行
+#### 第 4 段 · 原文件第 33 行
 
-```python
-ok = [r for r in RUNS if r.passed]
-print(f"需求数: {len(RUNS)}，3 轮内测试全绿: {len(ok)}/{len(RUNS)} = {len(ok) / len(RUNS):.0%}")
-print(f"成功需求平均轮数: {sum(r.rounds for r in ok) / len(ok):.1f}")
-print("轮数分布:", dict(sorted(Counter(r.rounds for r in ok).items())))
-print(f"单需求费用中位数: {median(r.cost_yuan for r in RUNS):.2f} 元，最高 {max(r.cost_yuan for r in RUNS):.1f} 元")
-print(f"平均人工介入: {sum(r.human for r in RUNS) / len(RUNS):.1f} 次/需求")
-print(f"成功需求耗时中位数: {median(r.minutes for r in ok)} 分钟")
-print("失败原因:")
-for r in RUNS:
-    if not r.passed:
-        print(f"  {r.req}: {r.fail_reason}（{r.rounds} 轮后停止，转人工）")
-demo = next(r for r in RUNS if r.req == "用户管理 CRUD")
-print(f"演示需求: {demo.req}，{demo.rounds} 轮全绿，{demo.minutes} 分钟，{demo.cost_yuan} 元，人工介入 {demo.human} 次")
+```java
+    }
+```
+
+#### 第 5 段 · 原文件第 35～36 行
+
+```java
+    // ③ 隔离舱：推荐服务最多占 2 个并发，满了直接拒绝，不拖垮下单链路
+    static final Semaphore recommendSlots = new Semaphore(2);
+```
+
+#### 第 6 段 · 原文件第 38～41 行
+
+```java
+    public static void main(String[] args) throws Exception {
+        System.out.println("超时控制：" + callWithTimeout());
+        System.out.println("重试：");
+        System.out.println("  结果：" + retry(4, 100, 1000));
+```
+
+#### 第 7 段 · 原文件第 43～58 行
+
+```java
+        int n = 5;
+        CountDownLatch tried = new CountDownLatch(n), release = new CountDownLatch(1);
+        AtomicInteger accepted = new AtomicInteger(), rejected = new AtomicInteger();
+        List<Thread> ts = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            ts.add(Thread.ofVirtual().start(() -> {
+                if (recommendSlots.tryAcquire()) {        // 抢不到不排队，立刻失败
+                    accepted.incrementAndGet();
+                    tried.countDown();
+                    try { release.await(); } catch (InterruptedException e) { }
+                    recommendSlots.release();
+                } else { rejected.incrementAndGet(); tried.countDown(); }
+            }));
+        }
+        tried.await();       // 等 5 个请求都尝试过
+        release.countDown(); // 正在处理的 2 个请求完成
+```
+
+#### 第 8 段 · 原文件第 59～63 行
+
+```java
+        for (Thread t : ts) t.join();
+        System.out.println("隔离舱（上限 2）：放行 " + accepted.get() + "，拒绝 " + rejected.get());
+        System.out.println("请求结束后空闲名额：" + recommendSlots.availablePermits());
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-需求数: 10，3 轮内测试全绿: 8/10 = 80%
-成功需求平均轮数: 1.9
-轮数分布: {1: 3, 2: 3, 3: 2}
-单需求费用中位数: 1.70 元，最高 3.9 元
-平均人工介入: 2.1 次/需求
-成功需求耗时中位数: 10.5 分钟
-失败原因:
-  头像上传: 依赖对象存储，沙箱无网络（3 轮后停止，转人工）
-  批量导入: 测试数据构造不对，修复在原地打转（3 轮后停止，转人工）
-演示需求: 用户管理 CRUD，2 轮全绿，9 分钟，1.0 元，人工介入 3 次
+超时控制：默认推荐（降级）
+重试：
+  第 1 次失败：连接被重置，等 100ms 后重试
+  第 2 次失败：连接被重置，等 200ms 后重试
+  结果：查询成功（第 3 次）
+隔离舱（上限 2）：放行 2，拒绝 3
+请求结束后空闲名额：2
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# 3 轮内测试全绿的比例是？
-```
+调用链 A → B → C，每一层都配置"失败重试 2 次"（最多调用 3 次）。C 彻底挂了，A 的 1 个请求会让 C 收到多少次调用？
 
-- A. 70%
-- B. 80%
-- C. 100%
+- A. 3 次
+- B. 6 次
+- C. 9 次
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。10 个需求里头像上传和批量导入失败，8/10 = 80%。
+**正确答案：C**。B 每次被调都会调 C 3 次，A 又会调 B 3 次，3 × 3 = 9。层数越多放大越严重，所以只在一层重试。
 
 </details>
 
 ### 2. 先作答
 
-# 单需求费用中位数是多少？
+以下哪个错误不应该重试？
 
-- A. 1.70 元
-- B. 1.85 元
-- C. 1.96 元
+- A. 连接超时
+- B. HTTP 503
+- C. HTTP 400 参数错误
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。10 个费用排序后中间两个是 1.5 和 1.9，中位数 1.70 元。
+**正确答案：C**。400 是请求本身有问题，重试多少次结果都一样。只重试超时、连接失败、503、429 这类可能自己恢复的错误。
 
 </details>
 
 ### 3. 先作答
 
-为什么讲费用时用中位数而不是平均数？
+Semaphore(2)，5 个请求同时 tryAcquire()（不等待），且前两个还没 release。结果？
 
-- A. 中位数更好算
-- B. 失败的需求会跑满轮数，费用偏高，平均数会被少数极端值拉高
-- C. 平均数不能保留两位小数
+- A. 5 个都成功
+- B. 2 个成功，3 个立刻失败
+- C. 2 个成功，3 个排队等待
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。有长尾时中位数更能代表"典型需求"的花费；可以同时报最高值说明上限。
+**正确答案：B**。tryAcquire() 不阻塞，拿不到许可立即返回 false。这就是信号量隔离：满了直接拒绝，不让请求堆积。
 
 </details>
 
 ### 4. 先作答
 
-怎么防止 Coding Agent 通过修改测试让测试通过？
+为什么指数退避还要加"随机抖动"？
 
-- A. 在 Prompt 里要求它不要改测试
-- B. 测试目录只读挂载 + Review 规则检查测试文件 diff + 验收测试由人确认后锁定
-- C. 不跑测试
+- A. 让日志更好看
+- B. 避免大量客户端在同一时刻一起重试，形成新的流量尖峰
+- C. 减少重试次数
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。要用权限和规则做硬约束，Prompt 只能作为补充。
+**正确答案：B**。下游恢复的那一刻，如果所有客户端都在第 200ms 整点重试，会再次把它打挂。抖动把重试时间打散。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. YokeDev 的三个核心设计？</summary>
+<details><summary>1. 服务雪崩怎么发生的？</summary>
 
-分阶段（每阶段产物可检查、可人工介入）；测试作为客观完成标准（Fix Agent 只看失败输出、测试只读）；合并必须人工确认。
+下游变慢，上游线程一直等待，线程池耗尽后上游也不可用，故障沿调用链向上传导。
 
 </details>
 
-<details><summary>2. YokeDev 和 Cursor 这类工具的区别？</summary>
+<details><summary>2. 重试要注意什么？</summary>
 
-它们是交互式助手；YokeDev 是平台上的无人值守研发流程，强调分阶段、可审计、成本可统计、关键节点人工审批。
+只重试幂等操作和可恢复错误；指数退避加随机抖动；只在一层重试，设重试预算，防止流量逐层放大。
+
+</details>
+
+<details><summary>3. 线程池隔离和信号量隔离的区别？</summary>
+
+线程池隔离每个下游独立线程池，能超时中断但开销大；信号量隔离只限制并发数，开销小但不能中断，适合快速调用。
 
 </details>
 
 ## 动手任务
 
-① 用你自己的评测集（至少 10 个需求）跑一遍 YokeDev，把每个需求的轮数、是否通过、费用、人工介入次数、耗时记录下来，替换今天代码的 `RUNS` 跑出真实数字；② 按模板写 YokeDev 2 分钟讲稿，R 段用你的真实数字，并讲 1 个失败案例；③ 写好 6 个追问的 30 秒答案；④ 用第 276 天的体检脚本检查讲稿。交付：真实数据输出 + 讲稿 + 追问答案。
+给示例代码加一个最简熔断器 `CircuitBreaker`：连续失败 3 次进入 OPEN 状态，OPEN 时直接返回降级结果不调下游；调用 5 次后进入 HALF_OPEN 放 1 个请求试探，成功就回到 CLOSED。用一个固定的成功 / 失败序列驱动，打印每次调用时熔断器的状态。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-这是我的 AI 研发 Agent YokeDev 的 2 分钟讲稿和评测数据（粘贴）。请你扮演一位每天都用 AI 编程工具的资深工程师面试官，用怀疑的态度追问：我的评测集是否太简单、数字是否可信、和现成的 AI 编程工具相比价值在哪、Agent 改测试怎么防、出了线上问题谁负责。一次只问一个问题，追问到我答不上来为止；不要给答案，最后告诉我哪个回答最没说服力、为什么。
+我在学高可用的超时、重试、隔离舱和熔断。请你描述一个线上故障场景（例如"推荐服务 P99 从 50ms 涨到 3s，下单接口也开始超时"），让我一步步分析原因并给出改造方案。每次只追问一个点，指出我方案里的漏洞，不要直接给完整答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 277 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

@@ -1,21 +1,21 @@
-# Day 030 · 路径参数、查询参数、请求体与响应模型
+# Day 030 · JUnit 5 + Mockito 单测
 
-> 第 5 周 · FastAPI 入门 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-12（周二） ｜ 类型：课程日
+> 第 5 周 · Java 工程化与 Spring Boot 入门 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-19（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：分清路径参数、查询参数、请求体三种入参，会用 response_model 控制返回字段
+**今天学完你要能做到**：会用 JUnit 5 写单元测试：断言、异常断言、边界值、参数化，并理解测试框架的原理
 
-**为什么值得学**：入参校验和出参过滤是接口安全的第一道门；YokeAgent 的 Agent 配置里有 API Key 这类敏感字段，绝不能原样返回
+**为什么值得学**：大厂代码合入要求单测覆盖；"怎么保证代码质量"、"单测怎么写"在面试和 Code Review 中都会被问到
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. FastAPI 怎么判断参数从哪来？
-2. 为什么要分 AgentIn 和 AgentOut？
-3. 422 的 detail 里有什么？
+1. JUnit 5 的常用注解？
+2. 单元测试里依赖数据库怎么办？
+3. 为什么不是所有测试都用 @SpringBootTest？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,44 +23,77 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 路径参数 | 写在 URL 路径里的变量，如 /agents/{agent_id}，相当于 Express 的 req.params |
-| 查询参数 | 问号后面的 ?page=1&size=10，相当于 req.query |
-| 请求体 body | POST / PUT 发来的 JSON，相当于 req.body |
-| response_model | 声明"只按这个模型的字段返回"，多余的字段会被过滤掉 |
-| Annotated | 给类型附加额外信息的写法：Annotated[int, Query(ge=1)] 表示"int，而且是 ≥1 的查询参数" |
-| 422 | Unprocessable Entity，FastAPI 校验失败时的默认状态码 |
+| 反射 | 运行时读取类的方法、注解并调用，类似 JS 遍历对象属性再调用 |
+| InvocationTargetException | 反射调用的方法内部抛了异常，被包了一层 |
+| @Mock / @InjectMocks | @Mock 造假依赖，@InjectMocks 把假依赖注入被测对象 |
+| verify / never() | 断言某个 mock 方法被调用过几次，never() 表示一次都没调 |
+| JaCoCo | 见第 37 天：测试覆盖率统计工具 |
+| @WebMvcTest | 只启动 Web 层（Controller）的测试，比整个容器快 |
 
-**先说结论**：FastAPI 看参数的**来源规则**只有三条：名字出现在路径里就是路径参数；类型是 Pydantic 模型就是请求体；其余简单类型（int、str、bool、list[str]）都是查询参数。你不用写 req.params / req.query，函数签名就是接口契约。
+结论：**JUnit 5 ≈ Jest / Vitest**。概念几乎一一对应，差别在于 Java 用注解标记测试方法。
 
-#### 三种入参对照
-
-| 来源 | FastAPI 写法 | Express + zod 写法 |
+| JUnit 5 | Jest / Vitest | 说明 |
 | --- | --- | --- |
-| 路径 | `agent_id: Annotated[int, Path(ge=1)]` | z.coerce.number().min(1).parse(req.params.id) |
-| 查询 | `page: Annotated[int, Query(ge=1)] = 1` | z.coerce.number().default(1) |
-| 可选查询 | `keyword: str \| None = None` | z.string().optional() |
-| 请求体 | `body: AgentIn`（Pydantic 模型） | AgentSchema.parse(req.body) |
+| `@Test` | `test()` | 一个测试用例 |
+| `@BeforeEach` / `@AfterEach` | `beforeEach` | 每个用例前后执行 |
+| `@BeforeAll`（static） | `beforeAll` | 整个类只执行一次 |
+| `assertEquals(期望, 实际)` | `expect(实际).toBe(期望)` | 注意 JUnit 是**期望值在前**。写反后失败信息会变成"expected: 实际值 but was: 期望值"，排查的人会以为代码算出了期望值，去改错地方 |
+| `assertThrows` | `toThrow` | 断言抛出异常 |
+| `@ParameterizedTest` | `test.each` | 一组数据跑同一个用例 |
+| Mockito `mock()` | `vi.fn()` / `jest.mock` | 替换依赖 |
 
-有默认值的参数是可选的，没有默认值的是必填的。路径参数和查询参数都是字符串，FastAPI 会按注解转成 int，转不了就 422，这一点比 Express 省心：Express 里 req.params.id 永远是字符串，忘了转就会出现 "1" + 1 = "11"。
+**框架原理**（下面的代码就是这么做的）：
 
-#### 请求体的宽松转换
+- 用反射扫描测试类里带 `@Test` 的方法，逐个调用。
+- **每个测试方法都会新建一个测试类实例**（默认 PER_METHOD 生命周期），所以用例之间的字段互不影响。
+- 断言失败就是抛出 `AssertionError`，框架捕获到异常就判定失败；没抛异常就算通过。
 
-Pydantic 默认是 lax（宽松）模式：JSON 里发 `"20"` 给 int 字段，会被转成 20；发 `20.0` 也行；但 `20.5` 会报错，因为会丢精度。所以今天代码里 `"max_steps": "99"` 报的不是"类型不对"，而是先转成 99 再报 `less_than_equal`。想严格拒绝字符串，可以给模型加 `model_config = ConfigDict(strict=True)`。
+**怎么写好单测**：
 
-#### response_model：只进不出
+- **AAA 结构**：Arrange 准备数据，Act 调用被测方法，Assert 断言结果。
+- **边界值**：0、负数、刚好等于阈值、null、空集合。下面的代码里"刚好 100 元"这个用例就抓到了 `>` 应该是 `>=` 的 bug。
+- 测试代码放 `src/test/java`，类名以 `Test` 结尾，`mvn test` 时由 surefire 插件执行；只跑一个类用 `mvn test -Dtest=PriceCalculatorTest`。
+- 依赖数据库、远程接口的类用 **Mockito** 模拟，让单测快且稳定。
 
-同一个实体通常要拆成两个模型：`AgentIn`（创建时收什么）和 `AgentOut`（返回给前端什么）。接口里 `return` 的 dict 带着 api_key，但声明了 `response_model=AgentOut`，FastAPI 会按 AgentOut 重新校验和过滤，api_key 不会出现在响应里。这相当于后端版的 DTO，防止"数据库里有什么就返回什么"导致泄露密码哈希、内部字段。
+```
+class PriceCalculatorTest {
+    private PriceCalculator calc;
 
-- 函数的返回类型注解（`-> AgentOut`）也会被当成 response_model；注解写 dict、内容又想过滤时，就在装饰器里显式写 response_model。
-- 创建接口用 `status_code=201`，和 REST 约定一致。
-- 422 的 `detail` 是一个数组，每项的 `loc` 指出出错位置（如 ["body", "name"]、["query", "page"]），前端可以据此把错误标到对应表单项上。
-- 分页参数一定要有上限（`le=100`），否则有人传 size=1000000 就能把数据库拖垮。
+    @BeforeEach
+    void setUp() { calc = new PriceCalculator(); }
 
-#### 在 YokeAgent 里
+    @ParameterizedTest(name = "{0} 分应付 {1} 分")
+    @CsvSource({"9900, 9900", "10000, 9000", "20000, 19000"})
+    void pay(long input, long expected) {
+        assertEquals(expected, calc.pay(input));
+    }
 
-第 3 周写的 Agent 配置 Pydantic 模型，今天直接变成请求体；列表接口的 page / size 参数下周会接到 SQL 的 LIMIT / OFFSET 上。
+    @Test
+    @DisplayName("负数金额抛异常")
+    void negative() {
+        var e = assertThrows(IllegalArgumentException.class, () -> calc.pay(-1));
+        assertEquals("金额不能为负", e.getMessage());
+    }
+}
 
-**面试这样答：**FastAPI 按参数名和类型判断来源：出现在路径里的是路径参数，Pydantic 模型是请求体，其余简单类型是查询参数，都会按类型注解自动转换和校验，失败返回 422，detail 里用 loc 标出具体字段。返回值用 response_model 控制，输入模型和输出模型分开定义，敏感字段只在输入模型里，返回时会被自动过滤。
+// Mockito：模拟依赖，只测 Service 自己的逻辑
+@ExtendWith(MockitoExtension.class)
+class OrderServiceTest {
+    @Mock OrderMapper mapper;
+    @InjectMocks OrderService service;
+
+    @Test
+    void notFound() {
+        when(mapper.findById(1L)).thenReturn(null);
+        assertThrows(BizException.class, () -> service.pay(1L));
+        verify(mapper, never()).updateStatus(anyLong(), anyInt());
+    }
+}
+```
+
+在 Spring Boot 里，`@SpringBootTest` 会启动整个容器，很慢，适合少量集成测试；业务逻辑优先写纯 Java + Mockito 的单元测试，Controller 层用 `@WebMvcTest` 只加载 Web 层。覆盖率用 JaCoCo 统计，但覆盖率高不代表没有 bug，关键是边界用例。
+
+**面试这样答：**我用 JUnit 5 加 Mockito 写单测，按 Arrange、Act、Assert 组织，重点覆盖边界值和异常分支，外部依赖用 Mockito 模拟，保证单测快且稳定。JUnit 的原理是反射找到 @Test 方法逐个执行，每个方法新建测试实例保证隔离，断言失败本质是抛 AssertionError。集成测试才用 @SpringBootTest，因为它要启动整个容器。
 
 ## 代码：一行一行敲
 
@@ -69,8 +102,8 @@ Pydantic 默认是 lax（宽松）模式：JSON 里发 `"20"` 给 int 字段，�
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day30_params_models.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `MiniJUnit.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -81,231 +114,219 @@ node study-days/day.js 30 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 python day30_params_models.py
+java MiniJUnit.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 9 | `class AgentIn` |
-| 16 | `class AgentOut` |
-| 28 | `def create_agent()` |
-| 35 | `def list_agents()` |
-| 45 | `def get_agent()` |
+#### 第 1 段 · 原文件第 1～3 行
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-"""路径参数、查询参数、请求体与响应模型"""
-from typing import Annotated
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 4～6 行
+#### 第 2 段 · 原文件第 5～8 行
 
-```python
-from fastapi import FastAPI, HTTPException, Path, Query
-from fastapi.testclient import TestClient
-from pydantic import BaseModel, Field
+```java
+public class MiniJUnit {
+    // 自己定义两个注解，模拟 JUnit 5 的 @Test 和 @BeforeEach
+    @Retention(RetentionPolicy.RUNTIME) @interface Test { String value() default ""; }
+    @Retention(RetentionPolicy.RUNTIME) @interface BeforeEach {}
 ```
 
-#### 第 3 段 · 原文件第 9～13 行
+#### 第 3 段 · 原文件第 10～14 行
 
-```python
-class AgentIn(BaseModel):
-    name: str = Field(min_length=2, max_length=20)
-    model: str = "deepseek-chat"
-    max_steps: int = Field(default=10, ge=1, le=50)
-    api_key: str  # 敏感字段：只进不出
+```java
+    // 迷你断言：失败就抛 AssertionError，测试框架靠"有没有抛异常"判断成败
+    static void assertEquals(Object expected, Object actual) {
+        if (!Objects.equals(expected, actual))
+            throw new AssertionError("expected: <" + expected + "> but was: <" + actual + ">");
+    }
 ```
 
-#### 第 4 段 · 原文件第 16～20 行
+#### 第 4 段 · 原文件第 16～22 行
 
-```python
-class AgentOut(BaseModel):
-    id: int
-    name: str
-    model: str
-    max_steps: int
+```java
+    static <T extends Throwable> T assertThrows(Class<T> type, Runnable r) {
+        try { r.run(); } catch (Throwable t) {
+            if (type.isInstance(t)) return type.cast(t);
+            throw new AssertionError("期望抛 " + type.getSimpleName() + "，实际抛 " + t.getClass().getSimpleName());
+        }
+        throw new AssertionError("期望抛 " + type.getSimpleName() + "，但什么都没抛");
+    }
 ```
 
-#### 第 5 段 · 原文件第 23～24 行
+#### 第 5 段 · 原文件第 24～30 行
 
-```python
-app = FastAPI()
-DB: dict[int, dict] = {}
+```java
+    // 被测代码：满 100 元减 10 元，单位是分（这里故意留了一个边界 bug）
+    static class PriceCalculator {
+        long pay(long cents) {
+            if (cents < 0) throw new IllegalArgumentException("金额不能为负");
+            return cents > 100_00 ? cents - 10_00 : cents; // bug：应该是 >=
+        }
+    }
 ```
 
-#### 第 6 段 · 原文件第 27～31 行
+#### 第 6 段 · 原文件第 32～35 行
 
-```python
-@app.post("/agents", response_model=AgentOut, status_code=201)
-def create_agent(body: AgentIn) -> dict:
-    agent_id = len(DB) + 1
-    DB[agent_id] = {"id": agent_id, **body.model_dump()}
-    return DB[agent_id]  # 里面有 api_key，但 response_model 会把它过滤掉
+```java
+    // 测试类：每个测试方法都会 new 一个新实例，测试之间互不影响
+    static class PriceCalculatorTest {
+        PriceCalculator calc;
+        int counter = 0;
 ```
 
-#### 第 7 段 · 原文件第 34～41 行
+#### 第 7 段 · 原文件第 37 行
 
-```python
-@app.get("/agents", response_model=list[AgentOut])
-def list_agents(
-    page: Annotated[int, Query(ge=1)] = 1,
-    size: Annotated[int, Query(ge=1, le=100)] = 10,
-    keyword: str | None = None,
-) -> list[dict]:
-    rows = [a for a in DB.values() if keyword is None or keyword in a["name"]]
-    return rows[(page - 1) * size : page * size]
+```java
+        @BeforeEach void setUp() { calc = new PriceCalculator(); counter++; }
 ```
 
-#### 第 8 段 · 原文件第 44～48 行
+#### 第 8 段 · 原文件第 39～47 行
 
-```python
-@app.get("/agents/{agent_id}", response_model=AgentOut)
-def get_agent(agent_id: Annotated[int, Path(ge=1)]) -> dict:
-    if agent_id not in DB:
-        raise HTTPException(status_code=404, detail="agent 不存在")
-    return DB[agent_id]
+```java
+        @Test("不满 100 不减") void t1_notEnough() { assertEquals(99_00L, calc.pay(99_00)); }
+        @Test("满 200 减 10") void t2_enough() { assertEquals(190_00L, calc.pay(200_00)); }
+        @Test("刚好 100 也要减") void t3_boundary() { assertEquals(90_00L, calc.pay(100_00)); }
+        @Test("负数抛异常") void t4_negative() {
+            var e = assertThrows(IllegalArgumentException.class, () -> calc.pay(-1));
+            assertEquals("金额不能为负", e.getMessage());
+        }
+        @Test("每个测试都是新实例") void t5_fresh() { assertEquals(1, counter); }
+    }
 ```
 
-#### 第 9 段 · 原文件第 51～65 行
+#### 第 9 段 · 原文件第 49～64 行
 
-```python
-client = TestClient(app)
-for name in ["coder", "coach", "planner"]:
-    r = client.post("/agents", json={"name": name, "api_key": "sk-test"})
-print("创建", r.status_code, r.json())
-r = client.post("/agents", json={"name": "x", "max_steps": "99"})
-print("非法请求体", r.status_code, [(e["loc"], e["type"]) for e in r.json()["detail"]])
-r = client.get("/agents", params={"keyword": "co", "size": 1, "page": 2})
-print("查询参数", r.json())
-r = client.get("/agents", params={"page": 0})
-print("page=0", r.status_code, r.json()["detail"][0]["loc"])
-print("路径参数", client.get("/agents/2").json()["name"])
-r = client.get("/agents/0")
-print("id=0", r.status_code, r.json()["detail"][0]["type"])
-r = client.get("/agents/9")
-print("id=9", r.status_code, r.json())
+```java
+    // 迷你测试运行器：反射找到所有 @Test 方法，逐个执行并统计
+    static void run(Class<?> clazz) throws Exception {
+        List<Method> tests = new ArrayList<>();
+        Method before = null;
+        for (Method m : clazz.getDeclaredMethods()) {
+            if (m.isAnnotationPresent(Test.class)) tests.add(m);
+            if (m.isAnnotationPresent(BeforeEach.class)) before = m;
+        }
+        tests.sort(Comparator.comparing(Method::getName)); // 反射返回的顺序不固定，排序保证输出稳定
+        int pass = 0;
+        for (Method m : tests) {
+            Object instance = clazz.getDeclaredConstructor().newInstance();
+            String name = m.getAnnotation(Test.class).value();
+            try {
+                if (before != null) before.invoke(instance);
+                m.invoke(instance);
+```
+
+#### 第 10 段 · 原文件第 65～72 行
+
+```java
+                pass++;
+                System.out.println("✅ " + name);
+            } catch (InvocationTargetException e) { // 测试方法里抛出的异常被包了一层
+                System.out.println("❌ " + name + " → " + e.getCause().getMessage());
+            }
+        }
+        System.out.printf("测试 %d 个，通过 %d，失败 %d%n", tests.size(), pass, tests.size() - pass);
+    }
+```
+
+#### 第 11 段 · 原文件第 74～77 行
+
+```java
+    public static void main(String[] args) throws Exception {
+        run(PriceCalculatorTest.class);
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-创建 201 {'id': 3, 'name': 'planner', 'model': 'deepseek-chat', 'max_steps': 10}
-非法请求体 422 [(['body', 'name'], 'string_too_short'), (['body', 'max_steps'], 'less_than_equal'), (['body', 'api_key'], 'missing')]
-查询参数 [{'id': 2, 'name': 'coach', 'model': 'deepseek-chat', 'max_steps': 10}]
-page=0 422 ['query', 'page']
-路径参数 coach
-id=0 422 greater_than_equal
-id=9 404 {'detail': 'agent 不存在'}
+✅ 不满 100 不减
+✅ 满 200 减 10
+❌ 刚好 100 也要减 → expected: <9000> but was: <10000>
+✅ 负数抛异常
+✅ 每个测试都是新实例
+测试 5 个，通过 4，失败 1
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-class A(BaseModel):
-    max_steps: int
+JUnit 5 默认情况下，同一个测试类里的两个 @Test 方法用的是同一个实例吗？
 
-# POST 请求体 {"max_steps": "20"}，结果？
-```
-
-- A. 422，字符串不是 int
-- B. 校验通过，max_steps == 20（int）
-- C. 校验通过，max_steps == "20"
+- A. 是同一个
+- B. 每个方法新建一个实例
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Pydantic 默认宽松模式，数字字符串会被转成 int。我实际运行得到 {"v": 20, "t": "int"}。要拒绝字符串需开启 strict。
+**正确答案：B**。默认生命周期是 PER_METHOD，保证用例之间互不影响。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-@app.post("/agents", response_model=AgentOut)
-def create(body: AgentIn) -> dict:
-    return {"id": 1, **body.model_dump()}  # 含 api_key
-
-响应里有 api_key 吗？
+assertEquals(calc.pay(100), 90);
+这行有什么不规范？
 ```
 
-- A. 有，return 什么就返回什么
-- B. 没有，按 AgentOut 过滤掉了
+- A. 没问题
+- B. 期望值和实际值写反了，失败信息会误导人
+- C. 必须用 assertTrue
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。response_model 会按输出模型重新校验并过滤字段，AgentOut 里没有 api_key 就不会返回。
+**正确答案：B**。JUnit 的签名是 assertEquals(expected, actual)。写反后失败提示会显示"expected: 程序算出的值 but was: 你写的期望值"，看报错的人会把两者理解反，去改错地方。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-def list_agents(page: int = 1, keyword: str | None = None)
+满 100 减 10 的规则，下面哪组用例最能发现 &gt; 和 &gt;= 写错的 bug？
 
-page 和 keyword 是什么参数？
-```
-
-- A. 路径参数
-- B. 查询参数
-- C. 请求体
+- A. 50、200
+- B. 99、100、101
+- C. 1000、2000
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。不在路径里、又是简单类型，就是查询参数；有默认值所以是可选的。
-
-</details>
-
-### 4. 看代码，猜输出
-
-```python
-agent_id: Annotated[int, Path(ge=1)]
-请求 GET /agents/0 的状态码？
-```
-
-- A. 404
-- B. 422
-- C. 200
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。0 不满足 ge=1，校验失败返回 422，错误类型是 greater_than_equal。
+**正确答案：B**。边界值测试：阈值本身和它两侧的值。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. FastAPI 怎么判断参数从哪来？</summary>
+<details><summary>1. JUnit 5 的常用注解？</summary>
 
-名字在路径里是路径参数，Pydantic 模型是请求体，其余简单类型是查询参数。
-
-</details>
-
-<details><summary>2. 为什么要分 AgentIn 和 AgentOut？</summary>
-
-输入和输出字段不同，敏感字段只进不出；response_model 会按输出模型过滤返回值。
+@Test、@BeforeEach / @AfterEach、@BeforeAll / @AfterAll（static）、@DisplayName、@ParameterizedTest。
 
 </details>
 
-<details><summary>3. 422 的 detail 里有什么？</summary>
+<details><summary>2. 单元测试里依赖数据库怎么办？</summary>
 
-一个错误数组，每项有 loc（出错位置，如 body.name）、type（错误类型）和 msg。
+用 Mockito mock 掉 Mapper / 远程客户端，只测当前类的逻辑；真的要连库放到集成测试。
+
+</details>
+
+<details><summary>3. 为什么不是所有测试都用 @SpringBootTest？</summary>
+
+它要启动整个 Spring 容器，慢；单测优先纯 Java + Mockito，Web 层用 @WebMvcTest 切片。
 
 </details>
 
 ## 动手任务
 
-给昨天的 agents 路由补齐：① `POST /agents` 用 `AgentIn`（name 2～30 字、max_steps 1～50、api_key 必填），返回 201 + `AgentOut`；② `GET /agents` 支持 page / size（size 上限 100）/ keyword；③ 写 3 个 TestClient 测试：创建成功且响应里没有 api_key、size=101 返回 422、详情不存在返回 404。交付：代码 + 3 个通过的测试。
+在 `~/java-365/day39/` 给第 4 天的 `Stock.take` 写测试：用 MiniJUnit 的写法（或者有 Maven 的话用真正的 JUnit 5）写至少 5 个用例：正常扣减、库存刚好够、库存不足、商品不存在、数量为 0 或负数。先跑出失败，再修代码让全部通过。交付：测试代码和最终输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 FastAPI 的路径参数、查询参数、请求体和 response_model。下面是我写的 Agent 创建和列表接口（粘贴代码）。请按 Code Review 的标准，只指出问题和原因：参数校验是否完整、有没有敏感字段泄露、分页有没有上限、状态码是否合理。不要直接给改好的代码，我改完再发给你复查。
+我写了一个方法和它的单元测试（贴在下面）。请你只做一件事：找出我漏掉的边界用例和异常分支，按"输入 → 期望结果 → 为什么要测"列出来，不要帮我写测试代码。
 ```
 
 ## 完成标准（今天算学会的证据）

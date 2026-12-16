@@ -48,7 +48,7 @@ function typeName(type) {
   return { learn: '课程日', project: '项目日', review: '复盘日' }[type] || type;
 }
 function langOf(file) {
-  return file.endsWith('.py') ? 'python' : file.endsWith('.mjs') || file.endsWith('.js') ? 'javascript' : '';
+  return file.endsWith('.py') ? 'python' : file.endsWith('.java') ? 'java' : file.endsWith('.mjs') || file.endsWith('.js') ? 'javascript' : '';
 }
 // 普通文本里的 < > 按字面显示（选择题里可能出现 <b> 这类选项）
 const esc = s => String(s).replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -172,7 +172,7 @@ function renderCodeSection(n, L, d, c) {
   const map = codeMap(c.src);
   const runCmd = c.deps && c.deps.length
     ? `uv run --no-project --python 3.12 ${c.deps.map(x => `--with ${x}`).join(' ')} python ${c.file}`
-    : c.file.endsWith('.py') ? `python ${c.file}` : `node ${c.file}`;
+    : c.file.endsWith('.py') ? `python ${c.file}` : c.file.endsWith('.java') ? `java ${c.file}` : `node ${c.file}`;
   const out = [];
   out.push('## 代码：一行一行敲');
   out.push('');
@@ -396,10 +396,10 @@ function renderTopReadme() {
   out.push('## 每个文件夹长什么样');
   out.push('');
   out.push('```text');
-  out.push('Day025/');
+  out.push('Day001/');
   out.push('├── README.md          # 今天的讲解 + 分段参考 + 自测 + 任务');
-  out.push('├── example.py         # 完整参考代码（能直接跑）');
-  out.push('├── day25_cancel.py    # 你的练习文件，从空行开始自己敲');
+  out.push('├── example.java       # 完整参考代码（能直接跑）');
+  out.push('├── Hello.java         # 你的练习文件，从空行开始自己敲');
   out.push('└── expected.txt       # 期望输出，check 用它逐行比对');
   out.push('```');
   out.push('');
@@ -461,6 +461,7 @@ function main() {
     const L = DAYS[n];
     if (!L) { console.error(`第 ${n} 天没有课程数据`); process.exit(1); }
     const dir = dayDir(n);
+    if (!CHECK && FORCE_PRACTICE) fs.rmSync(dir, { recursive: true, force: true });
     if (!CHECK) fs.mkdirSync(dir, { recursive: true });
     if (L.code) {
       const ext = path.extname(L.code.file);

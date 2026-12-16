@@ -1,65 +1,52 @@
-# 面试串讲演示：状态机 + 乐观锁抢任务 + 步骤检查点 + 幂等键，模拟"副作用做完、检查点没写就崩了"
-import sqlite3
-
-ALLOWED = {"pending": {"running"}, "running": {"succeeded", "failed", "interrupted"},
-           "interrupted": {"running"}, "succeeded": set(), "failed": set()}
-STEPS = ["plan", "search", "send_email", "summarize"]
-db = sqlite3.connect(":memory:")
-db.executescript("""
-CREATE TABLE runs(id TEXT PRIMARY KEY, status TEXT, version INT);
-CREATE TABLE steps(run_id TEXT, step TEXT, output TEXT, PRIMARY KEY(run_id, step));
-INSERT INTO runs VALUES('r1', 'pending', 0);
-""")
-mailbox: dict[str, str] = {}          # 外部邮件服务：按幂等键去重（真实场景是对方 API 的 Idempotency-Key）
+# Agent 威胁模型：列出威胁 → 按"可能性 × 影响"排优先级 → 检查每个 Agent 的工具组合有没有"致命三要素"
+from dataclasses import dataclass
 
 
-def transit(run_id: str, to: str, worker: str) -> bool:
-    status, ver = db.execute("SELECT status, version FROM runs WHERE id=?", (run_id,)).fetchone()
-    if to not in ALLOWED[status]:
-        print(f"  {worker}: 非法迁移 {status} -> {to}，拒绝")
-        return False
-    cur = db.execute("UPDATE runs SET status=?, version=version+1 WHERE id=? AND version=?", (to, run_id, ver))
-    ok = cur.rowcount == 1                # 乐观锁：版本号变了说明别人先改了
-    print(f"  {worker}: {status} -> {to} {'成功' if ok else '失败（版本冲突）'}")
-    return ok
+@dataclass(frozen=True)
+class Threat:
+    name: str
+    stride: str        # STRIDE 分类
+    entry: str         # 攻击从哪进来
+    likelihood: int    # 可能性 1～3
+    impact: int        # 影响 1～3
+    fix: str           # 主要缓解措施
+
+    @property
+    def score(self) -> int:
+        return self.likelihood * self.impact
 
 
-def send_email(key: str, body: str) -> str:
-    if key in mailbox:
-        return f"重复请求，返回上次结果（{mailbox[key]}）"
-    mailbox[key] = f"msg-{len(mailbox) + 1}"
-    return f"已发送 {mailbox[key]}"
+THREATS = [
+    Threat("间接提示注入", "Tampering", "网页 / 邮件 / 文档内容", 3, 3, "不可信内容打标 + 高危工具审批"),
+    Threat("数据外泄", "Info Disclosure", "能发请求 / 发邮件的工具", 2, 3, "出网白名单 + 收件人校验"),
+    Threat("越权调用工具", "Elevation", "模型生成的 tool_call", 2, 3, "按租户 / 角色的工具白名单"),
+    Threat("执行恶意代码", "Elevation", "code_exec 工具", 2, 3, "Docker 沙箱 + 资源限制"),
+    Threat("耗尽预算", "DoS", "无限循环 / 超长上下文", 3, 2, "步数上限 + token 预算熔断"),
+    Threat("冒用身份", "Spoofing", "伪造的 user_id / API Key", 1, 3, "JWT 校验 + 租户隔离"),
+    Threat("不认账", "Repudiation", "谁批准了这次转账", 1, 2, "哈希链审计日志"),
+]
 
+# 工具的能力标签：private 读私有数据 / untrusted 读外部内容 / exfil 能把数据发出去
+TOOLS = {
+    "read_crm": {"private"}, "search_kb": {"private"}, "web_fetch": {"untrusted", "exfil"},
+    "read_email": {"private", "untrusted"}, "send_email": {"exfil"}, "calc": set(),
+}
+AGENTS = {
+    "客服助手": ["search_kb", "calc"],
+    "调研助手": ["web_fetch", "calc"],
+    "邮件秘书": ["read_email", "read_crm", "send_email"],
+}
+TRIFECTA = {"private", "untrusted", "exfil"}
 
-def execute(run_id: str, worker: str, crash_at: str | None) -> None:
-    done = {s for (s,) in db.execute("SELECT step FROM steps WHERE run_id=?", (run_id,))}
-    for step in STEPS:
-        if step in done:
-            print(f"  {step}: 跳过（检查点已有）")
-            continue
-        out = send_email(f"{run_id}:{step}", "周报") if step == "send_email" else f"{step} ok"
-        print(f"  {step}: {out}")
-        if step == crash_at:
-            raise RuntimeError("进程被 kill")        # 副作用已经发生，检查点还没写
-        db.execute("INSERT INTO steps VALUES(?, ?, ?)", (run_id, step, out))   # 写检查点
-    transit(run_id, "succeeded", worker)
+print("== 威胁优先级（分数 = 可能性 × 影响）")
+for t in sorted(THREATS, key=lambda t: (-t.score, t.name)):
+    print(f"{t.score} {t.name}（{t.stride}）入口: {t.entry} -> {t.fix}")
 
-
-print("第 1 次执行:")
-transit("r1", "running", "worker-A")
-try:
-    execute("r1", "worker-A", crash_at="send_email")
-except RuntimeError as e:
-    print("  崩溃:", e)
-    transit("r1", "interrupted", "recovery")      # 真实场景：租约过期后由恢复任务标记
-print("两个 worker 同时抢恢复:")
-_, ver = db.execute("SELECT status, version FROM runs WHERE id='r1'").fetchone()
-for w in ["worker-B", "worker-C"]:                # 两人读到的是同一个版本号
-    cur = db.execute("UPDATE runs SET status='running', version=version+1 WHERE id='r1' AND version=?", (ver,))
-    print(f"  {w}: {'抢到' if cur.rowcount else '没抢到'}")
-print("worker-B 续跑:")
-execute("r1", "worker-B", crash_at=None)
-transit("r1", "running", "worker-C")
-print("邮件实际发送次数:", len(mailbox))
-print("最终:", db.execute("SELECT status, version FROM runs").fetchone(),
-      [s for (s,) in db.execute("SELECT step FROM steps ORDER BY rowid")])
+print("== 工具组合检查")
+for agent, tools in AGENTS.items():
+    caps = set().union(*(TOOLS[t] for t in tools))
+    missing = sorted(TRIFECTA - caps)
+    if missing:
+        print(f"{agent}: 缺 {missing}，风险可控")
+    else:
+        print(f"{agent}: 三要素齐全 -> 拆分 Agent 或给 send_email 加人工审批")

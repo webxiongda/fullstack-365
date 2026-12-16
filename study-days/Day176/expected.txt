@@ -1,14 +1,20 @@
-[正常] 第 1 轮 weather -> 武汉 12℃
-[正常] 第 1 轮 weather -> 北京 -3℃
-[正常] 第 2 轮 search -> 错误：没有工具 search，可用的是 ['calc', 'weather']
-[正常] 第 3 轮 calc -> 错误：参数不是合法 JSON（Expecting ',' delimiter），请重新生成
-[正常] 第 4 轮 calc -> 15
-[正常] 第 5 轮结束：武汉 12℃，北京 -3℃，武汉高 15℃（约 1080 token）
-[死循环] 第 1 轮 weather -> 武汉 12℃
-[死循环] 第 2 轮 weather -> 武汉 12℃
-[死循环] 第 3 轮 weather -> 武汉 12℃
-[死循环] 达到步数上限 3，停止并返回部分结果
-[死循环] 第 1 轮 weather -> 武汉 12℃
-[死循环] 第 2 轮 weather -> 武汉 12℃
-[死循环] 第 3 轮 weather -> 武汉 12℃
-[死循环] 第 4 轮超出 token 预算 500，停止
+错误 token: 401 {'detail': '未登录'}
+空消息: 422 string_too_short
+== 发票多久内报销？
+  content-type: text/event-stream; charset=utf-8
+  meta: {"message_id": "msg_1"}
+  delta: {"text": "根据"}
+  delta: {"text": "《报销制度》"}
+  delta: {"text": "，发票需"}
+  delta: {"text": "在 30 天内"}
+  delta: {"text": "提交。"}
+  citations: [{"doc": "报销制度.pdf", "page": 3}]
+  done: {"usage": {"completion_tokens": 5}}
+== 制造一次故障
+  content-type: text/event-stream; charset=utf-8
+  meta: {"message_id": "msg_2"}
+  delta: {"text": "根据"}
+  delta: {"text": "《报销制度》"}
+  delta: {"text": "，发票需"}
+  error: {"code": "UPSTREAM_ERROR", "message": "模型服务中断，已保留部分回答", "detail": "upstream reset"}
+落库结果: {'msg_1': {'status': 'done', 'content': '根据《报销制度》，发票需在 30 天内提交。'}, 'msg_2': {'status': 'failed', 'content': '根据《报销制度》，发票需'}}

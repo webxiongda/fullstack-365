@@ -1,21 +1,21 @@
-# Day 206 · Token 与成本看板
+# Day 206 · async / await、Task 与 gather
 
-> 第 30 周 · 可观测性 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-07（周三） ｜ 类型：课程日
+> 第 30 周 · 并发与 asyncio ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-14（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能从每次模型调用的 usage 里精确算出费用（区分缓存命中的输入），按租户、模型、Run 汇总成看板，并做 80% 告警、100% 熔断的预算控制
+**今天学完你要能做到**：会用 create_task 和 gather 让多个协程并发执行，分清 gather / return_exceptions / as_completed 的结果和异常行为
 
-**为什么值得学**：Agent 一次 Run 可能调十几次模型，成本是 Agent 平台能不能商业化的关键；"一次任务花多少钱、谁花的、怎么控制"是面试和老板都会问的问题，YokeAgent 的多租户计费也靠它
+**为什么值得学**：Agent 一步里经常要并行调用多个工具、并行检索多个知识库；"Python 里怎么实现 Promise.all / allSettled"是前端转 Python 的高频追问
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 单次模型调用的费用怎么算？
-2. 预算控制怎么做？
-3. 成本看板最该看哪几项？
+1. Promise.all / allSettled 在 asyncio 里怎么写？
+2. gather 一个任务失败，其他任务会被取消吗？
+3. 为什么 create_task 的返回值要保存？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,61 +23,64 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| usage | 模型响应里返回的 token 用量。OpenAI 兼容接口是 prompt_tokens、completion_tokens，以及 prompt_tokens_details.cached_tokens |
-| 缓存命中 Cached Tokens | 提示词开头和之前请求一样的部分，厂商按更低的价格计费（常见是输入价的几分之一） |
-| 价格表 Price Table | 每个模型的输入、缓存输入、输出单价，存配置表并带生效日期，调价后历史账单不变 |
-| Decimal | Python 的十进制精确小数。钱不能用 float 算，0.1 + 0.2 不等于 0.3 |
-| 预算熔断 | 租户本周期的花费到达预算就拒绝新任务（或降级到便宜模型），防止账单失控 |
+| 并发 concurrency | 多个任务交替推进，总耗时接近最慢的那个；单线程也能做到 |
+| gather | 同时等待多个协程 / Task，按传入顺序返回结果，对照 Promise.all |
+| return_exceptions | gather 的参数，为 True 时异常当作结果返回，对照 Promise.allSettled |
+| as_completed | 按完成先后逐个拿结果，谁先完成先处理谁 |
+| Future | "将来会有结果"的占位对象，Task 是它的子类，平时很少直接用 |
+| 强引用 | 变量或容器指向对象；事件循环对 Task 只保存弱引用，没人引用的 Task 可能被垃圾回收 |
 
-**结论**：成本看板的数据源就是每个 generation span 上的 usage。算钱只做一件事：**未命中缓存的输入 × 输入价 + 命中缓存的输入 × 缓存价 + 输出 × 输出价**，用 Decimal 算，价格从带生效日期的配置表取。然后按租户、模型、Run 三个维度汇总，再拿租户的花费和预算比，超 80% 告警，到 100% 熔断。
+**结论**：**想并发，就要让多个任务同时处在"已开始"状态**——要么先 `create_task` 再 await，要么交给 `gather`。连续写 `await a(); await b()` 是顺序执行，总时间相加。
 
-**1. usage 从哪来**
+**1. 顺序 vs 并发**（示例第 1、2 段）
 
 ```
-resp.usage = {
-  "prompt_tokens": 12000,
-  "completion_tokens": 800,
-  "prompt_tokens_details": {"cached_tokens": 8000},        # 12000 里有 8000 命中缓存
-  "completion_tokens_details": {"reasoning_tokens": 300}   # 推理模型的思考 token，按输出价计费
-}
+# 顺序：约 0.1 + 0.1 秒            // JS 等价写法
+a = await call_tool("search", 0.1)   const a = await callTool("search")
+b = await call_tool("db", 0.1)       const b = await callTool("db")
+
+# 并发：约 0.12 秒（最慢那个）
+t1 = asyncio.create_task(call_tool("search", 0.1))   // const p1 = callTool("search")
+t2 = asyncio.create_task(call_tool("db", 0.12))      // const p2 = callTool("db")
+r1, r2 = await t1, await t2                          // const [r1, r2] = [await p1, await p2]
 ```
 
-- **流式**：OpenAI 兼容接口要在请求里加 `stream_options={"include_usage": True}`，usage 在最后一个 chunk 里（第 9 周讲过）。
-- **不同厂商字段不同**：在模型网关（第 28 周）里统一转换成内部格式 `{input, cached, output}`，下游只认这一种。
-- **不要自己数 token 代替 usage**：tiktoken 这类分词器只适合事前估算（判断会不会超上下文），计费以厂商返回为准。
+JS 里调用 async 函数就已经开始执行，所以"先拿 Promise 再 await"自然就是并发；Python 的协程不会自己开始，必须 create_task，这是最容易写错的地方。
 
-**2. 为什么用 Decimal**：单次调用的费用常常是 0.00345 美元这种量级，float 累加上万次会出现分位误差，对账时差几分钱就说不清。Python 用 `Decimal`，数据库用 `NUMERIC(18, 8)`，前端展示时再四舍五入。前端类比：JS 的 `0.1 + 0.2 === 0.30000000000000004`，金额要用整数分或 decimal.js。
+**2. 和 Promise 组合方法对照**
 
-**3. 今天代码的看板怎么读**
+| 需求 | JavaScript | asyncio | 异常时 |
+| --- | --- | --- | --- |
+| 全部完成，按顺序要结果 | `Promise.all` | `gather(*coros)` | 第一个异常立刻抛给你，**其他任务继续跑，不会被取消** |
+| 全部完成，失败也要结果 | `Promise.allSettled` | `gather(..., return_exceptions=True)` | 异常对象出现在结果列表里 |
+| 谁先完成先处理 | 循环里 `Promise.race` | `for f in as_completed(aws): await f` | 在 await f 处抛出 |
+| 只要第一个结果 | `Promise.race` | `asyncio.wait(tasks, return_when=FIRST_COMPLETED)` | 剩下的要自己 cancel |
+| 一个失败全部取消 | 需要手写 AbortController | `asyncio.TaskGroup`（第 207 天） | 其他任务被取消，抛 ExceptionGroup |
 
-| 结论 | 说明 |
-| --- | --- |
-| 大模型占 92% 的钱 | big-4o 只有 3 次调用，但单价是 mini 的 16 倍以上。优化成本先看这个模型的调用能不能换小模型 |
-| 缓存省了 0.01255 美元 | 占总成本约 16%。把系统提示和工具定义放在消息最前面且保持不变，命中率才高（第 15 周） |
-| run-2 最贵 | 9000 输入没有命中缓存、1500 输出。点进这个 Run 的 Trace 看是不是上下文太长 |
-| t-acme 133% 熔断 | 超预算，新任务拒绝或降级；t-wuhan 86% 发告警 |
+- **结果顺序 = 传参顺序**：示例第 3 段完成顺序是 fast、mid、slow，但 gather 返回 `['slow:ok', 'fast:ok', 'mid:ok']`。
+- **gather 抛异常后其他任务还在跑**：示例第 4 段 bad 先失败，gather 抛出 `bad 挂了`，之后仍然看到"完成 ok"。如果这些任务有副作用（写库、扣费），要么用 TaskGroup，要么自己 cancel。
+- gather 本身被取消时，会把还没完成的子任务一起取消。
 
-**4. 看板要有哪些图**
+**3. Task 的生命周期**
 
-- 按天的总成本趋势，按模型堆叠。突然上涨时先看是哪个模型。
-- 按租户排行和预算使用率，给运营和销售看。
-- 单次 Run 成本分布（p50 / p95），以及最贵的 Top N Run，能点进 Trace。
-- 每次 Run 的平均模型调用次数、平均输入 token。这两个数涨了，通常是 Agent 在原地打转或上下文没压缩。
-- 缓存命中率。
+- `task.done()`、`task.result()`、`task.exception()`、`task.cancel()`：JS 的 Promise 拿不到状态，Task 可以。
+- **一定要保存 Task 的引用**：事件循环只保存弱引用，像 `asyncio.create_task(send_log())` 这样"发出去不管"，任务可能执行到一半被垃圾回收（官方文档明确提醒）。后台任务放进一个 set，完成时用 `add_done_callback(tasks.discard)` 移除。
+- Task 里的异常如果从来没人取，退出时会打印 `Task exception was never retrieved`，相当于 JS 的 unhandled rejection。
 
-数据量小时直接 SQL 汇总 generation 表；量大了放 ClickHouse 按小时预聚合。Langfuse 自带按模型、用户的费用看板，但按租户计费和预算熔断要在 YokeAgent 自己的库里做，因为它要参与业务判断。
+```
+background: set[asyncio.Task[None]] = set()
 
-**5. 预算控制放在哪**：两处检查。**任务开始前**：租户本周期已用 + 本任务预估 ≥ 预算就拒绝。**每次模型调用后**：累加到 Redis 计数器（`INCRBYFLOAT` 或按微分存整数 `INCRBY`），超过就让当前 Run 走第 17 周的 token_budget 停止逻辑，保存已有结果。月底对账以数据库为准，Redis 只做实时判断。
+def fire_and_forget(coro) -> None:
+    task = asyncio.create_task(coro)
+    background.add(task)                       # 保住强引用
+    task.add_done_callback(background.discard) # 完成后移除
+```
 
-**6. 常见坑**
+**4. 并发不等于越多越好**：一次 gather 1000 个大模型请求会被上游限流（429）、打满连接池。限制并发上限用 Semaphore，第 208 天讲。
 
-- 用 float 算钱；或者价格写死在代码里，调价后历史账单被重算。
-- 忘了缓存价，所有输入都按全价算，看板比实际账单贵。
-- 重试的调用没记账，或者失败的调用没记账。只要厂商收费了就要记。
-- Embedding、重排、语音这些非对话调用没进看板。
-- 只看总额不看单 Run 分布，少数异常 Run 把平均值拉高也发现不了。
+**在 YokeAgent 里**：模型一次返回多个工具调用时，用 gather 并行执行，结果按 tool_call 的顺序回填给模型（gather 保证顺序正好需要）；单个工具失败不能让整步失败，所以用 `return_exceptions=True`，把错误作为工具结果回传给模型。
 
-**面试这样答：**成本数据来自每次模型调用的 usage，网关统一成输入、缓存输入、输出三个数，流式调用在最后一个 chunk 取。费用用 Decimal 按带生效日期的价格表算，缓存命中的部分按缓存价。看板按租户、模型、Run 三个维度汇总，重点看成本趋势、最贵的 Run、缓存命中率和每次 Run 的调用次数。预算在任务开始前预估一次、每次调用后实时累加，80% 告警、100% 熔断或降级到便宜模型，月底以数据库对账。
+**面试这样答：**协程本身不会自动开始，要并发就得先用 create_task 把它们交给事件循环，或者直接用 gather。gather 相当于 Promise.all，结果按传入顺序返回；默认遇到第一个异常就抛出，但其他任务不会被取消，加上 return_exceptions=True 就是 allSettled 的效果。需要按完成顺序处理用 as_completed，需要"一个失败全部取消"用 TaskGroup。另外 create_task 返回的 Task 要保存引用，因为事件循环只持有弱引用。
 
 ## 代码：一行一行敲
 
@@ -87,7 +90,7 @@ resp.usage = {
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day206_cost_board.py` | **你的练习文件**，从空行开始自己敲 |
+| `day24_gather.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,201 +101,223 @@ node study-days/day.js 206 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day206_cost_board.py
+python day24_gather.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 21 | `def cost()` |
-| 26 | `def usd()` |
+| 6 | `def call_tool()` |
+| 14 | `def main()` |
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# Token 与成本看板：从 generation 记录里算钱，按租户 / 模型汇总，算缓存省了多少，检查预算
-from collections import defaultdict
-from decimal import ROUND_HALF_UP, Decimal
+"""async / await、Task 与 gather：对照 Promise.all / Promise.allSettled。"""
+import asyncio
+import time
 ```
 
-#### 第 2 段 · 原文件第 5～10 行
+#### 第 2 段 · 原文件第 6～11 行
 
 ```python
-# 示例价格（美元 / 百万 token），真实价格以厂商官网为准，存配置表，按生效日期取
-PRICES = {
-    "big-4o": {"input": Decimal("2.50"), "cached": Decimal("1.25"), "output": Decimal("10.00")},
-    "mini": {"input": Decimal("0.15"), "cached": Decimal("0.075"), "output": Decimal("0.60")},
-}
-BUDGET = {"t-acme": Decimal("0.05"), "t-wuhan": Decimal("0.015")}  # 每个租户本周期预算（美元）
+async def call_tool(name: str, sec: float, fail: bool = False) -> str:
+    await asyncio.sleep(sec)  # 模拟调用外部工具
+    if fail:
+        raise RuntimeError(f"{name} 挂了")
+    print(f"  完成 {name}")
+    return f"{name}:ok"
 ```
 
-#### 第 3 段 · 原文件第 12～18 行
+#### 第 3 段 · 原文件第 14～19 行
 
 ```python
-# 每条记录 = 一个 generation span 的 usage（tenant, run, model, 输入, 其中命中缓存, 输出）
-CALLS = [
-    ("t-acme", "run-1", "big-4o", 12000, 8000, 800), ("t-acme", "run-1", "mini", 3000, 0, 200),
-    ("t-acme", "run-2", "big-4o", 9000, 0, 1500), ("t-wuhan", "run-3", "mini", 40000, 30000, 2000),
-    ("t-wuhan", "run-4", "big-4o", 2000, 0, 300), ("t-acme", "run-5", "mini", 5000, 4000, 100),
-]
-M = Decimal(1_000_000)
+async def main() -> None:
+    # 1. 顺序 await：一个等完再开始下一个，总时间相加（对照 for 循环里逐个 await）
+    start = time.perf_counter()
+    a = await call_tool("search", 0.1)
+    b = await call_tool("db", 0.1)
+    print("顺序:", [a, b], "超过 0.18 秒:", time.perf_counter() - start > 0.18)
 ```
 
-#### 第 4 段 · 原文件第 21～23 行
+#### 第 4 段 · 原文件第 21～25 行
 
 ```python
-def cost(model: str, inp: int, cached: int, out: int) -> Decimal:
-    p = PRICES[model]
-    return ((inp - cached) * p["input"] + cached * p["cached"] + out * p["output"]) / M
+    # 2. 先 create_task 再 await：两个任务同时跑
+    start = time.perf_counter()
+    t1 = asyncio.create_task(call_tool("search", 0.1))
+    t2 = asyncio.create_task(call_tool("db", 0.12))
+    print("并发:", [await t1, await t2], "小于 0.2 秒:", time.perf_counter() - start < 0.2)
 ```
 
-#### 第 5 段 · 原文件第 26～27 行
+#### 第 5 段 · 原文件第 27～28 行
 
 ```python
-def usd(x: Decimal) -> str:
-    return "$" + str(x.quantize(Decimal("0.00001"), rounding=ROUND_HALF_UP))
+    # 3. gather：结果顺序 = 传参顺序，不是完成顺序（同 Promise.all）
+    print("gather:", await asyncio.gather(call_tool("slow", 0.3), call_tool("fast", 0.1), call_tool("mid", 0.2)))
 ```
 
-#### 第 6 段 · 原文件第 30～41 行
+#### 第 6 段 · 原文件第 30～35 行
 
 ```python
-by_tenant: dict[str, Decimal] = defaultdict(Decimal)
-by_model: dict[str, Decimal] = defaultdict(Decimal)
-by_run: dict[str, Decimal] = defaultdict(Decimal)
-saved = Decimal(0)
-tokens = 0
-for tenant, run, model, inp, cached, out in CALLS:
-    c = cost(model, inp, cached, out)
-    by_tenant[tenant] += c
-    by_model[model] += c
-    by_run[run] += c
-    saved += cached * (PRICES[model]["input"] - PRICES[model]["cached"]) / M
-    tokens += inp + out
+    # 4. 有一个失败：默认把第一个异常抛给你，但其他任务不会被取消（和 Promise.all 一样不会停）
+    try:
+        await asyncio.gather(call_tool("ok", 0.2), call_tool("bad", 0.1, fail=True))
+    except RuntimeError as e:
+        print("gather 抛出:", e)
+    await asyncio.sleep(0.15)  # 等一下，会看到 ok 仍然完成了
 ```
 
-#### 第 7 段 · 原文件第 43～56 行
+#### 第 7 段 · 原文件第 37～41 行
 
 ```python
-total = sum(by_tenant.values())
-print(f"总 token {tokens}，总成本 {usd(total)}，缓存省下 {usd(saved)}")
-print("== 按模型")
-for model, c in sorted(by_model.items(), key=lambda kv: -kv[1]):
-    share = int(c / total * 100)
-    print(f"{model:<7} {usd(c):>9} {'█' * (share // 5):<20} {share}%")
-print("== 最贵的 2 次 Run")
-for run, c in sorted(by_run.items(), key=lambda kv: -kv[1])[:2]:
-    print(run, usd(c))
-print("== 预算检查")
-for tenant, c in sorted(by_tenant.items()):
-    ratio = c / BUDGET[tenant]
-    state = "超预算，熔断新任务" if ratio >= 1 else ("告警：超过 80%" if ratio >= Decimal("0.8") else "正常")
-    print(f"{tenant:<8} 已用 {usd(c)} / {usd(BUDGET[tenant])} ({int(ratio * 100)}%) -> {state}")
+    # 5. return_exceptions=True：异常当结果返回（对照 Promise.allSettled）
+    results = await asyncio.gather(
+        call_tool("a", 0.1), call_tool("b", 0.05, fail=True), return_exceptions=True
+    )
+    print("allSettled 风格:", [r if isinstance(r, str) else f"错误({r})" for r in results])
+```
+
+#### 第 8 段 · 原文件第 43～47 行
+
+```python
+    # 6. as_completed：谁先完成先处理谁（对照 Promise.race 循环）
+    done_order = []
+    for fut in asyncio.as_completed([call_tool("x", 0.2), call_tool("y", 0.1)]):
+        done_order.append(await fut)
+    print("完成顺序:", done_order)
+```
+
+#### 第 9 段 · 原文件第 49～53 行
+
+```python
+    # 7. Task 对象：可以查状态、取结果、取消（对照 Promise 拿不到状态）
+    task = asyncio.create_task(call_tool("bg", 0.05))
+    print("Task 状态:", task.done())
+    await task
+    print("Task 状态:", task.done(), task.result())
+```
+
+#### 第 10 段 · 原文件第 56 行
+
+```python
+asyncio.run(main())
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-总 token 75900，总成本 $0.07953，缓存省下 $0.01255
-== 按模型
-big-4o   $0.07350 ██████████████████   92%
-mini     $0.00603 █                    7%
-== 最贵的 2 次 Run
-run-2 $0.03750
-run-1 $0.02857
-== 预算检查
-t-acme   已用 $0.06658 / $0.05000 (133%) -> 超预算，熔断新任务
-t-wuhan  已用 $0.01295 / $0.01500 (86%) -> 告警：超过 80%
+  完成 search
+  完成 db
+顺序: ['search:ok', 'db:ok'] 超过 0.18 秒: True
+  完成 search
+  完成 db
+并发: ['search:ok', 'db:ok'] 小于 0.2 秒: True
+  完成 fast
+  完成 mid
+  完成 slow
+gather: ['slow:ok', 'fast:ok', 'mid:ok']
+gather 抛出: bad 挂了
+  完成 ok
+  完成 a
+allSettled 风格: ['a:ok', '错误(b 挂了)']
+  完成 y
+  完成 x
+完成顺序: ['y:ok', 'x:ok']
+Task 状态: False
+  完成 bg
+Task 状态: True bg:ok
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，t-wuhan 的预算状态是？
+```python
+async def f(n, s):
+    await asyncio.sleep(s)
+    return n
 
-- A. 正常
-- B. 告警：超过 80%
-- C. 超预算，熔断新任务
+print(await asyncio.gather(f(1, .2), f(2, .1)))
+```
+
+- A. [2, 1]
+- B. [1, 2]
+- C. 顺序不确定
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。已用 $0.01295，预算 $0.015，比例 86%，在 80% 到 100% 之间。
+**正确答案：B**。gather 的结果顺序等于传参顺序，和谁先完成无关，同 Promise.all。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 第一条调用 ("big-4o", 输入 12000，其中缓存 8000，输出 800) 的费用？（单价：输入 2.50、缓存 1.25、输出 10.00 美元 / 百万 token）
+```python
+a = await tool_a()  # 0.1 秒
+b = await tool_b()  # 0.1 秒
+c = await tool_c()  # 0.1 秒
+# 总耗时约？
+```
 
-- A. $0.03800
-- B. $0.02800
-- C. $0.03000
+- A. 0.1 秒
+- B. 0.3 秒
+- C. 取决于 CPU 核数
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。(4000 × 2.50 + 8000 × 1.25 + 800 × 10.00) / 1,000,000 = (10000 + 10000 + 8000) / 1e6 = 0.028。按全价算就是 0.038，所以缓存价一定要算。
+**正确答案：B**。连续 await 是顺序执行。要并发用 gather(tool_a(), tool_b(), tool_c())，约 0.1 秒。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-# "最贵的 2 次 Run" 第一名是？
+```python
+await asyncio.gather(ok_task(), bad_task())
+# bad_task 先抛异常，ok_task 会怎样？
+```
 
-- A. run-1
-- B. run-2
-- C. run-3
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。run-2 是 $0.03750：9000 输入全部没命中缓存，1500 输出都按 big-4o 价格。
-
-</details>
-
-### 4. 先作答
-
-为什么不用 tiktoken 自己数 token 来计费？
-
-- A. tiktoken 太慢
-- B. 计费以厂商返回的 usage 为准，自己数的结果和厂商不一定一致，也算不出缓存命中
-- C. tiktoken 不支持中文
+- A. 被自动取消
+- B. 继续运行直到完成
+- C. 一起抛异常
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。分词器只用来事前估算，比如判断是否超出上下文窗口。
+**正确答案：B**。示例第 4 段实际输出：gather 抛出 "bad 挂了" 之后仍然打印了"完成 ok"。要联动取消用 TaskGroup。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 单次模型调用的费用怎么算？</summary>
+<details><summary>1. Promise.all / allSettled 在 asyncio 里怎么写？</summary>
 
-(输入 − 缓存命中) × 输入价 + 缓存命中 × 缓存价 + 输出 × 输出价，用 Decimal，价格表带生效日期。
-
-</details>
-
-<details><summary>2. 预算控制怎么做？</summary>
-
-任务开始前按预估检查一次，每次模型调用后实时累加（Redis），80% 告警、100% 熔断或降级，月底以数据库对账。
+gather(*coros) 对应 all，结果按传参顺序；gather(..., return_exceptions=True) 对应 allSettled。
 
 </details>
 
-<details><summary>3. 成本看板最该看哪几项？</summary>
+<details><summary>2. gather 一个任务失败，其他任务会被取消吗？</summary>
 
-按模型的成本趋势、租户排行和预算使用率、单 Run 成本分布和 Top N、每 Run 调用次数、缓存命中率。
+不会，异常立刻抛给调用方，其他任务继续跑；要联动取消用 TaskGroup 或手动 cancel。
+
+</details>
+
+<details><summary>3. 为什么 create_task 的返回值要保存？</summary>
+
+事件循环只持有 Task 的弱引用，没人引用的后台任务可能被垃圾回收。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 给 PRICES 加 `effective_from` 日期，CALLS 加调用日期，实现"按调用当天的价格算钱"，加一条调价前后的对比；② 加一个"每 Run 平均调用次数"指标；③ 给 `t-acme` 加降级逻辑：超过 100% 后新调用从 big-4o 换成 mini，打印降级后的预估成本；④ 写一段 SQL（SQLite 语法即可），从 `generations(tenant, run_id, model, input, cached, output, cost)` 表按租户和模型汇总。交付：代码 + 输出 + SQL。
+写 `day24.py`：模拟一次 Agent 步骤里的 3 个工具调用（search 0.3 秒、db 0.1 秒、weather 0.2 秒且会抛异常）。分别用 ① 顺序 await ② gather ③ gather + return_exceptions ④ as_completed 实现，打印每种写法的结果列表和"是否小于 0.35 秒"。交付：代码 + 输出，并用一句话写出哪种最适合"把工具结果按顺序回填给模型"。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我写了 YokeAgent 的 token 成本看板和预算检查（粘贴代码和输出）。请你扮演产品负责人兼财务，一次问我一个问题：某个租户的账单比 Langfuse 上看到的高怎么查、缓存命中率低怎么优化、预算熔断会不会误杀正在跑的重要任务、调价后历史账单怎么办、怎么向客户解释一次任务为什么花这么多钱。等我回答后点评并追问，不要直接给出答案。
+我今天学了 asyncio 的 create_task、gather 和 as_completed。我会把一段 Promise.all / Promise.allSettled / Promise.race 的 JS 代码翻译成 Python，请你检查：是不是真的并发了、异常行为和 JS 是否一致、有没有忘记保存 Task 引用。只指出问题和原因，并追问我"如果其中一个任务卡住了怎么办"，不要直接给改好的代码。
 ```
 
 ## 完成标准（今天算学会的证据）

@@ -1,11 +1,13 @@
-run          4.0s
-  plan         2.0s
-    llm.big      2.0s in=3000 out=400
-  tool.search  0.8s
-  answer       1.2s
-    llm.small    1.2s in=6000 out=800
-成本归因: {'llm.big': 0.0092, 'llm.small': 0.00138} 合计 0.01058
-退款查询: pass@3=1.00 pass^3=1.00
-改配置: pass@3=1.00 pass^3=0.10
-写周报: pass@3=1.00 pass^3=0.40
-成功率 100% -> 75%，退化用例 ['改配置']，门禁 FAIL
+== 文件系统
+src/app.py             允许 -> src/app.py
+notes/../src/app.py    允许 -> src/app.py
+../../etc/passwd       路径逃出工作区
+/etc/passwd            路径逃出工作区
+etc_link/hosts         路径逃出工作区
+== 网络出口
+https://api.openai.com/v1/chat/completions   放行：api.openai.com -> 104.18.7.192
+http://pypi.org/simple/                      拒绝：只允许 https
+https://evil.example/upload                  拒绝：evil.example 不在白名单
+https://169.254.169.254/latest/meta-data/    拒绝：169.254.169.254 是内网 / 本机 / 元数据地址
+https://docs.yoke.dev/guide                  拒绝：127.0.0.1 是内网 / 本机 / 元数据地址
+https://pypi.org/simple/httpx/               放行：pypi.org -> 151.101.0.223

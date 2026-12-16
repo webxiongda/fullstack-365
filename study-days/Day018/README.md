@@ -1,21 +1,21 @@
-# Day 018 · pytest：fixture、参数化与 mock
+# Day 018 · HashSet / TreeMap / LinkedHashMap
 
-> 第 3 周 · 类型系统与工程化 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2026-12-31（周四） ｜ 类型：课程日
+> 第 3 周 · 集合框架与源码 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-07（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会用 pytest 写测试：用 fixture 准备依赖，用 parametrize 一次覆盖多组输入，用 Mock 替换掉大模型这类外部调用
+**今天学完你要能做到**：会选 HashSet / LinkedHashSet / TreeSet / LinkedHashMap / TreeMap，并能用 LinkedHashMap 写出 LRU 缓存
 
-**为什么值得学**：Agent 代码依赖大模型、工具、数据库，不会 mock 就没法写稳定的测试；YokeAgent 每个里程碑的验收都要求 pytest 覆盖，面试也常问"怎么测依赖 LLM 的代码"
+**为什么值得学**："要不要有序、按什么排序"决定了用哪个集合；LRU 缓存是大厂手写代码高频题（LeetCode 146）
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. fixture 是什么？怎么做清理？
-2. mock 了但没生效，最常见的原因？
-3. 怎么测依赖大模型的代码？
+1. HashSet 怎么去重？
+2. HashMap、LinkedHashMap、TreeMap 怎么选？
+3. 怎么用 LinkedHashMap 实现 LRU？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,69 +23,49 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| pytest | Python 事实标准的测试框架，对照 Vitest / Jest |
-| assert | pytest 直接用 Python 的 assert，失败时自动展示左右两边的值，不用 expect().toBe() |
-| fixture | 测试需要的"准备好的东西"（假客户端、临时目录、数据库连接），按参数名自动注入 |
-| parametrize | 同一个测试跑多组数据，对照 `test.each` |
-| Mock | 假对象，记录被怎么调用、返回你指定的值，对照 `vi.fn()` |
-| monkeypatch | pytest 自带的 fixture，临时改环境变量、属性，测试结束自动还原，对照 `vi.stubEnv` |
-| conftest.py | 放公共 fixture 的文件，同目录及子目录的测试都能直接用，不需要 import |
+| 红黑树 | 见第 17 天 |
+| NavigableMap | 支持 floorKey、ceilingKey 等"找最近的 key"的有序 Map 接口 |
+| Comparator.comparing / thenComparing | 按某字段排序，相同再按下一个字段，类似 sort((a, b) => a.x - b.x \|\| a.y - b.y) |
+| super(16, 0.75f, true) | 调父类构造器：初始容量 16、负载因子 0.75、true 表示按访问顺序排 |
+| 0.75f | f 后缀表示 float 字面量；不写后缀的小数默认是 double |
+| SequencedMap | Java 21 的"有首尾顺序的 Map"接口，提供 firstEntry / lastEntry / reversed |
 
-**结论**：pytest 的核心就三件事——**普通函数 + assert** 写断言，**fixture** 管依赖注入，**parametrize** 做数据驱动。外部依赖（LLM、HTTP）用 Mock 替掉，测试才能又快又稳定。
+**Set 底层就是 Map**：HashSet 内部是一个 HashMap，元素存在 key 上，value 统一放一个占位对象 `PRESENT`。`add(e)` 实际是 `map.put(e, PRESENT) == null`，所以去重规则和 HashMap 的 key 完全一样：**equals + hashCode**。
 
-**1. 和 Vitest 对照**
+| 集合 | 底层 | 顺序 | 复杂度 | 典型场景 |
+| --- | --- | --- | --- | --- |
+| HashMap / HashSet | 哈希表 | 不保证 | O(1) | 默认选择 |
+| LinkedHashMap / LinkedHashSet | 哈希表 + 双向链表 | 插入顺序（或访问顺序） | O(1) | 保持顺序、LRU 缓存 |
+| TreeMap / TreeSet | 红黑树 | 按 key 排序 | O(log n) | 排行榜、区间查找 |
 
-| 做什么 | Vitest / Jest | pytest |
-| --- | --- | --- |
-| 测试文件 | `*.test.ts` | `test_*.py` 或 `*_test.py` |
-| 断言 | `expect(a).toBe(1)` | `assert a == 1` |
-| 断言抛异常 | `expect(fn).toThrow(/超时/)` | `with pytest.raises(TimeoutError, match="超时"):` |
-| 准备 / 清理 | `beforeEach` / `afterEach` | fixture 里 `yield` 前准备、后清理 |
-| 多组数据 | `test.each([...])` | `@pytest.mark.parametrize` |
-| 假函数 | `vi.fn().mockReturnValue(x)` | `Mock(return_value=x)` |
-| 模拟抛错 | `mockRejectedValue(err)` | `m.side_effect = err` |
-| 断言调用 | `toHaveBeenCalledWith(x)` | `m.assert_called_once_with(x)` |
+**插入顺序的细节**：对已存在的 key 再 put，只更新 value，**位置不变**，还在第一次插入的地方（和 JS Map 的 set 一样）；只有 accessOrder = true 的访问顺序模式下，put / get 才会把它移到末尾。
 
-**2. fixture：按名字注入的依赖**
+**和 JS 对比**：JS 的 Map / Set 天生保持插入顺序，相当于 Java 的 LinkedHashMap / LinkedHashSet。Java 的 HashMap 不保证顺序，前端同学最容易在这里踩坑。
 
-- 测试函数的参数名就是 fixture 名，pytest 自动创建并传进来。示例里 `agent` fixture 又依赖 `fake_llm`，形成依赖链，同一个测试里拿到的是**同一个** fake_llm 实例，所以能在测试里改它的 `side_effect`。
-- 作用域 `scope`：默认 `"function"`，每个测试都重新创建，互不污染；`"module"` / `"session"` 适合启动慢的东西（测试数据库）。
-- 需要清理时用 yield：
+**TreeMap 的区间查找**（NavigableMap）：
 
-```
-@pytest.fixture
-def db():
-    conn = connect(":memory:")   # 准备
-    yield conn                   # 交给测试用
-    conn.close()                 # 测试结束后清理，失败也会执行
-```
+- `floorKey(k)` ≤ k 的最大 key，`ceilingKey(k)` ≥ k 的最小 key，`higherKey / lowerKey` 是严格大于 / 小于。
+- `headMap(k)` 小于 k 的部分，`tailMap(k)` 大于等于 k 的部分，`subMap(a, b)` 区间。
+- 适合"积分 → 等级""时间 → 价格档位"这种按区间匹配的需求。
 
-内置 fixture 常用的有：`tmp_path`（临时目录）、`monkeypatch`（改环境变量 / 属性）、`capsys`（抓 print 输出）。
+**TreeMap 的坑**：
 
-**3. parametrize**：一组数据生成一个独立用例，id 会显示在结果里，例如 `test_parse_budget_ok[$2-2.0]`。两个 parametrize 叠加是笛卡尔积（2 × 3 = 6 个用例）。边界值、非法值都放进去，比写 6 个函数清楚。
+- 判断 key 是否相同用的是 `compareTo / compare 返回 0`，**不看 equals**。只按长度比较的 TreeSet 里，"go" 和 "ts" 会被当成同一个元素。
+- key 必须可比较（实现 Comparable 或传 Comparator），自然排序时不能放 null key。
 
-**4. Mock 的两个关键点**
-
-- **return_value / side_effect**：side_effect 可以是异常（模拟超时）、列表（每次调用返回下一个，适合模拟"第一次失败第二次成功"的重试）、函数。
-- **patch 要打在"使用的地方"**：`service.py` 里写了 `from llm import chat`，要 patch `"service.chat"` 而不是 `"llm.chat"`，因为 import 时名字已经复制到 service 模块里了。这是最常见的"mock 了但没生效"的原因。
-- 能用依赖注入就别 patch：像示例一样把 llm 作为参数传进 Agent，测试直接传 Mock，最干净。
+**LRU 缓存**：LinkedHashMap 构造时传 `accessOrder = true`，每次 get / put 都把元素移到链表尾部；再重写 `removeEldestEntry`，超出容量时删掉头部（最久没用的）。
 
 ```
-from unittest.mock import patch
-
-def test_summary():
-    with patch("yoke.service.chat", return_value="摘要") as m:   # 打在使用的模块上
-        assert summarize("长文本") == "摘要"
-        m.assert_called_once()
+class Lru<K, V> extends LinkedHashMap<K, V> {
+    private final int max;
+    Lru(int max) { super(16, 0.75f, true); this.max = max; }
+    protected boolean removeEldestEntry(Map.Entry<K, V> e) { return size() > max; }
+}
 ```
 
-**5. 常用命令**：`pytest -q`（简洁）、`pytest -k budget`（按名字筛选）、`pytest -x`（第一个失败就停）、`pytest --lf`（只跑上次失败的）、`pytest -s`（显示 print）。示例脚本为了在网页里输出稳定，用插件收集结果自己打印，平时直接跑 `uv run pytest` 即可。
+Java 21 新增了 `SequencedMap` 接口，LinkedHashMap 和 TreeMap 都能直接用 `firstEntry()`、`lastEntry()`、`reversed()`。
 
-**测异步代码**：第 4 周写的 async 函数，可以装 `pytest-asyncio` 用 `@pytest.mark.asyncio`，也可以在普通测试里 `asyncio.run(...)`，第 27 天项目日会用到。
-
-**在 YokeAgent 里**：conftest.py 放 `fake_llm`、`tmp_workspace` 等公共 fixture；Agent Loop 的停止条件、工具参数校验都用 parametrize 覆盖；真实大模型调用只在少量标记为 `@pytest.mark.integration` 的测试里跑。
-
-**面试这样答：**我用 pytest 写测试，断言直接用 assert，失败时会展示具体值。依赖通过 fixture 注入，fixture 可以互相依赖，用 yield 做清理，按需设置作用域；多组输入用 parametrize，每组是独立用例。依赖大模型的代码，我优先通过依赖注入传入 Mock，用 return_value 和 side_effect 模拟正常返回、超时和重试，必须 patch 时打在使用方的模块路径上。这样单元测试不依赖网络、结果稳定，真实模型调用单独放到集成测试里。
+**面试这样答：**HashSet 底层是 HashMap，元素存在 key 上，所以靠 equals 和 hashCode 去重，O(1) 但无序；LinkedHashMap 在哈希表之外加了一条双向链表，能保持插入顺序或访问顺序，开启访问顺序再重写 removeEldestEntry 就是 LRU 缓存；TreeMap 是红黑树，按 key 排序，O(log n)，支持 floorKey、ceilingKey 等区间查找，它用 compare 结果为 0 判断重复，不看 equals。
 
 ## 代码：一行一行敲
 
@@ -94,8 +74,8 @@ def test_summary():
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day18_pytest.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `SetMapDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -106,172 +86,130 @@ node study-days/day.js 18 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with pytest==9.2.0 python day18_pytest.py
+java SetMapDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 12 | `class Agent` |
-| 13 | `def __init__()` |
-| 16 | `def ask()` |
-| 20 | `def parse_budget()` |
-| 29 | `def fake_llm()` |
-| 36 | `def agent()` |
-| 40 | `def test_ask_strips_answer()` |
-| 45 | `def test_llm_error_bubbles()` |
-| 52 | `def test_parse_budget_ok()` |
-| 57 | `def test_parse_budget_bad()` |
-| 62 | `def test_monkeypatch_env()` |
-| 70 | `class Collector` |
-| 71 | `def pytest_runtest_logreport()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 15 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～6 行
-
-```python
-"""pytest：fixture、参数化与 mock。直接 python 运行，脚本内部调用 pytest.main。"""
-import contextlib
-import io
-import os
-import sys
-from unittest.mock import Mock
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 8 行
+#### 第 2 段 · 原文件第 3～4 行
 
-```python
-import pytest
+```java
+public class SetMapDemo {
+    record Tag(String name) {}
 ```
 
-#### 第 3 段 · 原文件第 11～14 行
+#### 第 3 段 · 原文件第 6～8 行
 
-```python
-# ---------- 被测代码 ----------
-class Agent:
-    def __init__(self, llm: Mock) -> None:
-        self.llm = llm
+```java
+    // LRU 缓存：LinkedHashMap 开启"访问顺序"，超出容量时删掉最久没用的那个
+    static class Lru<K, V> extends LinkedHashMap<K, V> {
+        private final int max;
 ```
 
-#### 第 4 段 · 原文件第 16～17 行
+#### 第 4 段 · 原文件第 10～13 行
 
-```python
-    def ask(self, question: str) -> str:
-        return self.llm.chat(question).strip()
+```java
+        Lru(int max) {
+            super(16, 0.75f, true);
+            this.max = max;
+        }
 ```
 
-#### 第 5 段 · 原文件第 20～24 行
+#### 第 5 段 · 原文件第 15～19 行
 
-```python
-def parse_budget(text: str) -> float:  # "$2" -> 2.0
-    value = float(text.removeprefix("$"))
-    if value <= 0:
-        raise ValueError("预算必须大于 0")
-    return value
+```java
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+            return size() > max;
+        }
+    }
 ```
 
-#### 第 6 段 · 原文件第 27～32 行
+#### 第 6 段 · 原文件第 21～26 行
 
-```python
-# ---------- 测试 ----------
-@pytest.fixture
-def fake_llm() -> Mock:
-    llm = Mock()  # 假的 LLM 客户端，对照 vi.fn() / jest.fn()
-    llm.chat.return_value = "  42  "
-    return llm
+```java
+    public static void main(String[] args) {
+        // 1. HashSet 去重：底层就是一个 HashMap，元素存在 key 上
+        Set<String> tags = new HashSet<>(List.of("java", "ts", "go"));
+        System.out.println(tags.add("ts") + " " + tags.add("rust") + " size=" + tags.size());
+        // 遍历顺序不确定，打印前排序
+        System.out.println(new TreeSet<>(tags));
 ```
 
-#### 第 7 段 · 原文件第 35～37 行
+#### 第 7 段 · 原文件第 28～31 行
 
-```python
-@pytest.fixture
-def agent(fake_llm: Mock) -> Agent:  # fixture 可以依赖另一个 fixture
-    return Agent(fake_llm)
+```java
+        // 2. 自定义对象去重靠 equals + hashCode；record 自动生成了这两个方法
+        Set<Tag> t2 = new HashSet<>(List.of(new Tag("a")));
+        t2.add(new Tag("a"));
+        System.out.println("record 去重后 " + t2.size() + " 个");
 ```
 
-#### 第 8 段 · 原文件第 40～42 行
+#### 第 8 段 · 原文件第 33～38 行
 
-```python
-def test_ask_strips_answer(agent: Agent, fake_llm: Mock) -> None:
-    assert agent.ask("1+1?") == "42"
-    fake_llm.chat.assert_called_once_with("1+1?")
+```java
+        // 3. TreeMap 按 key 有序（红黑树），还能做"区间查找"：积分 -> 会员等级
+        TreeMap<Integer, String> level = new TreeMap<>(Map.of(0, "普通", 1000, "银卡", 5000, "金卡", 20000, "钻石"));
+        for (int score : new int[]{300, 1000, 8888, 99999}) {
+            System.out.println(score + " 分 -> " + level.floorEntry(score).getValue());
+        }
+        System.out.println(level.firstKey() + " " + level.ceilingKey(1001) + " " + level.headMap(5000));
 ```
 
-#### 第 9 段 · 原文件第 45～48 行
+#### 第 9 段 · 原文件第 40～43 行
 
-```python
-def test_llm_error_bubbles(agent: Agent, fake_llm: Mock) -> None:
-    fake_llm.chat.side_effect = TimeoutError("上游超时")
-    with pytest.raises(TimeoutError, match="超时"):
-        agent.ask("hi")
+```java
+        // 4. TreeSet 自定义排序：先按长度，再按字母
+        TreeSet<String> words = new TreeSet<>(Comparator.comparing(String::length).thenComparing(Comparator.naturalOrder()));
+        words.addAll(List.of("spring", "go", "java", "ts", "redis"));
+        System.out.println(words + " 最短 " + words.first() + " 最长 " + words.last());
 ```
 
-#### 第 10 段 · 原文件第 51～53 行
+#### 第 10 段 · 原文件第 45～50 行
 
-```python
-@pytest.mark.parametrize(("text", "expected"), [("1.5", 1.5), ("$2", 2.0), ("10", 10.0)])
-def test_parse_budget_ok(text: str, expected: float) -> None:
-    assert parse_budget(text) == expected
+```java
+        // 5. LinkedHashMap 默认保持插入顺序
+        Map<String, Integer> linked = new LinkedHashMap<>();
+        linked.put("z", 1);
+        linked.put("a", 2);
+        linked.put("m", 3);
+        System.out.println("插入顺序 " + linked.keySet() + "，TreeMap 顺序 " + new TreeMap<>(linked).keySet());
 ```
 
-#### 第 11 段 · 原文件第 56～59 行
+#### 第 11 段 · 原文件第 52～60 行
 
-```python
-@pytest.mark.parametrize("text", ["0", "-1", "abc"])
-def test_parse_budget_bad(text: str) -> None:
-    with pytest.raises(ValueError):
-        parse_budget(text)
-```
-
-#### 第 12 段 · 原文件第 62～64 行
-
-```python
-def test_monkeypatch_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LLM_MODEL", "fake-model")  # 测试结束后自动还原
-    assert os.environ["LLM_MODEL"] == "fake-model"
-```
-
-#### 第 13 段 · 原文件第 67～68 行
-
-```python
-if __name__ == "__main__":
-    lines: list[str] = []
-```
-
-#### 第 14 段 · 原文件第 70～73 行
-
-```python
-    class Collector:  # 收集用例结果自己打印，避开 pytest 输出里的耗时
-        def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-            if report.when == "call":
-                lines.append(f"{report.outcome.upper()} {report.nodeid.split('::')[1]}")
-```
-
-#### 第 15 段 · 原文件第 75～79 行
-
-```python
-    with contextlib.redirect_stdout(io.StringIO()):
-        code = pytest.main([__file__, "-q", "-p", "no:cacheprovider"], plugins=[Collector()])
-    print("\n".join(lines))
-    print(f"共 {len(lines)} 个用例，退出码 {int(code)}")
-    sys.exit(int(code))
+```java
+        // 6. LRU：容量 2，先访问 a，再放 c，被淘汰的是最久没用的 b
+        Lru<String, Integer> lru = new Lru<>(2);
+        lru.put("a", 1);
+        lru.put("b", 2);
+        lru.get("a");
+        lru.put("c", 3);
+        System.out.println("LRU 剩下 " + lru.keySet());
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-PASSED test_ask_strips_answer
-PASSED test_llm_error_bubbles
-PASSED test_parse_budget_ok[1.5-1.5]
-PASSED test_parse_budget_ok[$2-2.0]
-PASSED test_parse_budget_ok[10-10.0]
-PASSED test_parse_budget_bad[0]
-PASSED test_parse_budget_bad[-1]
-PASSED test_parse_budget_bad[abc]
-PASSED test_monkeypatch_env
-共 9 个用例，退出码 0
+false true size=4
+[go, java, rust, ts]
+record 去重后 1 个
+300 分 -> 普通
+1000 分 -> 银卡
+8888 分 -> 金卡
+99999 分 -> 钻石
+0 5000 {0=普通, 1000=银卡}
+[go, ts, java, redis, spring] 最短 go 最长 spring
+插入顺序 [z, a, m]，TreeMap 顺序 [a, m, z]
+LRU 剩下 [a, c]
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -279,90 +217,98 @@ PASSED test_monkeypatch_env
 ### 1. 看代码，猜输出
 
 ```python
-@pytest.mark.parametrize("a", [1, 2])
-@pytest.mark.parametrize("b", ["x", "y", "z"])
-def test_x(a, b): pass
-
-# 一共生成几个用例？
+Set<String> s = new TreeSet<>(Comparator.comparing(String::length));
+s.addAll(List.of("go", "ts", "java"));
+System.out.println(s);
 ```
 
-- A. 2
-- B. 5
-- C. 6
+- A. [go, ts, java]
+- B. [go, java]
+- C. [java, go, ts]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。叠加的 parametrize 是笛卡尔积，2 × 3 = 6，实际运行结果 6 passed。
+**正确答案：B**。TreeSet 用 compare 返回 0 判断重复。"ts" 和 "go" 长度相同，被当成重复元素丢掉了。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-from unittest.mock import Mock
-llm = Mock()
-llm.chat.return_value = "ok"
-print(llm.chat("a", "b"), llm.chat.call_count)
+Map<String, Integer> m = new LinkedHashMap<>();
+m.put("b", 1); m.put("a", 2); m.put("b", 3);
+System.out.println(m);
 ```
 
-- A. ok 1
-- B. ok 2
-- C. TypeError：参数个数不对
+- A. {a=2, b=3}
+- B. {b=3, a=2}
+- C. {b=1, a=2, b=3}
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。Mock 接受任意参数，调用一次 call_count 为 1。想限制参数签名要用 create_autospec。
+**正确答案：B**。插入顺序模式下，覆盖已有 key 不会改变它的位置。
 
 </details>
 
 ### 3. 看代码，猜输出
 
 ```python
-# service.py
-from llm import chat
-def summarize(t): return chat(t)
-
-# 测试里想 mock chat，patch 哪个路径？
+TreeMap<Integer, String> t = new TreeMap<>(Map.of(10, "a", 20, "b"));
+System.out.println(t.floorKey(15) + " " + t.ceilingKey(15));
 ```
 
-- A. patch("llm.chat")
-- B. patch("service.chat")
-- C. 两个都行
+- A. 10 20
+- B. 20 10
+- C. null null
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。from import 把 chat 复制到了 service 模块的命名空间，要 patch 使用它的地方。
+**正确答案：A**。floorKey 取 ≤ 15 的最大 key 是 10；ceilingKey 取 ≥ 15 的最小 key 是 20。
+
+</details>
+
+### 4. 先作答
+
+HashSet 的 add(e) 底层做了什么？
+
+- A. map.put(e, PRESENT)，根据返回值是否为 null 决定 true / false
+- B. 遍历所有元素逐个 equals
+- C. 先排序再二分查找
+
+<details><summary>答案与解析</summary>
+
+**正确答案：A**。HashSet 就是包了一层的 HashMap，元素是 key，value 是固定的占位对象。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. fixture 是什么？怎么做清理？</summary>
+<details><summary>1. HashSet 怎么去重？</summary>
 
-按参数名自动注入的测试依赖，可以互相依赖；用 yield 分隔准备和清理，清理在测试失败时也会执行。
-
-</details>
-
-<details><summary>2. mock 了但没生效，最常见的原因？</summary>
-
-patch 的路径打在了定义处而不是使用处；from x import f 之后要 patch "使用方模块.f"。
+底层是 HashMap，元素作为 key，靠 hashCode 定位、equals 判断相等。自定义对象要同时重写 equals 和 hashCode。
 
 </details>
 
-<details><summary>3. 怎么测依赖大模型的代码？</summary>
+<details><summary>2. HashMap、LinkedHashMap、TreeMap 怎么选？</summary>
 
-依赖注入传 Mock，用 return_value / side_effect 模拟正常、超时、重试；真实调用放到单独标记的集成测试。
+不关心顺序用 HashMap；要插入顺序或做 LRU 用 LinkedHashMap；要按 key 排序或区间查找用 TreeMap，代价是 O(log n)。
+
+</details>
+
+<details><summary>3. 怎么用 LinkedHashMap 实现 LRU？</summary>
+
+构造时 accessOrder 传 true，重写 removeEldestEntry，size 超过容量时返回 true，自动删掉最久未访问的元素。
 
 </details>
 
 ## 动手任务
 
-写 `test_day18.py` 测试第 17 天的 `ChatRequest`（或任意一个你写过的函数）：① 一个 fixture 返回合法的基础 dict；② 用 parametrize 覆盖 3 个合法、3 个非法输入，非法的断言 `errors()[0]["loc"]`；③ 写一个 `ask(llm, q)` 函数，用 Mock 的 `side_effect = [TimeoutError(), "ok"]` 测"失败一次后重试成功"。运行 `uv run --with pytest==9.2.0 --with pydantic==2.14.4 pytest -q`，交付全部通过的输出。
+写 `Rank.java`：用 `TreeMap` 存"最低分 → 段位"（0 青铜、1200 白银、1600 黄金、2000 钻石），实现 `static String rankOf(int score)`，负分返回"无效"。再用今天示例里的 LRU 写一个容量为 3 的"最近浏览商品"，依次浏览 A B C A D，打印最终剩下哪些（先自己预测）。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 pytest 的 fixture、parametrize 和 mock。我会贴一个依赖大模型客户端的函数和我写的测试，请你按大厂标准评审：有没有漏掉的边界用例、mock 打的位置对不对、测试之间会不会互相污染、断言是否太脆弱。只指出问题并提问引导我，不要直接写出测试代码。
+请你出一道 LRU 缓存的手写题，要求 get 和 put 都是 O(1)。我会先用 LinkedHashMap 写一版，再尝试用 HashMap + 双向链表手写一版。每版写完你只帮我找 bug 和边界问题（容量为 1、重复 put 同一个 key），不要直接给参考答案。
 ```
 
 ## 完成标准（今天算学会的证据）

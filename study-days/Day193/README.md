@@ -1,21 +1,21 @@
-# Day 193 · 优先级、取消与超时传播
+# Day 193 · 闭包与装饰器
 
-> 第 28 周 · 并发与调度 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-06-24（周四） ｜ 类型：课程日
+> 第 28 周 · Python 进阶语法 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-01（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用优先级队列区分在线和批量任务，让取消信号从 Run 一直传到正在执行的工具，并用"截止时间"而不是"每步超时"控制整个 Run 的时长
+**今天学完你要能做到**：理解闭包和延迟绑定，能手写普通装饰器、带参数的装饰器和注册型装饰器，说清多个装饰器的执行顺序
 
-**为什么值得学**：用户点"停止"后 Agent 还在后台跑代码、发请求，是很常见的线上事故；M28 验收要求"取消任务后正在执行的工具也会收到取消"
+**为什么值得学**：FastAPI 的 @app.get、Agent 框架的 @tool、重试和限流都是装饰器；"手写一个带参数的重试装饰器"是 Python 面试的经典手写题
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. asyncio 的取消是怎么传播的？
-2. 为什么用截止时间而不是每步超时？
-3. 跨进程怎么取消一个正在跑的 Run？
+1. 装饰器的本质是什么？什么时候执行？
+2. 为什么要用 functools.wraps？
+3. 多个装饰器的执行顺序？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,41 +23,90 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 优先级队列 | 出队时先取优先级最高的，同优先级再按先来后到 |
-| 老化 Aging | 等得越久优先级越高，防止低优先级任务永远轮不到 |
-| 取消传播 | 取消一个 Run 时，它正在 await 的每一层（步骤、工具、子进程）都收到取消 |
-| 协作式取消 | 取消不是强行杀死，而是在下一个 await 处抛出 CancelledError，由代码自己清理后退出 |
-| 截止时间 Deadline | 一个绝对时间点，整个 Run 里所有步骤共享，下游只能用剩下的时间 |
+| 闭包 closure | 内层函数记住了外层函数的变量，外层函数返回后还能用，和 JS 完全一样 |
+| 延迟绑定 late binding | 闭包记住的是**变量**，调用时才去读它当时的值，不是创建时的值 |
+| 装饰器 decorator | 接收一个函数、返回一个新函数的函数；@deco 是语法糖 |
+| 高阶函数 | 参数或返回值是函数的函数，装饰器就是高阶函数 |
+| functools.wraps | 把原函数的名字、文档复制到包装函数上，避免"改头换面" |
+| 注册型装饰器 | 不包装函数，只是把函数登记到某个表里再原样返回，如 @app.get、@tool |
+| lru_cache | 标准库自带的缓存装饰器，相同参数直接返回上次结果 |
 
-**结论**：三件事。**优先级**：用户在线等的对话排在批量任务前面，用 `(优先级, 序号, 任务)` 入队。**取消**：asyncio 的取消会沿着 await 链一层层往下传，工具在 `except CancelledError` 里清理后**必须重新抛出**，吞掉它就会出现"Run 已取消，工具还说成功了"。**超时**：用整个 Run 共享的截止时间（`asyncio.timeout_at`），每进入一步先算剩余预算再传给下游，而不是每步各给 30 秒。
+**结论**：`@deco` 放在函数上面，等价于定义完之后执行 `fn = deco(fn)`。装饰器就是前端熟悉的**高阶函数 / React HOC**，只是 Python 给了一个专门的语法，而且**在定义函数时（通常是 import 时）就执行**。
 
-**1. 优先级队列**
+#### 1. 闭包和延迟绑定
 
-- 元组第二位放递增的 `seq`：同优先级按提交顺序出队；而且元组比较到第二位就分出大小，不会去比较任务对象本身（任务是 dict 时直接比较会 `TypeError`）。今天代码的出队顺序：用户在线对话 → 定时报表 → 批量摘要-1 → 批量摘要-2。
-- 只靠优先级会饿死低优先级任务，两种解法：**老化**（每等 N 秒优先级提升一级）；或者更常用的**分池**：在线任务和批量任务用不同的 Worker 池，批量池满了也不影响在线。
+- 闭包和 JS 一样：`make_counter()` 返回的 `inc` 记住了 count，改它要写 `nonlocal count`（第 186 天）。
+- **延迟绑定坑**：`[lambda: i for i in range(3)]` 三个函数调用结果都是 2。因为它们记住的是同一个变量 i，调用时循环早已结束，i 停在 2。
+- JS 里 `for (var i ...)` 有同样的问题，`let` 每轮新建绑定所以没问题。**Python 没有 let**，修法是用默认参数在创建时"拍快照"：`lambda i=i: i`，或者用 `functools.partial`。
+- 这个坑在 Agent 代码里很常见：循环里给每个工具生成回调函数，结果所有回调都指向最后一个工具。
 
-**2. 取消怎么一路传下去**
+#### 2. 装饰器的三种写法
 
-- `task.cancel()` 不会立即停止，而是让任务在**当前挂起的那个 await** 处抛出 `CancelledError`。异常沿调用栈往上走，经过的每一层都有机会在 `except / finally` 里清理。
-- 工具里如果起了子进程（跑代码、跑测试），收到取消时要 `proc.kill()` 并 `await proc.wait()`，否则子进程会变成孤儿继续跑。
-- 清理完**一定要 raise**。代码第 4 段是错误示范：工具吞掉了取消并返回"假装没事"，结果 Run 正常返回，上层完全不知道发生过取消。
-- 取消后写状态（把 Run 改成 cancelled）这种收尾动作，可以用 `asyncio.shield` 保护，避免收尾本身又被取消打断。
-- **跨进程取消**：API 和 Worker 不在一个进程里。API 把 `cancel_requested=true` 写进数据库并发一条通知（Redis Pub/Sub 或 PG 的 LISTEN/NOTIFY）；Worker 收到后对本地的 Task 调 `cancel()`；即使通知丢了，Worker 心跳续约时也会读到这个标记（M27 的心跳顺便承担这个职责）。
+```
+# ① 最基本的包装型：在调用前后加逻辑
+def log_call(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        print("调用", fn.__name__)
+        return fn(*args, **kwargs)
+    return wrapper
 
-**3. 截止时间而不是每步超时**
+# ② 带参数：多一层，先接参数，返回真正的装饰器
+def retry(times):
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            ...  # 失败就重试 times 次
+        return wrapper
+    return decorator
 
-| 做法 | 问题 |
+@retry(times=3)        # 先执行 retry(3) 得到 decorator，再 decorator(fn)
+def web_search(q): ...
+
+# ③ 注册型：不包装，只登记
+TOOLS = {}
+def tool(fn):
+    TOOLS[fn.__name__] = fn
+    return fn
+```
+
+- wrapper 用 `*args, **kwargs` 接收并原样透传，这样能装饰任何签名的函数（第 186 天学的就用在这里）。
+- **一定加 `@functools.wraps(fn)`**：不加的话被装饰后的函数 `__name__` 变成 "wrapper"、docstring 丢失。注册表按名字登记、日志打印函数名、FastAPI 根据签名生成文档都会出错。
+- 带参数和不带参数的区别只看 `@` 后面：`@retry(times=3)` 有括号，说明 retry 是"返回装饰器的函数"。
+
+#### 3. 多个装饰器的顺序（必考）
+
+```
+@tool          # 第 3 个装饰，拿到的是已经包了两层的函数
+@log_call      # 第 2 个装饰
+@retry(3)      # 第 1 个装饰，离函数最近
+def web_search(q): ...
+# 等价于：web_search = tool(log_call(retry(3)(web_search)))
+```
+
+**装饰时从下往上，调用时从外往里**。像洋葱：retry 在最里层，log 在外面，所以日志只打一次，重试在日志里面发生；如果把 log_call 放到 retry 下面，每次重试都会打一条日志。
+
+#### 4. 装饰器什么时候执行
+
+- 装饰器在 **def 语句执行时**运行，也就是模块被 import 时，而不是函数被调用时。
+- 所以注册型装饰器有个隐含前提：**定义工具的模块必须被 import 过**，工具才会出现在注册表里。这就是为什么 YokeAgent 要在 `tools/__init__.py` 里统一 import 所有工具模块。FastAPI 的路由也是同理。
+
+#### 5. 和前端对照，以及常见内置装饰器
+
+| Python | 前端 |
 | --- | --- |
-| 每步各自 `timeout(30)` | 10 步就可能跑 300 秒，用户设的"最多 1 分钟"根本控制不住 |
-| 整个 Run 一个 `timeout_at(deadline)` | 所有步骤共享同一个截止时间，到点不管在哪一步都停下 |
+| 函数装饰器 | 高阶函数 `withRetry(fn)`、React HOC `withAuth(Page)` |
+| 装饰类、方法 | TS / ES 装饰器（只能用在 class 和成员上，Python 能用在任何函数上） |
+| `@functools.lru_cache` | `useMemo` / lodash.memoize |
+| `@app.get("/runs")` | Express 的 `app.get("/runs", handler)` |
 
-代码第 3 段：Run 只给 5 秒，search 用了 2 秒，进入 run_code 时剩余预算 3.0 秒，到 t=8 时 run_code 收到取消，抛出 `TimeoutError`，Run 记为 failed(timeout)。剩余预算还要**传给下游**：调模型时设成 httpx 的超时，调其他服务时放进请求头（gRPC 的 deadline 就是这么传的），下游发现预算不够可以直接拒绝，不做无用功。
+本周已经见过的内置装饰器：`@property`、`@classmethod`、`@dataclass`、`@total_ordering`，明天还有 `@contextmanager`。给装饰器写精确的类型注解要用 `ParamSpec`，第 29 周学泛型时补上。
 
-**4. 前端类比**：完全对应 **AbortController**。一个 `signal` 传给 fetch、传给子组件，用户离开页面时 `abort()`，所有在途请求一起取消；`AbortSignal.timeout(5000)` 就是截止时间；`AbortSignal.any([a, b])` 把"用户取消"和"超时"合成一个信号。React 里在 `useEffect` 清理函数里调用 `abort()`，就是"取消后要清理"。区别是 Python 的取消是自动沿 await 链传播的，JS 要手动把 signal 一层层传下去。
+#### 在 YokeAgent 里用在哪
 
-**在 YokeAgent 里**：Run 创建时根据租户配置和用户选择算出 `deadline`；Runtime 在 `timeout_at(deadline)` 里执行整个 Agent Loop；每次调模型和工具都传入剩余预算；停止按钮走"写 cancel_requested + 通知 Worker"的路径；工具基类统一处理 `CancelledError`：杀子进程、删临时文件、重新抛出。
+`@tool` 把函数注册进工具表，并从函数名、docstring、类型注解生成给模型看的工具描述；`@retry` 包住调用外部 API 的工具，只对网络类错误重试；后面还会有 `@trace` 记录每次工具调用的参数和耗时。
 
-**面试这样答：**优先级用 (优先级, 序号, 任务) 入队，序号保证同级先来先得，并用老化或分池防止低优先级饿死，在线和批量任务我分成两个 Worker 池。取消方面，asyncio 的取消会在当前 await 处抛 CancelledError 并沿调用链传播，工具要在 except 里杀掉子进程、清理文件后重新抛出，吞掉取消会让上层误以为成功；跨进程时 API 写取消标记并发通知，Worker 收到后取消本地任务，心跳时也会兜底检查。超时用整个 Run 共享的截止时间，每一步拿剩余预算，并把预算传给下游。
+**面试这样答：**装饰器是接收函数返回新函数的高阶函数，@deco 等价于 fn = deco(fn)，在函数定义时执行。包装函数用 *args、**kwargs 透传参数，并用 functools.wraps 保留原函数的元信息。带参数的装饰器多一层，先接收参数再返回装饰器。多个装饰器从下往上装饰、从外往里执行。闭包记住的是变量而不是值，循环里创建闭包要用默认参数绑定当前值。
 
 ## 代码：一行一行敲
 
@@ -67,7 +116,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day193_priority_cancel.py` | **你的练习文件**，从空行开始自己敲 |
+| `day11_decorator.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -78,234 +127,276 @@ node study-days/day.js 193 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day193_priority_cancel.py
+python day11_decorator.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 6 | `class FakeTimeLoop` |
-| 8 | `def __init__()` |
-| 11 | `def select()` |
-| 16 | `def time()` |
-| 19 | `def t()` |
-| 23 | `def tool()` |
-| 34 | `def agent_run()` |
-| 42 | `def main()` |
+| 6 | `# 1.` |
+| 11 | `# 2.` |
+| 15 | `def tool()` |
+| 20 | `# 3.` |
+| 21 | `def retry()` |
+| 22 | `def decorator()` |
+| 24 | `def wrapper()` |
+| 37 | `def log_call()` |
+| 39 | `def wrapper()` |
+| 52 | `def web_search()` |
+| 65 | `def always_fail()` |
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
+### 分段参考（共 14 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～4 行
 
 ```python
-# 优先级队列 + 取消传播 + 截止时间传播：取消 Run 时正在跑的工具也要收到，子调用只能用剩余时间
-import asyncio
-import selectors
+# 第 11 天：闭包与装饰器
+import functools
+from collections.abc import Callable
+from typing import Any
 ```
 
-#### 第 2 段 · 原文件第 6～16 行
+#### 第 2 段 · 原文件第 6～9 行
 
 ```python
-class FakeTimeLoop(asyncio.SelectorEventLoop):
-    """假时钟：没事可做时直接把时间拨到下一个定时器，顺序完全确定"""
-    def __init__(self) -> None:
-        self.now, sel = 0.0, selectors.DefaultSelector()
-        real = sel.select
-        def select(timeout=None):
-            self.now += timeout or 0
-            return real(0)
-        sel.select = select
-        super().__init__(sel)
-    def time(self) -> float: return self.now
+# 1. 闭包的经典坑：循环里的 lambda 记住的是变量，不是当时的值
+late = [lambda: i for i in range(3)]
+bound = [lambda i=i: i for i in range(3)]  # 用默认参数把当时的值"拍个快照"
+print([f() for f in late], [f() for f in bound])
 ```
 
-#### 第 3 段 · 原文件第 19～20 行
+#### 第 3 段 · 原文件第 11～12 行
 
 ```python
-def t() -> str:
-    return f"t={asyncio.get_running_loop().time():.1f}"
+# 2. 装饰器 = 接收函数、返回新函数的高阶函数；@tool 等价于 fn = tool(fn)
+TOOLS: dict[str, Callable[..., Any]] = {}
 ```
 
-#### 第 4 段 · 原文件第 23～31 行
+#### 第 4 段 · 原文件第 15～17 行
 
 ```python
-async def tool(name: str, cost: float, swallow: bool = False) -> str:
-    try:
-        await asyncio.sleep(cost)
-        return f"{name} ok"
-    except asyncio.CancelledError:
-        print(f"  {t()} {name} 收到取消，删除临时文件、关闭子进程")
-        if swallow:
-            return f"{name} 假装没事"          # 错误示范：吞掉取消，上层以为任务还在正常跑
-        raise                                   # 正确：清理完继续往上抛
+def tool(fn: Callable[..., Any]) -> Callable[..., Any]:
+    TOOLS[fn.__name__] = fn  # 注册后原样返回，不包装
+    return fn
 ```
 
-#### 第 5 段 · 原文件第 34～39 行
+#### 第 5 段 · 原文件第 20～30 行
 
 ```python
-async def agent_run(deadline: float, swallow: bool = False) -> str:
-    async with asyncio.timeout_at(deadline):    # 整个 Run 的截止时间，里面的每一步共享
-        await tool("search", 2)
-        left = deadline - asyncio.get_running_loop().time()
-        print(f"  {t()} 进入 run_code，剩余预算 {left:.1f}s（传给下游当超时）")
-        return await tool("run_code", 4, swallow)
+# 3. 带参数的装饰器 = 三层：参数 -> 装饰器 -> 包装函数
+def retry(times: int) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)  # 保留原函数的 __name__ / __doc__
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            for attempt in range(1, times + 1):
+                try:
+                    return fn(*args, **kwargs)
+                except ConnectionError as e:
+                    print(f"  第 {attempt} 次失败：{e}")
+            raise RuntimeError(f"{fn.__name__} 重试 {times} 次仍失败")
 ```
 
-#### 第 6 段 · 原文件第 42～47 行
+#### 第 6 段 · 原文件第 32 行
 
 ```python
-async def main() -> None:
-    # 1. 优先级：数字越小越先出队；同优先级按提交顺序（seq）
-    q: asyncio.PriorityQueue[tuple[int, int, str]] = asyncio.PriorityQueue()
-    for seq, (prio, name) in enumerate([(5, "批量摘要-1"), (5, "批量摘要-2"), (1, "用户在线对话"), (3, "定时报表")]):
-        q.put_nowait((prio, seq, name))
-    print("出队顺序:", [q.get_nowait()[2] for _ in range(q.qsize())])
+        return wrapper
 ```
 
-#### 第 7 段 · 原文件第 49～56 行
+#### 第 7 段 · 原文件第 34 行
 
 ```python
-    loop = asyncio.get_running_loop()
-    print("2. 用户点了停止（t=3 取消）：")
-    run = asyncio.create_task(agent_run(deadline=100))
-    loop.call_at(3, run.cancel)
-    try:
-        await run
-    except asyncio.CancelledError:
-        print(f"  {t()} Run 状态 -> cancelled")
+    return decorator
 ```
 
-#### 第 8 段 · 原文件第 58～62 行
+#### 第 8 段 · 原文件第 37～41 行
 
 ```python
-    print("3. 截止时间 t=8（Run 从 t=3 开始，只给 5 秒）：")
-    try:
-        await agent_run(deadline=loop.time() + 5)
-    except TimeoutError:
-        print(f"  {t()} 超时，Run 状态 -> failed(timeout)，没有等到 run_code 的 4 秒跑完")
+def log_call(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        print(f"→ 调用 {fn.__name__}，参数 {args}")
+        return fn(*args, **kwargs)
 ```
 
-#### 第 9 段 · 原文件第 64～68 行
+#### 第 9 段 · 原文件第 43 行
 
 ```python
-    print("4. 工具吞掉取消：")
-    run = asyncio.create_task(agent_run(deadline=100, swallow=True))
-    loop.call_at(loop.time() + 3, run.cancel)
-    result = await run
-    print(f"  {t()} 本该被取消的 Run 正常返回了：{result!r}")
+    return wrapper
 ```
 
-#### 第 10 段 · 原文件第 71 行
+#### 第 10 段 · 原文件第 46 行
 
 ```python
-asyncio.run(main(), loop_factory=FakeTimeLoop)
+calls = {"n": 0}  # 用来模拟"前两次网络失败，第三次成功"
+```
+
+#### 第 11 段 · 原文件第 49～57 行
+
+```python
+@tool  # 最外层：最后装饰，拿到的是已经包了 retry 和 log 的函数
+@log_call
+@retry(times=3)  # 最里层：最先装饰
+def web_search(query: str) -> str:
+    """搜索网页"""
+    calls["n"] += 1
+    if calls["n"] < 3:
+        raise ConnectionError("网络抖动")
+    return f"关于 {query} 的 5 条结果"
+```
+
+#### 第 12 段 · 原文件第 60～61 行
+
+```python
+print(web_search("uv 是什么"))
+print(list(TOOLS), web_search.__name__, web_search.__doc__)
+```
+
+#### 第 13 段 · 原文件第 64～66 行
+
+```python
+@retry(times=2)
+def always_fail() -> None:
+    raise ConnectionError("服务挂了")
+```
+
+#### 第 14 段 · 原文件第 69～72 行
+
+```python
+try:
+    always_fail()
+except RuntimeError as e:
+    print("RuntimeError:", e)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-出队顺序: ['用户在线对话', '定时报表', '批量摘要-1', '批量摘要-2']
-2. 用户点了停止（t=3 取消）：
-  t=2.0 进入 run_code，剩余预算 98.0s（传给下游当超时）
-  t=3.0 run_code 收到取消，删除临时文件、关闭子进程
-  t=3.0 Run 状态 -> cancelled
-3. 截止时间 t=8（Run 从 t=3 开始，只给 5 秒）：
-  t=5.0 进入 run_code，剩余预算 3.0s（传给下游当超时）
-  t=8.0 run_code 收到取消，删除临时文件、关闭子进程
-  t=8.0 超时，Run 状态 -> failed(timeout)，没有等到 run_code 的 4 秒跑完
-4. 工具吞掉取消：
-  t=10.0 进入 run_code，剩余预算 90.0s（传给下游当超时）
-  t=11.0 run_code 收到取消，删除临时文件、关闭子进程
-  t=11.0 本该被取消的 Run 正常返回了：'run_code 假装没事'
+[2, 2, 2] [0, 1, 2]
+→ 调用 web_search，参数 ('uv 是什么',)
+  第 1 次失败：网络抖动
+  第 2 次失败：网络抖动
+关于 uv 是什么 的 5 条结果
+['web_search'] web_search 搜索网页
+  第 1 次失败：服务挂了
+  第 2 次失败：服务挂了
+RuntimeError: always_fail 重试 2 次仍失败
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，优先级队列的出队顺序？
+```python
+fs = [lambda: i for i in range(3)]
+print([f() for f in fs])
+```
 
-- A. ['批量摘要-1', '批量摘要-2', '用户在线对话', '定时报表']
-- B. ['用户在线对话', '定时报表', '批量摘要-1', '批量摘要-2']
-- C. ['用户在线对话', '定时报表', '批量摘要-2', '批量摘要-1']
+- A. [0, 1, 2]
+- B. [2, 2, 2]
+- C. [3, 3, 3]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。数字越小越先出：1 → 3 → 5；两个优先级 5 的按 seq 先后，批量摘要-1 在前。
+**正确答案：B**。三个 lambda 记住的是同一个变量 i，调用时 i 已经是 2。用 lambda i=i: i 修复。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 第 3 段：deadline = t=3 + 5，search 用了 2 秒，进入 run_code 时剩余预算？
+```python
+def deco(fn):
+    print("装饰", fn.__name__)
+    return fn
 
-- A. 5.0s
-- B. 3.0s
-- C. 4.0s
+@deco
+def a():
+    print("运行 a")
+
+print("开始")
+a()
+```
+
+- A. 开始 / 装饰 a / 运行 a
+- B. 装饰 a / 开始 / 运行 a
+- C. 开始 / 运行 a
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。search 在 t=5 结束，截止时间是 t=8，剩 3.0 秒；run_code 需要 4 秒，所以在 t=8 被取消并抛 TimeoutError。
+**正确答案：B**。装饰器在 def 执行时就运行，比"开始"更早。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-# 第 4 段：工具吞掉了 CancelledError 并 return，结果？
+```python
+def tag(name):
+    def deco(fn):
+        def w():
+            return f"<{name}>{fn()}</{name}>"
+        return w
+    return deco
 
-- A. Run 被正确标记为 cancelled
-- B. Run 正常返回 'run_code 假装没事'，上层不知道发生过取消
-- C. 程序崩溃
+@tag("b")
+@tag("i")
+def hi():
+    return "hi"
+
+print(hi())
+```
+
+- A. &lt;i&gt;&lt;b&gt;hi&lt;/b&gt;&lt;/i&gt;
+- B. &lt;b&gt;&lt;i&gt;hi&lt;/i&gt;&lt;/b&gt;
+- C. &lt;b&gt;hi&lt;/b&gt;
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。吞掉取消等于把取消信号截断了，清理之后必须重新 raise。
+**正确答案：B**。从下往上装饰：先包 i，再在外面包 b；调用时从外往里。
 
 </details>
 
 ### 4. 先作答
 
-用户设"整个任务最多 60 秒"，下面哪种做法能真正保证？
+接上题，print(hi.__name__) 输出？
 
-- A. 每个步骤 timeout(60)
-- B. 整个 Run 用 timeout_at(开始时间 + 60)，每步传入剩余预算
-- C. 每个步骤 timeout(6)
+- A. hi
+- B. w
+- C. deco
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。每步超时会累加；共享截止时间才能控制总时长，每步固定 6 秒又会误杀本来能完成的慢步骤。
+**正确答案：B**。没用 functools.wraps，被装饰后的函数就是内部的 w。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. asyncio 的取消是怎么传播的？</summary>
+<details><summary>1. 装饰器的本质是什么？什么时候执行？</summary>
 
-task.cancel() 让任务在当前 await 处抛 CancelledError，沿调用链向上传，每层可在 except / finally 清理；清理后必须重新抛出。
-
-</details>
-
-<details><summary>2. 为什么用截止时间而不是每步超时？</summary>
-
-每步超时会累加，控制不住总时长；整个 Run 共享一个 deadline，每步拿剩余预算并传给下游，到点就停。
+接收函数返回新函数的高阶函数，@deco 等价于 fn = deco(fn)；在 def 执行时（通常是 import 时）运行。
 
 </details>
 
-<details><summary>3. 跨进程怎么取消一个正在跑的 Run？</summary>
+<details><summary>2. 为什么要用 functools.wraps？</summary>
 
-API 写 cancel_requested 并发通知，Worker 收到后取消本地 Task；通知丢了心跳时也会读到标记兜底。
+保留原函数的 __name__、__doc__、签名等元信息，否则注册表、日志、文档生成都会拿到 wrapper。
+
+</details>
+
+<details><summary>3. 多个装饰器的执行顺序？</summary>
+
+装饰时从下往上（离函数最近的先装饰），调用时从外往里，像洋葱。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 把 `tool("run_code")` 改成真正起一个子进程：`asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(30)")`，在 `except CancelledError` 里 `proc.kill()` 并 `await proc.wait()`，打印子进程的 `returncode`（注意：真实子进程不能用假时钟，这一步用真实事件循环，只打印 returncode 是否为负数，不打印时间）；② 给 Run 的收尾动作"写 cancelled 状态"加 `asyncio.shield`。交付：代码 + 输出。
+写 `tool_decorators.py`：① 写注册型装饰器 `@tool`，把函数登记到 `TOOLS`，同时记录它的 docstring 作为描述；② 写带参数的 `@timeout_budget(max_calls: int)`，同一个函数调用超过 max_calls 次就抛异常（用闭包计数）；③ 写 `@log_call` 打印函数名和参数；④ 三个叠在一个工具上，调换 log_call 和 timeout_budget 的顺序，观察输出差别，并在注释里解释。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了优先级队列、取消传播和截止时间，写了用户点停止、Run 超时、工具吞掉取消三个场景（粘贴代码和输出）。请你扮演 Agent Runtime 的面试官问我：CancelledError 是怎么传播的、为什么不能吞、子进程怎么清理、跨进程怎么取消、为什么用 deadline 而不是每步 timeout、低优先级任务会不会饿死。每次一个问题，听完回答再追问，不要直接告诉我答案。
+我今天学了 Python 闭包和装饰器。请你像面试官一样让我现场手写一个带参数的重试装饰器 retry(times, exceptions)：只对指定异常重试，最终失败时抛出最后一次的异常，并保留原函数元信息。我贴出代码后，你逐条指出问题（有没有 wraps、异常有没有被吞、参数透传是否完整），只给提示不给答案。然后追问"多个装饰器的执行顺序"和"装饰器在什么时候执行"。
 ```
 
 ## 完成标准（今天算学会的证据）

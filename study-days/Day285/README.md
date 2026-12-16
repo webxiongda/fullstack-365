@@ -1,20 +1,21 @@
-# Day 285 · 前端工程化与 Monorepo
+# Day 285 · 计数系统：点赞、评论、浏览量
 
-> 第 41 周 · 前端深度复盘 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-24（周五） ｜ 类型：课程日
+> 第 41 周 · 系统设计（上） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-10-01（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能讲清前端 Monorepo 的三件核心事（依赖管理、任务编排、边界治理）：pnpm workspace 和严格 node_modules、按依赖图拓扑排序并行构建、受影响范围和内容哈希缓存，并用模拟代码演示 Turborepo 的工作原理
+**今天学完你要能做到**：能设计点赞、评论数、浏览量的计数系统，讲清去重、热点 key 分片、写合并和最终一致
 
-**为什么值得学**：资深前端面试常问"你们的工程化怎么做、Monorepo 怎么管"；YokeAgent 的控制台、文档站、共享 UI 和 SSE 客户端放在一个仓库里，CI 只构建受影响的包
+**为什么值得学**：计数无处不在，面试常问"热门帖子每秒十万点赞怎么扛""Redis 和数据库计数不一致怎么办"
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. Monorepo 工具链要解决哪三件事？
-2. Turborepo 的缓存键由什么组成？
+1. 点赞计数怎么保证一人一次？
+2. 热点计数 key 怎么处理？
+3. 浏览量为什么可以本地聚合？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,60 +23,57 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| pnpm workspace | 一个仓库多个包，用 pnpm-workspace.yaml 声明包的位置，包之间用 `workspace:*` 互相引用 |
-| 幽灵依赖 | 没写在自己 package.json 里却能 import 到的包（被别的包带进来、提升到根目录的），换个环境就挂 |
-| 任务图 | "build 之前要先 build 依赖包"这样的关系画成的有向无环图，按拓扑顺序执行 |
-| 受影响范围 affected | 改了某个包，所有直接、间接依赖它的包 |
-| 内容哈希缓存 | 把任务的输入（源码、依赖的哈希、环境变量）算成哈希，命中就直接复用上次的产物和日志 |
-| catalog | pnpm 的统一版本表，所有包写 `catalog:`，版本只在一处维护 |
+| 行锁 | MySQL 改某一行时锁住这一行，别人要改同一行得排队 |
+| HMGET | 一次读取一个 Redis Hash 里的多个字段，少走几次网络 |
+| pipeline | 把多条 Redis 命令打包一次发出去，像前端把多个请求合并成 batch |
+| listpack | Redis 小 Hash 的紧凑存储格式，字段少时比普通哈希表省内存 |
+| Lua 脚本（Redis） | 把几条命令写成一段脚本交给 Redis 一次执行，中间不会插进别的命令 |
 
-**结论**：Monorepo 的价值是**改一处、所有用到的地方一起验证**，代价是仓库越大构建越慢、边界越容易乱。所以工具链要解决三件事：依赖装得快且严格（pnpm），任务只跑该跑的且能复用（Turborepo / Nx 的任务图、affected、缓存），包之间的依赖方向受约束（lint 规则、循环依赖检测）。
+**结论**：计数不用 `COUNT(*)` 现查，而是**单独存一份计数**放 Redis。点赞要精确，先**去重**再计数；浏览量允许误差，**本地聚合后批量写**；热点帖子把一个 key **拆成多个分片**，读时合并。
 
-#### 1. 依赖管理：为什么是 pnpm
+**① 需求澄清**：功能：点赞 / 取消点赞（一人一次）、评论数、浏览量；帖子列表一次展示 20 条帖子的三种计数；"我是否点过赞"。非功能：点赞数要准；浏览量晚几秒、差一点没关系；列表页读延迟要低。
 
-- 所有版本的包只在全局内容寻址存储里存一份，项目里是硬链接，装得快、省磁盘。
-- node_modules 顶层只放自己声明的依赖，其余在 `.pnpm` 目录里用软链接组织，**没声明就 import 不到**，从根上消灭幽灵依赖。npm / yarn v1 的扁平结构做不到。
-- `workspace:*` 引用本地包，发布时自动替换成真实版本号；catalog 统一 React、TypeScript 等公共依赖的版本，避免一个仓库里装三个 React。
+**② 容量估算**：列表页峰值 5 万 QPS，每页 20 条帖子、每条 3 个计数 → 每秒约 300 万次计数读，必须用 Redis 批量读（HMGET / pipeline），不能逐个查。点赞写平均 1 万 QPS，但一条爆款帖子可能单 key 每秒 10 万次写，Redis 单线程单 key 会成为热点。
 
-#### 2. 任务编排：Turborepo 在做什么
+**③ 核心架构**：
+
+- **写路径**：点赞 API → Redis 去重（SADD 或按帖子的用户集合）→ 成功才 INCR 计数 → 发 MQ → 消费者批量写 MySQL（点赞记录 + 计数表）。
+- **读路径**：Redis Hash 一次取 like / comment / view 三个字段；未命中查 MySQL 计数表回填。
+- **对账**：定时任务对热门帖子用点赞记录表重新统计，修正 Redis 和计数表的偏差。
+
+**④ 数据模型**：
 
 ```
-// turbo.json（Turborepo 2.x，字段名是 tasks）
-{
-  "tasks": {
-    "build": { "dependsOn": ["^build"], "outputs": ["dist/**"], "env": ["VITE_API_URL"] },
-    "test":  { "dependsOn": ["build"], "inputs": ["src/**", "test/**"] },
-    "lint":  {}
-  }
-}
-// CI 里只跑和 main 相比受影响的包
-// pnpm turbo run build test --filter="...[origin/main]"
+like_record(user_id, post_id, status, updated_at)
+  UNIQUE (user_id, post_id)        -- 一人一次；"我的点赞列表"按 user_id 查
+post_counter(post_id PRIMARY KEY, like_cnt, comment_cnt, view_cnt)
+Redis：cnt:{post_id} -> Hash {like, comment, view}
 ```
 
-- `"^build"` 表示"先跑我依赖的包的 build"，Turborepo 据此建任务图，同一层并行。今天代码分出 4 层，第 3 层的 sse-client 和 ui 可以并行。
-- **缓存键**由包的输入文件、依赖包的缓存键、声明的环境变量、任务配置一起算出来。今天代码第二次构建全部 HIT；只改 sse-client 后，它和依赖它的 console 是 MISS，ui、docs 仍然 HIT。**坑**：影响产物的环境变量没写进 `env`，换了 API 地址还命中旧缓存，线上请求打到测试环境。
-- **远程缓存**：缓存放到共享存储，同事和 CI 之间复用，一个人构建过的别人直接下载产物。
-- Nx 思路相同，额外提供代码生成器和模块边界规则；小团队 Turborepo 配置更少。
+为什么计数要单独一张表：在帖子表上做 `UPDATE post SET like_cnt = like_cnt + 1`，热门帖子会产生行锁竞争，还会让帖子表的缓存频繁失效。
 
-#### 3. 边界治理
+**⑤ 关键流程**：
 
-- 依赖方向只能 apps → packages，packages 之间分层（ui 可以用 utils，utils 不能用 ui），用 ESLint 的 import 规则或 Nx 的 tags 约束；循环依赖在 CI 里直接报错（今天代码最后一段）。
-- TypeScript：用 project references（`tsc -b`）增量检查，或者内部包直接导出 TS 源码、由应用的构建工具编译（"内部包"模式，省掉每个包的构建步骤）。
-- 前后端契约：从 FastAPI 的 OpenAPI 生成 TS 类型放进 `packages/types`，后端改字段前端类型检查马上报错。
-- 版本发布：对外发布的包用 changesets 记录变更、生成 CHANGELOG、按依赖关系一起升版本。
+| 场景 | 做法 |
+| --- | --- |
+| 点赞去重 | 先写"谁点过"，写入成功（之前没点过）才 +1；取消同理 −1。示例代码 48000 次请求里有 7000 次重复，最终精确是 41000 |
+| 热点 key | 把 `like:{post}` 拆成 8 个分片 key，按 userId 取模写入，读时 8 个相加。示例中 8 个分片各 5125 |
+| 写合并 | 浏览量在本机内存累加，每 1000 次或每秒刷一次，示例 1 万次浏览只写 10 次 |
+| 读热点 | 爆款帖子的计数在本地缓存几秒，列表页展示"10 万+"即可，不追求实时 |
 
-#### Monorepo 还是多仓库
+**⑥ 扩展与瓶颈**：
 
-| 维度 | Monorepo | 多仓库 |
-| --- | --- | --- |
-| 跨包改动 | 一个 PR 原子提交，一起测试 | 先发包再升版本，多个 PR |
-| CI 速度 | 依赖 affected 和缓存，没配好会很慢 | 每个仓库小而快 |
-| 权限 | 粗，要用 CODEOWNERS 细分 | 天然隔离 |
-| 适合 | 共享代码多、团队协作紧的产品 | 团队独立、发布节奏差异大 |
+- Redis 宕机：计数可以从 MySQL 计数表恢复，最多丢最后一批未落库的增量；点赞关系以 MySQL 为准。
+- 内存：亿级帖子计数用 Hash 存，小 Hash 会用紧凑编码（listpack），比一个计数一个 key 省很多内存。
+- "我是否点过赞"：列表页一次判断 20 条，对用户最近的点赞集合做批量判断；超大用户量可以只缓存近期活跃数据。
+- **SADD 和 INCR 不是原子的**：这是两条命令，SADD 成功后进程挂了，就会"记了人、没加数"。解决：用 Lua 脚本把"SADD 返回 1 才 INCR"合成一步原子执行；剩下的偏差由对账兜底，以点赞记录表（或集合大小 SCARD）为准覆盖计数。
+- 本地聚合的代价：机器宕机会丢失未刷出的增量，所以只用于浏览量这类允许误差的计数。
 
-**YokeAgent 里用在哪**：前端仓库 `apps/console`、`apps/docs`，`packages/ui`、`packages/sse-client`（第 283 天的流式解析）、`packages/types`（从 OpenAPI 生成）；CI 用 `--filter="...[origin/main]"` 只构建受影响的包，远程缓存让 PR 构建从几分钟降到几十秒。
+**和前端的对比**：写合并就像前端的节流 / 批量上报埋点：先攒在内存里，到时间或数量阈值再一次发出去。
 
-**面试这样答：**我们的 Monorepo 用 pnpm workspace 加 Turborepo。pnpm 用内容寻址存储和严格的 node_modules，装得快而且没有幽灵依赖，公共依赖用 catalog 统一版本。Turborepo 按 dependsOn 建任务图，拓扑排序后同层并行，缓存键由源码、依赖包的哈希和声明的环境变量算出来，命中就直接复用产物，CI 里只跑和主干相比受影响的包，再配远程缓存。边界上限制依赖方向只能从应用到公共包，循环依赖在 CI 里报错，前后端类型从 OpenAPI 生成。踩过的坑是影响产物的环境变量没声明，导致命中了错误的缓存。
+**⑦ 面试追问**：先写 Redis 还是先写 MySQL？（点赞这种高频写先写 Redis 再异步落库，换来高吞吐，接受短暂不一致，靠对账修正；钱相关的计数必须以数据库为准。）分片数怎么定？（按热点 key 的峰值写 QPS 除以单 key 能承受的 QPS，再留余量；大部分帖子不分片，只有探测到热点才拆。）
+
+**面试这样答：**"计数我不用 COUNT 现查，而是单独维护计数。点赞要求精确：先在 Redis 里记录谁点过，写入成功才加一，再通过 MQ 批量落库到点赞记录表和计数表，定时对账修正偏差。读的时候用 Redis Hash 一次取三种计数，列表页批量读。热门帖子单 key 写压力大，就把计数拆成多个分片 key，按用户取模写，读时合并。浏览量允许误差，在本机内存聚合后每秒批量写一次。"
 
 ## 代码：一行一行敲
 
@@ -84,8 +82,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.mjs` | 完整参考代码，运行输出就是课程真实输出 |
-| `day285_monorepo.mjs` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `CounterShard.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -96,223 +94,206 @@ node study-days/day.js 285 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-node day285_monorepo.mjs
+java CounterShard.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 5 | `const pkgs` |
-| 15 | `function levels` |
-| 35 | `function affected` |
-| 48 | `const cache` |
-| 49 | `function build` |
 
 ### 分段参考（共 8 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～2 行
+#### 第 1 段 · 原文件第 1～3 行
 
-```javascript
-// 原理模拟：Monorepo 任务编排的三件事：拓扑排序分层并行、受影响范围、内容哈希缓存（类似 Turborepo / Nx）
-import { createHash } from 'node:crypto';
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLongArray;
 ```
 
-#### 第 2 段 · 原文件第 4～12 行
+#### 第 2 段 · 原文件第 5～10 行
 
-```javascript
-// YokeAgent 前端仓库：apps 依赖 packages，箭头方向是"我依赖谁"
-const pkgs = {
-  '@yoke/tsconfig': { deps: [], src: 'strict: true' },
-  '@yoke/utils': { deps: ['@yoke/tsconfig'], src: 'export const sleep = ...' },
-  '@yoke/sse-client': { deps: ['@yoke/utils'], src: 'export function parseSSE() {}' },
-  '@yoke/ui': { deps: ['@yoke/utils'], src: 'export const Button = ...' },
-  'console': { deps: ['@yoke/ui', '@yoke/sse-client'], src: 'App.tsx' },
-  'docs': { deps: ['@yoke/ui'], src: 'index.md' },
-};
+```java
+// 计数系统：热点 key 拆成 N 个分片分散写压力，读时合并；点赞用"去重集合 + 计数"两步，保证一人只算一次
+public class CounterShard {
+    static final int SHARDS = 8;
+    // 模拟 Redis 里的 like:count:{postId}:0 ~ like:count:{postId}:7 八个 key
+    static final AtomicLongArray shards = new AtomicLongArray(SHARDS);
+    static final long[] hits = new long[SHARDS];
 ```
 
-#### 第 3 段 · 原文件第 14～29 行
+#### 第 3 段 · 原文件第 12～15 行
 
-```javascript
-// 1) 拓扑排序分层：同一层之间没有依赖，可以并行 build（Kahn 算法，层内按名字排序保证确定）
-function levels(graph) {
-  const indeg = Object.fromEntries(Object.keys(graph).map(k => [k, graph[k].deps.length]));
-  const out = [];
-  let layer = Object.keys(indeg).filter(k => indeg[k] === 0).sort();
-  let seen = 0;
-  while (layer.length) {
-    out.push(layer); seen += layer.length;
-    const nextLayer = [];
-    for (const [k, v] of Object.entries(graph)) if (indeg[k] > 0 && v.deps.some(d => layer.includes(d))) {
-      indeg[k] -= v.deps.filter(d => layer.includes(d)).length;
-      if (indeg[k] === 0) nextLayer.push(k);
+```java
+    static void incr(long userId) {
+        int idx = (int) (userId % SHARDS);   // 按用户 ID 选分片，同一个热点帖的写压力被摊到 8 个 key
+        shards.incrementAndGet(idx);
     }
-    layer = nextLayer.sort();
-  }
-  if (seen < Object.keys(graph).length) throw new Error('存在循环依赖，无法排序的包：' + Object.keys(indeg).filter(k => indeg[k] > 0).sort().join(', '));
 ```
 
-#### 第 4 段 · 原文件第 30～32 行
+#### 第 4 段 · 原文件第 17～21 行
 
-```javascript
-  return out;
+```java
+    static long total() {                     // 读时把所有分片加起来（可再缓存几秒）
+        long sum = 0;
+        for (int i = 0; i < SHARDS; i++) sum += shards.get(i);
+        return sum;
+    }
+```
+
+#### 第 5 段 · 原文件第 23～29 行
+
+```java
+    // 点赞去重：生产上是 Redis SADD like:users:{postId} uid，返回 1 才计数
+    static final Set<Long> likedUsers = ConcurrentHashMap.newKeySet();
+    static boolean like(long userId) {
+        if (!likedUsers.add(userId)) return false;   // 已点过，直接忽略
+        incr(userId);
+        return true;
+    }
+```
+
+#### 第 6 段 · 原文件第 31～46 行
+
+```java
+    public static void main(String[] args) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        List<Future<Integer>> fs = new ArrayList<>();
+        for (int t = 0; t < 8; t++) {
+            final int base = t * 5000;
+            fs.add(pool.submit(() -> {
+                int ok = 0;
+                // 每个线程模拟 6000 次点赞请求，其中 1000 次与下一个线程的用户重叠（重复点赞）
+                for (int u = base; u < base + 6000; u++) if (like(u)) ok++;
+                return ok;
+            }));
+        }
+        int success = 0;
+        for (Future<Integer> f : fs) success += f.get();   // 等所有线程结束，只打印最终结果
+        pool.shutdown();
+        System.out.println("请求 48000 次，成功点赞 " + success + " 次，总数 " + total());
+```
+
+#### 第 7 段 · 原文件第 47～48 行
+
+```java
+        for (int i = 0; i < SHARDS; i++) hits[i] = shards.get(i);
+        System.out.println("各分片：" + Arrays.toString(hits));
+```
+
+#### 第 8 段 · 原文件第 50～58 行
+
+```java
+        // 浏览量这类可以不精确的计数：先在本机内存累加，每 N 次合并写一次存储（写合并）
+        long pending = 0, flushes = 0, stored = 0;
+        for (int i = 0; i < 10_000; i++) {
+            pending++;
+            if (pending == 1000) { stored += pending; pending = 0; flushes++; }
+        }
+        System.out.println("浏览 10000 次，只写存储 " + flushes + " 次，存储值 " + stored);
+    }
 }
-levels(pkgs).forEach((l, i) => console.log(`第 ${i + 1} 层（可并行）: ${l.join(', ')}`));
-```
-
-#### 第 5 段 · 原文件第 34～45 行
-
-```javascript
-// 2) 受影响范围：改了某个包，所有直接或间接依赖它的包都要重新 build / test
-function affected(changed) {
-  const result = new Set([changed]);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const [k, v] of Object.entries(pkgs)) if (!result.has(k) && v.deps.some(d => result.has(d))) { result.add(k); grew = true; }
-  }
-  return [...result].sort();
-}
-console.log('改了 @yoke/sse-client，受影响:', affected('@yoke/sse-client').join(', '));
-console.log('改了 @yoke/ui，受影响:', affected('@yoke/ui').join(', '));
-```
-
-#### 第 6 段 · 原文件第 47～62 行
-
-```javascript
-// 3) 缓存键 = 自己源码 + 依赖包的缓存键 + 影响产物的环境变量，任何一项变了才重新执行
-const cache = new Map();
-function build(env) {
-  const keys = {}, report = [];
-  for (const name of levels(pkgs).flat()) {
-    const h = createHash('sha256').update(pkgs[name].src).update(env);
-    for (const d of pkgs[name].deps) h.update(keys[d]);
-    keys[name] = h.digest('hex').slice(0, 8);
-    report.push(`${name}:${cache.has(keys[name]) ? 'HIT' : 'MISS'}`);
-    cache.set(keys[name], `dist of ${name}`);
-  }
-  return report.join(' ');
-}
-console.log('首次构建  ', build('API_URL=prod'));
-console.log('什么都没改', build('API_URL=prod'));
-pkgs['@yoke/sse-client'].src += ' // 支持 Last-Event-ID';
-```
-
-#### 第 7 段 · 原文件第 63 行
-
-```javascript
-console.log('改 sse-client', build('API_URL=prod'));
-```
-
-#### 第 8 段 · 原文件第 65～67 行
-
-```javascript
-// 4) 循环依赖要在 CI 里直接报错
-pkgs['@yoke/utils'].deps.push('console');
-try { levels(pkgs); } catch (e) { console.log(e.message); }
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-第 1 层（可并行）: @yoke/tsconfig
-第 2 层（可并行）: @yoke/utils
-第 3 层（可并行）: @yoke/sse-client, @yoke/ui
-第 4 层（可并行）: console, docs
-改了 @yoke/sse-client，受影响: @yoke/sse-client, console
-改了 @yoke/ui，受影响: @yoke/ui, console, docs
-首次构建   @yoke/tsconfig:MISS @yoke/utils:MISS @yoke/sse-client:MISS @yoke/ui:MISS console:MISS docs:MISS
-什么都没改 @yoke/tsconfig:HIT @yoke/utils:HIT @yoke/sse-client:HIT @yoke/ui:HIT console:HIT docs:HIT
-改 sse-client @yoke/tsconfig:HIT @yoke/utils:HIT @yoke/sse-client:MISS @yoke/ui:HIT console:MISS docs:HIT
-存在循环依赖，无法排序的包：@yoke/sse-client, @yoke/ui, @yoke/utils, console, docs
+请求 48000 次，成功点赞 41000 次，总数 41000
+各分片：[5125, 5125, 5125, 5125, 5125, 5125, 5125, 5125]
+浏览 10000 次，只写存储 10 次，存储值 10000
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-// 运行今天的代码，只改了 @yoke/sse-client 之后再构建，哪些是 MISS？
+为什么不在帖子表上直接 UPDATE like_cnt = like_cnt + 1？
 
-- A. 只有 @yoke/sse-client
-- B. @yoke/sse-client 和 console
-- C. 全部 6 个包
+- A. 会导致计数为负
+- B. 没有区别
+- C. MySQL 不支持这种写法
+- D. 热门帖子行锁竞争严重，还会让帖子缓存频繁失效
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。console 依赖 sse-client，依赖的缓存键变了它的键也变；ui、docs 不依赖它，仍然 HIT。
+**正确答案：D**。计数和帖子内容的读写频率差别很大，应该分开存。
 
 </details>
 
 ### 2. 先作答
 
-turbo.json 里 "dependsOn": ["^build"] 的意思是？
+示例代码中 8 个线程共发起 48000 次点赞请求，为什么最终总数是 41000？
 
-- A. 先跑本包的 build 再跑别的
-- B. 先跑所有依赖包的 build
-- C. 只在 main 分支跑 build
+- A. 有 7000 次是同一用户重复点赞，被去重集合挡掉
+- B. 分片合并时算错了
+- C. 线程池没跑完
+- D. 线程不安全，丢了计数
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。^ 表示依赖包上的同名任务，这是任务图的来源。
+**正确答案：A**。每个线程的最后 1000 个用户和下一个线程重叠，去重后共 41000 个不同用户。
 
 </details>
 
 ### 3. 先作答
 
-换了 VITE_API_URL 重新构建，结果用的还是旧地址，最可能的原因？
+下面哪个计数最适合"本地内存聚合，定期批量写"？
 
-- A. pnpm 没装好
-- B. 这个环境变量没写进任务的 env，缓存键没变，命中了旧产物
-- C. Vite 不支持环境变量
+- A. 账户余额
+- B. 订单库存
+- C. 文章浏览量
+- D. 点赞关系
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。影响产物的环境变量必须参与缓存键计算。
+**正确答案：C**。本地聚合在宕机时会丢少量增量，只适合允许误差的计数。
 
 </details>
 
 ### 4. 先作答
 
-pnpm 为什么能防止幽灵依赖？
+一条帖子的点赞 key 每秒 10 万次写，Redis 这个 key 所在节点 CPU 打满。最直接的办法？
 
-- A. 安装时会扫描源码
-- B. node_modules 顶层只放自己声明的依赖，其余藏在 .pnpm 里用软链接组织
-- C. 它禁止 import 第三方包
+- A. 改用 String 存
+- B. 换成 MySQL
+- C. 把 key 拆成多个分片 key，写时按用户取模，读时合并
+- D. 把过期时间调短
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。没声明的包不在可解析路径上，import 直接报错。
+**正确答案：C**。热点 key 分片把单节点压力分散到多个 key（可落在不同节点）。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Monorepo 工具链要解决哪三件事？</summary>
+<details><summary>1. 点赞计数怎么保证一人一次？</summary>
 
-依赖管理（pnpm 快且严格，无幽灵依赖）、任务编排（任务图拓扑并行、affected、内容哈希缓存和远程缓存）、边界治理（依赖方向、循环检测、类型契约）。
+先记录点赞关系（Redis 集合 / 唯一索引），写入成功才加一；取消同理减一，定时对账。
 
 </details>
 
-<details><summary>2. Turborepo 的缓存键由什么组成？</summary>
+<details><summary>2. 热点计数 key 怎么处理？</summary>
 
-包的输入文件、依赖包的缓存键、声明的环境变量和任务配置；任何一项变了才重新执行。
+拆成 N 个分片 key，写按用户取模分散，读时合并求和，可再加几秒本地缓存。
+
+</details>
+
+<details><summary>3. 浏览量为什么可以本地聚合？</summary>
+
+允许少量误差，内存累加后批量写，写次数降几个数量级，宕机最多丢一小批。
 
 </details>
 
 ## 动手任务
 
-20 分钟：① 在今天的代码里新增一个 `@yoke/types` 包（console 和 sse-client 都依赖它），预测分层和"改 types 之后哪些 MISS"，再运行验证；② 给 `build` 函数加一个参数，让环境变量只影响 apps 不影响 packages 的缓存键，说明为什么这样更合理。交付：代码、输出、两句话结论。
+在 `CounterShard.java` 里实现"取消点赞"：`unlike(userId)` 只有之前点过才减一（分片要减在同一个分片上）。并发跑 4 个线程，每个线程给 0～999 号用户先点赞再取消一半，最后打印总数并解释为什么是这个数。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是资深前端架构师面试官，考我"前端工程化与 Monorepo"。请让我先介绍我们仓库的结构，然后一次一个问题追问：为什么选 Monorepo、pnpm 和 npm 的区别、幽灵依赖、workspace 协议和 catalog、Turborepo 的任务图和缓存键、affected 怎么算、远程缓存的安全问题、环境变量导致的缓存错误、包边界怎么约束、TS 项目引用和内部包模式、发布用 changesets。我答得太笼统时追问一个具体例子，只给提示不给答案，最后指出我最该补的一点。
+我在练计数系统的设计题。请你扮演面试官问我："抖音一个爆款视频每秒十万点赞，点赞数和我是否点过赞怎么设计？"每次只问一个问题，依次追问去重、热点 key、Redis 宕机、缓存和数据库不一致。我答完你指出问题再追问，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 285 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

@@ -1,21 +1,20 @@
-# Day 151 · 用户画像与个性化
+# Day 151 · RAG 常见失败模式与排查
 
-> 第 22 周 · Agent Memory ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-13（周四） ｜ 类型：课程日
+> 第 22 周 · RAG 评测与优化 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-20（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能把零散的记忆汇总成带置信度和证据数的结构化用户画像，按阈值渲染进 system prompt，并让用户的明确纠正立刻生效
+**今天学完你要能做到**：能按链路从前往后定位 RAG 失败的根因：知识缺失、解析丢失、召回失败、排序失败、上下文被裁、生成出错
 
-**为什么值得学**：个性化是 AI 产品留存的关键，但"猜错还自作主张"比不个性化更糟；画像的置信度、纠正和可编辑，是面试里体现产品判断的地方
+**为什么值得学**：线上 RAG 答错是常态，能不能快速说出"问题出在哪一环、怎么验证、怎么修"是高级工程师和调包工程师的区别，面试场景题必考
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 用户画像的字段值怎么定？
-2. 个性化怎么避免"自作多情"？
-3. 个性化可以作用在哪几层？
+1. RAG 答错的排查顺序？
+2. 排查 RAG 问题的前提是什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,67 +22,54 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 用户画像 profile | 从很多条记忆里汇总出来的结构化字段：常用语言、水平、回答风格 |
-| 观察 observation | 一条证据：哪天、从哪看出来的、是用户亲口说的还是推断的 |
-| 置信度 | 当前值的票数占这个字段总票数的比例，越高越有把握 |
-| 显式 / 隐式信号 | 显式：用户直接说"用 TS 写"；隐式：最近总在问 Python 问题 |
-| 冷启动 | 新用户没有任何记忆时的默认行为 |
-| 过度个性化 | 根据一两次行为就下结论，结果答非所问或让用户觉得被"监视" |
+| 失败模式 | RAG 答错的典型原因分类 |
+| Trace 链路记录 | 一次问答每一步的输入输出：改写结果、召回列表、Rerank 结果、最终 Prompt、答案 |
+| 知识缺失 | 知识库里本来就没有答案 |
+| lost in the middle | 长上下文中间的内容容易被模型忽略 |
+| 坏例集 bad case | 线上答错的问题汇总，排查后加进评测集 |
 
-**结论**：画像是长期语义记忆的"汇总视图"。每个字段由多条观察投票决定，票的权重看两点：**亲口说的比推断的重**（今天代码是 3 倍），**越近越重**（半衰期 30 天）。只有置信度过阈值（0.6）的字段才写进 prompt；用户明确纠正时，新的显式观察要能立刻扭转结果。
+**结论**：排查 RAG 不要一上来就改 Prompt。**沿着链路从前往后查，第一个断掉的环节就是根因**：原文有没有 → 切片有没有 → 召回 top 50 有没有 → Rerank top 5 有没有 → 进 Prompt 了没有 → 模型用对了没有。前提是每次问答都记了完整的 Trace。
 
-**1. 今天代码的投票过程（today=30）**
+**1. 六个环节，六种修法（今天代码的判断顺序）**
 
-```
-lang：TypeScript  显式 第 1 天   3 × 0.5^(29/30) ≈ 1.53
-      Python      推断 第 20/25/28 天  0.79 + 0.89 + 0.95 ≈ 2.64
-      → Python 胜出，置信度 2.64 / 4.17 ≈ 0.63
-用户纠正"还是用 TS 写"（显式，第 30 天，权重 3）
-      TypeScript  1.53 + 3 = 4.53  → 置信度 0.63，翻回 TypeScript
-```
+| 环节 | 怎么判断 | 典型原因 | 修法 |
+| --- | --- | --- | --- |
+| ① 知识缺失 | 原文里搜不到关键事实 | 文档没上传、过期 | 补文档；加拒答约束，别让模型编（今天的 q3 编了个电话号码） |
+| ② 解析 / 切片丢失 | 原文有，所有切片里都没有 | 表格被拍平、扫描件、关键句被切断 | 换解析器、表格转行、调切片（今天的 q2） |
+| ③ 召回失败 | gold 不在 top 50 | 口语和文档用词不同、专有名词、代词 | 查询改写、加 BM25、换 Embedding 模型 |
+| ④ 排序失败 | 在 top 50，不在 top 5 | Rerank 模型弱、top k 太小 | 换 Rerank、调 k、加元数据加权 |
+| ⑤ 上下文被裁 | 在 top 5，但没进 Prompt | token 预算太紧、片段太长 | 压缩片段、调预算、重要的放前面 |
+| ⑥ 生成出错 | 资料进了 Prompt，答案还是错 | 模型忽略资料、理解错、被其他片段干扰 | 改 Prompt、换模型、减少干扰片段、引用校验 |
 
-最近在学 Python 的行为让画像"猜"成了 Python，这正是隐式信号的风险：用户在学 Python，不代表他希望示例代码都用 Python。用户一纠正，显式信号的高权重马上把结果扳回来。
+这个分类和论文 **Seven Failure Points When Engineering a RAG System**（Barnett 等，2024）的思路一致：内容缺失、排名靠后没被选中、没进上下文、没被模型抽取出来、格式错误、具体程度不对、答案不完整。
 
-**2. 画像为什么要结构化**
+**2. 为什么顺序很重要**：今天的 q2（银行卡几天到账）答"不知道"，表面看像生成问题，往前查才发现表格在解析时就丢了，改 Prompt 改一周也没用。同理，召回没找到的问题，换更强的模型也答不对。**越靠前的环节越便宜也越根本**。
 
-|  | 零散记忆（第 149 天） | 结构化画像 |
-| --- | --- | --- |
-| 形式 | 一条条文本 + 向量 | 固定字段：lang、level、style、timezone |
-| 用法 | 按 query 检索相关的几条 | 每次对话都整体放进 system prompt |
-| 冲突 | 可能同时检索出矛盾的两条 | 每个字段只有一个当前值 |
-| 用户可见 | 一个长列表 | 一个设置页，可以直接改 |
+**3. 前提：Trace 要记全**
 
 ```
-# 真实项目用 Pydantic 定义画像（第 3 周），模型更新画像时输出这个结构
-class Profile(BaseModel):
-    lang: str | None = None             # 示例代码语言
-    level: Literal["junior", "mid", "senior"] | None = None
-    style: str | None = None            # 回答风格
-    timezone: str = "Asia/Shanghai"     # 冷启动默认值
-    locked: set[str] = set()            # 用户手动设置过的字段，自动更新不能改
+{"trace_id": "t-81f", "tenant": "acme", "question": "VIP 退款多久到账",
+ "rewrite": "VIP 会员退款到账时间",
+ "recall_top50": ["c1", "c3", ...], "rerank_top5": ["c1", "c3"],
+ "in_prompt": ["c1"], "prompt_tokens": 1830,
+ "answer": "...", "citation_check": "passed", "feedback": "thumb_down"}
 ```
 
-**3. 个性化用在哪三层**
+第 37 周会用 OpenTelemetry 和 Langfuse 把这些做成可视化 Trace，现在先把这些字段写进日志表。
 
-- **Prompt 层**：今天的 `render_prompt`，把高置信字段写成指令。最简单，效果最直接。
-- **检索层**：RAG 召回时按画像加权，比如 level=senior 的用户降低入门文档的排名。
-- **工具层**：工具默认参数来自画像，比如生成代码工具默认 `language=profile.lang`，时间相关工具默认用户时区。
+**4. 其他常见失败模式**
 
-**4. 产品上的分寸**
+- **新旧版本冲突**：2024 版和 2026 版制度都在库里，模型引用了旧的。修法：元数据带生效日期，检索时过滤或加权最新版本。
+- **片段互相矛盾**：不同部门文档说法不同。修法：Prompt 要求指出冲突并分别引用，而不是挑一个。
+- **问得太宽**："总结一下所有报销制度"，top 5 覆盖不了。修法：识别成"总结类"问题，走 map-reduce 或第 152 天的 GraphRAG 全局检索。
+- **答案不完整**：多跳题只找到一半资料（第 149 天 Recall 0.5 的 q3）。修法：问题分解、多查询。
+- **中间被忽略**：关键片段在长 Prompt 中间。修法：最相关的放最前或最后，减少片段数量。
 
-- **阈值宁高勿低**：拿不准的字段不写进 prompt，用默认行为。猜错的代价比不个性化大。
-- **用户手动设置的锁定**：用户在设置页改过的字段进 `locked`，自动推断永远不能覆盖。
-- **可解释**：画像每个字段能展示"依据：你在 3 次对话中提到"，用户才敢信任，也方便纠正。
-- **不推断敏感属性**：年龄、健康、政治倾向、收入这类不做推断，哪怕能推断出来（第 152 天的隐私规则）。
-- **冷启动**：新用户用租户级默认画像（比如公司统一用 TypeScript），对话几次后再个性化。
+**5. 排查流程固定下来**：线上点"踩"的问题进坏例池 → 每周拿 Trace 自动跑一遍诊断脚本按环节分类 → 按数量最多的环节排优先级 → 修完把这些题加进评测集（第 148 天），跑评测确认没有带坏别的题。
 
-**5. 画像什么时候更新**：和第 150 天的后台写入一起，会话结束后异步任务把新观察追加进去、重新计算画像，再写回 profile 表；不要每轮对话都重算，成本高且画像会抖动。
+**在 YokeAgent 里**：问答接口把上面的 Trace 字段写进 `qa_traces` 表，后台有一个"诊断"按钮，对选中的坏例跑今天的 diagnose，输出按环节统计的饼图。
 
-**前端类比**：像推荐系统给你推内容，但前端要留一个"不感兴趣"按钮（纠正）和一个"偏好设置"页（锁定字段）；置信度阈值像 A/B 实验里的显著性门槛，没到就不下结论。
-
-**在 YokeAgent 里**：profiles 表一用户一行 JSONB，observations 表存证据；Agent 运行前读画像渲染进 system prompt；前端"我的偏好"页展示每个字段的值、依据和置信度，用户改过的字段锁定。
-
-**面试这样答：**我把用户画像当作长期语义记忆的结构化汇总。每个字段由多条观察投票决定，用户亲口说的权重高于推断的，越近的权重越大，按半衰期衰减；当前值的票数占比就是置信度，只有超过阈值的字段才写进 system prompt，拿不准就用默认行为。用户明确纠正会作为高权重的显式观察立刻扭转结果，用户在设置页改过的字段锁定，自动推断不能覆盖。个性化可以作用在 prompt、检索排序和工具默认参数三层，敏感属性不做推断。
+**面试这样答：**RAG 答错我不会先改 Prompt，而是按链路从前往后查：原文有没有，切片有没有，召回 top 50 有没有，Rerank 后的 top 5 有没有，最终进 Prompt 没有，最后才是模型有没有用对。第一个断掉的环节就是根因，对应的修法分别是补文档、换解析和切片、改写和混合检索、调 Rerank、调上下文预算、改 Prompt 和模型。前提是每次问答都记完整 Trace。坏例修完要加进评测集回归，确认没有把别的题带坏。
 
 ## 代码：一行一行敲
 
@@ -93,7 +79,7 @@ class Profile(BaseModel):
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day151_user_profile.py` | **你的练习文件**，从空行开始自己敲 |
+| `day95_rag_diagnose.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -104,111 +90,102 @@ node study-days/day.js 151 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day151_user_profile.py
+python day95_rag_diagnose.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 7 | `class Observation` |
-| 25 | `def build_profile()` |
-| 41 | `def render_prompt()` |
+| 11 | `class Trace` |
+| 20 | `def diagnose()` |
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 5 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 用户画像：从多条记忆里汇总出结构化画像（带置信度和证据），再按画像个性化 system prompt
+# RAG 失败排查：按链路从前往后逐段检查，第一个断掉的环节就是根因
 from collections import Counter
 from dataclasses import dataclass
 ```
 
-#### 第 2 段 · 原文件第 6～11 行
+#### 第 2 段 · 原文件第 5～8 行
 
 ```python
-@dataclass(frozen=True)
-class Observation:
-    field: str
-    value: str
-    day: int  # 第几天观察到的
-    explicit: bool  # 用户亲口说的（True）还是从行为推断的（False）
+RAW_DOCS = {"refund.pdf": "VIP 用户 30 天内可退款。到账时间见下表：| 渠道 | 天数 | | 微信 | 1 | | 银行卡 | 5 |",
+            "invoice.md": "电子发票付款后 24 小时开出。"}
+CHUNKS = {"c1": "VIP 用户 30 天内可退款。", "c2": "到账时间见下表：",          # 表格解析时丢了
+          "c3": "电子发票付款后 24 小时开出。"}
 ```
 
-#### 第 3 段 · 原文件第 14～22 行
+#### 第 3 段 · 原文件第 10～18 行
 
 ```python
-OBS = [
-    Observation("lang", "TypeScript", 1, True),
-    Observation("lang", "Python", 20, False),  # 最近在学 Python，推断
-    Observation("lang", "Python", 25, False),
-    Observation("lang", "Python", 28, False),
-    Observation("level", "senior", 1, True),
-    Observation("style", "先结论后细节", 3, True),
-    Observation("style", "要详细推导", 9, False),
+@dataclass
+class Trace:              # 一次问答的完整链路记录，线上要落日志 / Trace 才能这样排查
+    qid: str
+    key_fact: str         # 标准答案里的关键事实
+    gold: str | None      # 标注的应命中片段
+    recall_top50: list[str]
+    rerank_top5: list[str]
+    in_prompt: list[str]  # 按 token 预算裁剪后真正进 prompt 的片段
+    answer: str
+```
+
+#### 第 4 段 · 原文件第 20～35 行
+
+```python
+def diagnose(t: Trace) -> str:
+    if not any(t.key_fact in d for d in RAW_DOCS.values()):
+        if t.answer == "不知道":
+            return "✅ 正确拒答：知识库本来就没有"
+        return "① 知识缺失还编了答案：补文档 + 加拒答约束"
+    if not any(t.key_fact in c for c in CHUNKS.values()):
+        return "② 解析/切片丢失：原文有、切片没有，查解析器和切片"
+    if t.gold not in t.recall_top50:
+        return "③ 召回失败：查 Embedding、查询改写、加关键词召回"
+    if t.gold not in t.rerank_top5:
+        return "④ 排序失败：查 Rerank 模型和 top k"
+    if t.gold not in t.in_prompt:
+        return "⑤ 上下文被裁掉：查 token 预算和片段排序"
+    if t.key_fact not in t.answer:
+        return "⑥ 生成问题：资料给了但没用上或答错，查 Prompt 和模型"
+    return "✅ 正常"
+```
+
+#### 第 5 段 · 原文件第 37～51 行
+
+```python
+traces = [
+    Trace("q1", "30 天", "c1", ["c1", "c3"], ["c1"], ["c1"], "VIP 30 天内可退款[1]"),
+    Trace("q2", "银行卡 | 5", "c2", ["c2"], ["c2"], ["c2"], "不知道"),
+    Trace("q3", "客服电话", None, ["c1"], ["c1"], ["c1"], "VIP 客服电话 400-800-1234"),
+    Trace("q4", "24 小时", "c3", ["c1", "c2"], ["c1"], ["c1"], "不知道"),
+    Trace("q5", "24 小时", "c3", ["c1", "c2", "c3"], ["c1", "c2"], ["c1"], "不知道"),
+    Trace("q6", "24 小时", "c3", ["c3", "c1"], ["c1", "c3"], ["c1"], "不知道"),
+    Trace("q7", "30 天", "c1", ["c1"], ["c1"], ["c1"], "VIP 7 天内可退款[1]"),
+    Trace("q8", "年会地点", None, ["c3"], ["c3"], ["c3"], "不知道"),
 ]
-```
-
-#### 第 4 段 · 原文件第 25～38 行
-
-```python
-def build_profile(obs: list[Observation], today: int) -> dict[str, dict]:
-    profile: dict[str, dict] = {}
-    for f in sorted({o.field for o in obs}):
-        votes: Counter[str] = Counter()
-        for o in obs:
-            if o.field != f:
-                continue
-            weight = 3.0 if o.explicit else 1.0  # 明说的权重是推断的 3 倍
-            weight *= 0.5 ** ((today - o.day) / 30)  # 越近越可信，半衰期 30 天
-            votes[o.value] += weight
-        (best, w), total = votes.most_common(1)[0], sum(votes.values())
-        evidence = sum(1 for o in obs if o.field == f and o.value == best)
-        profile[f] = {"value": best, "confidence": round(w / total, 2), "evidence": evidence}
-    return profile
-```
-
-#### 第 5 段 · 原文件第 41～47 行
-
-```python
-def render_prompt(profile: dict[str, dict], min_conf: float = 0.6) -> str:
-    lines = ["你是 YokeAgent 助手。"]
-    templates = {"lang": "示例代码默认用 {}。", "level": "用户水平：{}，跳过入门解释。", "style": "回答风格：{}。"}
-    for f, p in profile.items():
-        if p["confidence"] >= min_conf:  # 拿不准的画像不写进 prompt，避免"自作多情"
-            lines.append(templates[f].format(p["value"]))
-    return "\n".join(lines)
-```
-
-#### 第 6 段 · 原文件第 50～58 行
-
-```python
-profile = build_profile(OBS, today=30)
-for f, p in profile.items():
-    print(f, p)
-print("--- 个性化 system prompt ---")
-print(render_prompt(profile))
-print("--- 用户纠正：'还是用 TS 写' ---")
-OBS.append(Observation("lang", "TypeScript", 30, True))
-print("lang ->", build_profile(OBS, today=30)["lang"])
-print(render_prompt(build_profile(OBS, today=30)).splitlines()[1])
+results = {t.qid: diagnose(t) for t in traces}
+for qid, r in results.items():
+    print(qid, r)
+stage = Counter(r.split("：")[0] for r in results.values())
+print("按环节统计:", dict(sorted(stage.items())))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-lang {'value': 'Python', 'confidence': 0.63, 'evidence': 3}
-level {'value': 'senior', 'confidence': 1.0, 'evidence': 1}
-style {'value': '先结论后细节', 'confidence': 0.72, 'evidence': 1}
---- 个性化 system prompt ---
-你是 YokeAgent 助手。
-示例代码默认用 Python。
-用户水平：senior，跳过入门解释。
-回答风格：先结论后细节。
---- 用户纠正：'还是用 TS 写' ---
-lang -> {'value': 'TypeScript', 'confidence': 0.63, 'evidence': 2}
-示例代码默认用 TypeScript。
+q1 ✅ 正常
+q2 ② 解析/切片丢失：原文有、切片没有，查解析器和切片
+q3 ① 知识缺失还编了答案：补文档 + 加拒答约束
+q4 ③ 召回失败：查 Embedding、查询改写、加关键词召回
+q5 ④ 排序失败：查 Rerank 模型和 top k
+q6 ⑤ 上下文被裁掉：查 token 预算和片段排序
+q7 ⑥ 生成问题：资料给了但没用上或答错，查 Prompt 和模型
+q8 ✅ 正确拒答：知识库本来就没有
+按环节统计: {'① 知识缺失还编了答案': 1, '② 解析/切片丢失': 1, '③ 召回失败': 1, '④ 排序失败': 1, '⑤ 上下文被裁掉': 1, '⑥ 生成问题': 1, '✅ 正常': 1, '✅ 正确拒答': 1}
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -216,95 +193,89 @@ lang -> {'value': 'TypeScript', 'confidence': 0.63, 'evidence': 2}
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码（today=30，用户纠正之前）
-print(profile["lang"])
+# 今天代码：q5 的 gold=c3，召回 top50 有 c3，Rerank top5 = [c1, c2]
+print(diagnose(q5))
 ```
 
-- A. {'value': 'TypeScript', 'confidence': 0.63, 'evidence': 1}
-- B. {'value': 'Python', 'confidence': 0.63, 'evidence': 3}
-- C. {'value': 'Python', 'confidence': 1.0, 'evidence': 3}
+- A. ③ 召回失败
+- B. ④ 排序失败
+- C. ⑥ 生成问题
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。三条近期的 Python 推断加起来约 2.64，超过第 1 天那条 TS 显式观察衰减后的 1.53，置信度约 0.63。
+**正确答案：B**。候选池里有 c3，Rerank 之后没进前 5，问题出在排序。
 
 </details>
 
 ### 2. 先作答
 
-如果把 render_prompt 的 min_conf 调到 0.7，纠正前的 system prompt 里还会有"示例代码默认用 Python。"吗？
+原文 PDF 里有"银行卡 | 5"，所有切片里都找不到这段，这是哪个环节的问题？
 
-- A. 会
-- B. 不会，lang 的置信度 0.63 低于 0.7
-- C. 会报错
+- A. 召回失败
+- B. 解析 / 切片丢失
+- C. 生成问题
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。只有置信度不低于阈值的字段才会写进 prompt；style 0.72 和 level 1.0 仍会写入。
+**正确答案：B**。原文有、切片没有，内容在入库前就丢了，检索和模型都救不回来。
 
 </details>
 
 ### 3. 先作答
 
-用户在"我的偏好"页把语言手动设成 Go，之后 10 次对话都在问 Python。画像的 lang 应该是？
+知识库里没有客服电话，模型回答"客服电话 400-800-1234"，最该做的两件事？
 
-- A. Python，行为比设置更真实
-- B. Go，用户手动设置的字段锁定，自动推断不能覆盖
-- C. 在 Go 和 Python 之间轮换
+- A. 换更大的模型
+- B. 补文档 + 加强拒答约束（阈值和 Prompt）
+- C. 调大 top k
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。手动设置是最强的显式信号，进 locked 后自动更新不能改，用户可以自己再改。
+**正确答案：B**。知识缺失时模型用自己的知识编了答案，一要补内容，二要让它在资料不足时说不知道。
 
 </details>
 
 ### 4. 先作答
 
-下面哪个字段不应该由系统自动推断进画像？
+为什么排查顺序要从前往后？
 
-- A. 常用编程语言
-- B. 回答风格偏好
-- C. 健康状况
+- A. 前面的代码更好改
+- B. 前面的环节断了，后面怎么调都没用，而且越前越便宜
+- C. 论文规定的
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。健康、年龄、政治倾向等敏感属性不做推断，即使能推断出来。
+**正确答案：B**。比如解析丢了内容，改 Prompt 改再多也答不对。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 用户画像的字段值怎么定？</summary>
+<details><summary>1. RAG 答错的排查顺序？</summary>
 
-多条观察投票：显式比隐式权重高、越近权重越大（半衰期衰减），票数最高的为当前值，票数占比为置信度。
-
-</details>
-
-<details><summary>2. 个性化怎么避免"自作多情"？</summary>
-
-置信度过阈值才写进 prompt；用户纠正立刻生效；手动设置的字段锁定；展示依据可解释；不推断敏感属性。
+原文有没有 → 切片有没有 → 召回 top 50 有没有 → Rerank top 5 有没有 → 进 Prompt 没有 → 模型用对没有，第一个断掉的就是根因。
 
 </details>
 
-<details><summary>3. 个性化可以作用在哪几层？</summary>
+<details><summary>2. 排查 RAG 问题的前提是什么？</summary>
 
-Prompt 层（写进 system 指令）、检索层（按画像调整召回排序）、工具层（画像作为工具默认参数）。
+每次问答记完整 Trace：改写结果、召回列表、Rerank 结果、进 Prompt 的片段、答案和用户反馈。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 给画像加 `locked` 集合，实现 `set_by_user(field, value)`：被锁定的字段直接取用户设置的值，置信度 1.0；② 增加 `timezone` 字段的冷启动默认值 `Asia/Shanghai`，没有任何观察时也能渲染；③ 让 `render_prompt` 在每个字段后面附上依据，例如"（依据：3 次观察）"。交付：代码 + 输出截图，输出里能看到锁定字段不受推断影响。
+在今天的代码上：① 加一个环节"新旧版本冲突"：Trace 里加 `versions` 字段，进 Prompt 的片段里同时有 2024 和 2026 版本时判为这一类；② 编 3 条你在 M21 里真实遇到（或能想到）的坏例，写成 Trace 跑诊断；③ 输出按环节统计。交付：代码 + 输出 + 每条坏例的修法一句话。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天做了一个 Agent 的用户画像：多条观察加权投票、置信度阈值、用户纠正（代码在下面）。请你扮演一个挑剔的用户和面试官，轮流做两件事：先以用户身份说一句会让画像出错的话（比如"帮我同事写段 Java"），让我判断画像该不该变；再以面试官身份追问我的规则会不会误伤。每次只来一轮，等我回答后再继续，不要直接给出正确规则。
+我今天学了 RAG 失败模式的排查方法（粘贴代码）。请你扮演线上值班的同事，给我描述 4 个用户投诉（只描述现象，比如"问银行卡到账时间总说不知道"），每次一个，让我说先看 Trace 里的哪个字段、怎么判断是哪一环、怎么修；我答完你再告诉我真实原因，并追问一个验证方法。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 151 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

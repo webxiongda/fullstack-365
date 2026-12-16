@@ -1,10 +1,7 @@
-新建 planner: OK
-重名: UNIQUE constraint failed: agents.name
-缺 name: NOT NULL constraint failed: agents.name
-步数 99: CHECK constraint failed: max_steps BETWEEN 1 AND 50
-不存在的 agent: FOREIGN KEY constraint failed
-非法状态: CHECK constraint failed: status IN ('pending', 'running', 'succeeded', 'failed')
-非法 JSON: CHECK constraint failed: json_valid(meta)
-高优先级 run: [(1, 'deepseek-chat', 2)]
-status 走默认值: ('pending', '{"model": "deepseek-chat", "priority": "high", "tools": ["search", "sql"]}')
-删除 agent 后剩余 runs: 0
+dev  : port=8080 log=DEBUG
+       DbProps[host=localhost, url=jdbc:mysql://localhost:3306/app, password=未配置]
+prod : port=80 log=INFO
+       url=jdbc:mysql://10.0.0.8:3306/app
+prod+env+args : port=9000
+       DbProps[host=10.0.0.9, url=jdbc:mysql://10.0.0.9:3306/app, password=***]
+启动失败：缺少配置项 db.port

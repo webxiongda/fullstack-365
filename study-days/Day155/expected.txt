@@ -1,11 +1,8 @@
-[planner] 第 1 版计划: ['search:武汉 Agent 岗位', 'fetch:site_a', 'summarize:技能要求']
-[executor] search:武汉 Agent 岗位 -> 找到 12 条「武汉 Agent 岗位」
-[executor] fetch:site_a 失败: 403 被反爬拦截
-[planner] 第 2 版计划: ['fetch:site_b', 'summarize:技能要求']
-[executor] fetch:site_b -> site_b 抓到 12 份 JD
-[executor] summarize:技能要求 -> Python、LangGraph、RAG 出现最多
-规划次数: 2
-完成步骤: 3
- - search:武汉 Agent 岗位 => 找到 12 条「武汉 Agent 岗位」
- - fetch:site_b => site_b 抓到 12 份 JD
- - summarize:技能要求 => Python、LangGraph、RAG 出现最多
+库里消息数: 8 总 tokens: 101
+英文估算: 3 中文估算: 4
+  预算 200：保留 3/3 轮，共 101 tokens
+  发给模型: ['system', 'user', 'assistant', 'user', 'assistant', 'tool', 'assistant', 'user']
+  预算 80：保留 2/3 轮，共 80 tokens
+  发给模型: ['system', 'user', 'assistant', 'tool', 'assistant', 'user']
+  预算 30：保留 1/3 轮，共 24 tokens
+  发给模型: ['system', 'user']

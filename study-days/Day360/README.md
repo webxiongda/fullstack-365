@@ -1,20 +1,21 @@
 # Day 360 · 年度技术栈回顾
 
-> 第 52 周 · 下一年路线 ｜ 阶段 P6 · 投递与面试
-> 日期：2027-12-08（周三） ｜ 类型：课程日
+> 第 52 周 · 年度复盘与下一年 ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-12-15（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：按"Python 后端 → LLM / RAG → Agent 核心 → Agent 工程化 → YokeDev"五层回顾全年技术栈，说出每个技术为什么选、锁的哪个版本、和前端的哪个概念对应，并用技术雷达（采用 / 试用 / 评估 / 暂缓）给它们分类，找出"JD 高频但很久没用"的风险项
+**今天学完你要能做到**：用周测、模拟面试、项目三类数据给全年 9 个方向打分，画出技能雷达，找出最弱的 3 项和"会做不会讲"的方向
 
-**为什么值得学**：面试里"介绍一下你的技术栈"是开场题，答成一串名词会被认为只会用；入职后要参与技术选型，也需要知道自己每样东西掌握到什么程度。回顾完的雷达直接决定下一年第一季度补什么
+**为什么值得学**：面试官常问"这一年技术上最大的成长是什么"；回顾的结论直接决定明年的时间花在哪
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 技术雷达四个环？
-2. 怎么讲技术栈？
+1. 技能评分用哪三类证据？
+2. 怎么回答"这一年最大的成长"？
+3. "会做不会讲"怎么补？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,45 +23,44 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 技术雷达 | ThoughtWorks 提出的分类法：采用 Adopt、试用 Trial、评估 Assess、暂缓 Hold |
-| 采用 | 能讲原理、扛追问、有项目证据，可以放进简历第一行 |
-| 试用 | 能独立写，但证据少或原理讲不深 |
-| 评估 | 只跑过 Demo，但目标岗位需要，值得投入 |
-| 暂缓 | 用得少也不热门，先不投入 |
+| JMM | Java 内存模型：规定一个线程的修改什么时候对其他线程可见 |
+| AQS | Java 各种锁的底座：一个状态值 + 一条排队链表，ReentrantLock 等都基于它 |
+| 三级缓存 | Spring 解决循环依赖的三张 Map，见第 341 天 |
+| MVCC | 多版本并发控制，读不加锁、读历史版本，见第 341 天 |
+| 间隙锁 | 锁住索引记录之间的“空隙”，不让别人往里插新行，用来防幻读 |
+| Fiber | React 把渲染拆成可中断、可恢复的小任务的架构 |
 
-**结论**：技术栈回顾不是列清单，而是给每样技术回答三个问题：**为什么选它、掌握到哪一层、有什么证据**。今天的雷达里 FastAPI、混合检索、LangGraph 进了"采用"，这三样是简历第一行；OpenAI Agents SDK 28 周没碰但 JD 高频，是最大的风险项。
+**结论**：技术栈回顾不是列一张"学过什么"的清单，而是给每个方向找**证据**打分：会做题（周测）、讲得出（模拟面试）、真做过（项目）。只有三条都有，才算真的掌握。
 
-**1. 全年技术栈（以本课程锁定的版本为准）**
+**全年 9 个方向的知识地图**：
 
-| 层 | 技术 | 为什么选 | 前端对照 |
-| --- | --- | --- | --- |
-| Python 后端 | uv + Python 3.12 | 依赖解析快、锁文件可复现、管理 Python 版本 | pnpm + nvm |
-| FastAPI 0.167.0 + Pydantic 2.14.4 | 类型即文档，自动 OpenAPI，异步原生 | Express + zod |  |
-| SQLAlchemy 2.1.10 + Alembic 1.20.1 | 异步 ORM、迁移可回滚 | Prisma + migrate |  |
-| asyncio | 模型调用是 IO 密集，一个进程扛大量并发等待 | Event Loop + Promise |  |
-| LLM / RAG | OpenAI 兼容协议 + 模型网关 | 多厂商统一接口，路由、重试、限流集中处理 | 统一的 fetch 封装 |
-| pgvector + BM25 + RRF + Rerank | 复用 PostgreSQL，关键词和语义互补 | 前端搜索的模糊匹配 + 排序 |  |
-| Agent 核心 | LangGraph 1.3.2 | 状态图 + 检查点 + interrupt，暂停恢复是刚需 | XState 状态机 |
-| MCP 2.3.0 | 工具接入的标准协议，一次实现多处复用 | LSP（语言服务协议） |  |
-| Agent 工程化 | PostgreSQL 任务表 + 租约 | 断点续跑、幂等、审计都在一个库里 | - |
-| OpenTelemetry 1.46.1 | Trace 标准，不绑死某个平台 | 浏览器 Performance API |  |
-| Docker 沙箱 | 隔离 Agent 执行的不可信代码 | iframe sandbox |  |
-| YokeDev | Repo Map + patch + 测试循环 + worktree | 读改跑验，测试当裁判，改动可 diff | CI 里的 lint + test |
-
-**2. 版本与升级风险**：LangGraph、MCP、OpenAI Agents SDK 这类库版本变化快，全年课程都锁了版本。入职后要做三件事：锁文件进仓库；升级前跑评测集和集成测试；在 ADR 里写清"为什么锁在这个版本、什么条件下升级"。**面试时说版本号要说"以我用的 X 版本为准"**，不要把旧版 API 当成现在的。
-
-**3. 讲技术栈的方法**：按层讲，每层一句"选了什么 + 为什么 + 一个数字"，不要念清单。例如："后端是 FastAPI 加 SQLAlchemy 异步，Worker 用 asyncio，单进程能同时等 200 个模型调用；Agent 层用 LangGraph 做状态图和检查点，任务能暂停等审批再恢复。"
-
-**4. 检验题（示例面试题 + 标准答案 + 追问链）**
-
-| 题目 | 标准答案要点 | 追问链 |
+| 方向 | 主要周次 | 面试最高频 |
 | --- | --- | --- |
-| 为什么后端选 Python 不用你熟悉的 Node？ | AI 生态（SDK、评测、数据处理）以 Python 为主，团队招聘也是；Node 的优势在前端和 BFF，我保留在流式展示层 | Python 的 GIL 会不会成为瓶颈（IO 密集用 asyncio，CPU 密集用多进程）→ 两种语言怎么共享类型（OpenAPI 生成 TS 类型） |
-| LangGraph 版本升级把你的流程跑坏了，怎么防？ | 锁版本；升级在分支上跑评测集和检查点恢复测试；检查点的序列化格式要兼容，旧 thread 能不能继续跑要专门测 | 老的检查点数据怎么迁移 → 能不能灰度（按租户切新版本 Worker） |
+| Java 基础 | 1～6、43 | 值传递、equals / hashCode、HashMap 原理、Stream |
+| Spring | 7～8、17～18 | Bean 生命周期、三级缓存、AOP 代理、事务失效、自动装配 |
+| MySQL | 9～10、29～30 | B+ 树、回表与覆盖索引、MVCC、间隙锁、两阶段提交 |
+| Redis | 12、44 | 穿透 / 击穿 / 雪崩、缓存一致性、分布式锁 |
+| 并发 | 19～21 | JMM 与 volatile、AQS、ConcurrentHashMap、线程池参数 |
+| JVM | 27～28 | 内存区域、GC 算法与收集器、OOM 和 CPU 飙高排查 |
+| AI 应用 | 13～16、26、39 | RAG 链路与评估、Function Calling、Agent、SSE |
+| 系统设计 | 31～37、45 | 答题框架、秒杀、Feed 流、限流熔断、MQ 选型 |
+| 前端 | 23、41～42 | Fiber、Hooks 闭包、Vue 3 响应式、Web Vitals、工程化 |
 
-**5. 今天的代码**：按熟练度和证据数分环。注意规则：**能讲原理但证据少于 3 个，也进不了"采用"**，因为简历第一行的东西一定会被深挖。提醒里有两类：热门但 12 周以上没用的（OpenAI Agents SDK），以及能写但证据少的（Celery、MCP、Docker 沙箱）。Temporal 进了"暂缓"，但第 361 天的路线里会把它和分布式基础一起放进第二季度。
+**打分规则**（今天的代码就是这个公式）：
 
-**面试这样答：**（被问"介绍一下你的技术栈"）我按层说。后端是 Python 3.12、FastAPI、SQLAlchemy 异步和 PostgreSQL，Worker 用 asyncio；LLM 这层是自己写的 OpenAI 兼容网关，RAG 用 pgvector 加 BM25 做混合检索、RRF 融合再 rerank；Agent 层用 LangGraph 做状态图和检查点，工具通过 MCP 接入；工程化上有任务表加租约做断点续跑、Docker 沙箱、OpenTelemetry Trace 和评测流水线。前端是我原来的主栈 React 和 TypeScript，负责流式展示和审批交互。
+- **周测正确率 30%**：到"复习"页和每周复盘的错题本统计。
+- **模拟面试均分 50%**：到"面试"页按类型看。面试最看能不能讲出来，所以权重最高。
+- **项目落地 20%**：主线项目里真做过就算 100，没做过算 0。
+- ≥ 85 精通（能讲给别人听），70～84 熟练（能独立干活），< 70 待补（进明年计划）。
+
+**两个最有用的信号**：
+
+- **最弱的 3 项**：明年第一季度的重点。常见是并发和 JVM，因为项目里很少真正遇到，只能靠刷题。补法是给项目造场景：压测时故意把线程池调小、用 Arthas 看一次真实的 GC 和线程栈。
+- **会做不会讲**：周测比面试分高 10 分以上，说明知识点认得，但组织不成回答。补法是每个高频题写一段 30 秒回答并录音，而不是再刷题。
+
+**T 型结构**：一竖是深度，一横是广度。你的第一竖是 7 年前端，这一年补了后端和 AI 的横线。资深全栈要再长出第二竖，建议选 **AI 应用工程化**（它和前端、后端都连得上，也是你项目里最有数据的部分）。
+
+**面试这样答：**这一年我从前端转到全栈，最大的成长是能独立负责一个 AI 应用的后端。我用数据给自己做过回顾：周测、模拟面试、项目三项加权，Java 基础、Redis、AI 应用到了 85 分以上，并发和 JVM 偏弱，因为项目里遇到得少。所以我在压测时专门造了线程池打满和 Full GC 的场景，用 jstack 和 GC 日志定位过。下一步打算把 AI 应用工程化做深，形成前端之外的第二个专长。
 
 ## 代码：一行一行敲
 
@@ -69,8 +69,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day360_tech_radar.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `SkillRadar.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -81,191 +81,201 @@ node study-days/day.js 360 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day360_tech_radar.py
+java SkillRadar.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 5 | `class Tech` |
-| 27 | `def ring()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 年度技术栈回顾：把全年用过的技术按"熟练度 + 证据 + 最近使用"分到技术雷达四个环（数据为示例）
-from dataclasses import dataclass
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 4～11 行
+#### 第 2 段 · 原文件第 3～8 行
 
-```python
-@dataclass(frozen=True)
-class Tech:
-    name: str
-    layer: str
-    level: int  # 1 用过、2 能独立写、3 能讲原理扛追问
-    evidence: int  # 仓库里能拿出来的证据数（里程碑、测试、压测数据）
-    last_week: int  # 最近一次在项目里用到是第几周
-    jd_hot: bool  # 目标岗位 JD 里是否高频出现
+```java
+// 年度技能雷达：把网站里的三类数据（周测正确率、模拟面试得分、项目有没有落地）合成一个分数
+public class SkillRadar {
+    // quiz：周测正确率；iv：该方向模拟面试均分；proj：项目里是否真做过（做过算 100）
+    record Skill(String name, int quiz, int iv, boolean proj) {
+        // 面试最看能不能讲出来，权重最高：周测 30%、面试 50%、项目 20%
+        int score() { return (quiz * 3 + iv * 5 + (proj ? 100 : 0) * 2) / 10; }
 ```
 
-#### 第 3 段 · 原文件第 13～25 行
+#### 第 3 段 · 原文件第 10～16 行
 
-```python
-STACK = [
-    Tech("FastAPI", "Python 后端", 3, 6, 52, True),
-    Tech("SQLAlchemy 2.0 异步", "Python 后端", 2, 4, 51, True),
-    Tech("Celery", "Python 后端", 2, 1, 27, False),
-    Tech("pgvector + 混合检索", "LLM / RAG", 3, 4, 47, True),
-    Tech("LangGraph", "Agent 核心", 3, 5, 51, True),
-    Tech("MCP", "Agent 核心", 2, 2, 46, True),
-    Tech("OpenAI Agents SDK", "Agent 核心", 1, 1, 24, True),
-    Tech("OpenTelemetry Trace", "Agent 工程化", 2, 3, 49, True),
-    Tech("Docker 沙箱", "Agent 工程化", 2, 2, 44, True),
-    Tech("Temporal", "Agent 工程化", 1, 0, 27, False),
-]
-NOW = 52
+```java
+        String level() {
+            int s = score();
+            if (s >= 85) return "精通（能讲给别人听）";
+            if (s >= 70) return "熟练（能独立干活）";
+            return "待补（列入明年计划）";
+        }
+    }
 ```
 
-#### 第 4 段 · 原文件第 27～33 行
+#### 第 4 段 · 原文件第 18～28 行
 
-```python
-def ring(t: Tech) -> str:
-    # 采用：能讲原理且有证据；试用：能写但证据少；评估：只是用过、但 JD 要；暂缓：不常用也不热门
-    if t.level == 3 and t.evidence >= 3:
-        return "采用 Adopt"
-    if t.level >= 2:
-        return "试用 Trial"
-    return "评估 Assess" if t.jd_hot else "暂缓 Hold"
+```java
+    public static void main(String[] args) {
+        List<Skill> skills = List.of(
+            new Skill("Java 基础", 92, 85, true),
+            new Skill("Spring", 85, 78, true),
+            new Skill("MySQL", 80, 72, true),
+            new Skill("Redis", 88, 80, true),
+            new Skill("并发", 70, 62, false),
+            new Skill("JVM", 75, 58, false),
+            new Skill("AI 应用", 90, 88, true),
+            new Skill("系统设计", 72, 65, true),
+            new Skill("前端", 95, 92, true));
 ```
 
-#### 第 5 段 · 原文件第 35～41 行
+#### 第 5 段 · 原文件第 30～33 行
 
-```python
-order = ["采用 Adopt", "试用 Trial", "评估 Assess", "暂缓 Hold"]
-groups: dict[str, list[Tech]] = {r: [] for r in order}
-for t in STACK:
-    groups[ring(t)].append(t)
-for r in order:
-    names = "、".join(t.name for t in groups[r]) or "-"
-    print(f"{r:<10} {names}")
+```java
+        for (Skill s : skills) {
+            String bar = "#".repeat(s.score() / 5); // 每个 # 代表 5 分，相当于雷达图的一根轴
+            System.out.printf("%s：%d 分 %s %s%n", s.name(), s.score(), bar, s.level());
+        }
 ```
 
-#### 第 6 段 · 原文件第 43～49 行
+#### 第 6 段 · 原文件第 35～36 行
 
-```python
-print("== 提醒 ==")
-for t in STACK:
-    idle = NOW - t.last_week
-    if idle >= 12 and t.jd_hot:  # 热门但 3 个月没碰，最容易在面试里露怯
-        print(f"⚠ {t.name}：{idle} 周没用，JD 高频，下一年第一季度补一个小 Demo")
-    elif t.level >= 2 and t.evidence <= 2:
-        print(f"· {t.name}：能写但证据只有 {t.evidence} 个，补测试或数据")
+```java
+        double avg = skills.stream().mapToInt(Skill::score).average().orElse(0);
+        System.out.printf("平均分：%.1f%n", avg);
+```
+
+#### 第 7 段 · 原文件第 38～40 行
+
+```java
+        // 最弱的 3 项就是明年的重点，按分数从低到高排
+        List<Skill> weak = skills.stream().sorted(Comparator.comparingInt(Skill::score)).limit(3).toList();
+        System.out.println("明年重点：" + String.join("、", weak.stream().map(Skill::name).toList()));
+```
+
+#### 第 8 段 · 原文件第 42～46 行
+
+```java
+        // 面试分比周测低 10 分以上：知识点会做题但讲不出来，要多练表达
+        skills.stream().filter(s -> s.quiz() - s.iv() >= 10)
+            .forEach(s -> System.out.println("会做不会讲：" + s.name() + "（周测 " + s.quiz() + "，面试 " + s.iv() + "）"));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-采用 Adopt   FastAPI、pgvector + 混合检索、LangGraph
-试用 Trial   SQLAlchemy 2.0 异步、Celery、MCP、OpenTelemetry Trace、Docker 沙箱
-评估 Assess  OpenAI Agents SDK
-暂缓 Hold    Temporal
-== 提醒 ==
-· Celery：能写但证据只有 1 个，补测试或数据
-· MCP：能写但证据只有 2 个，补测试或数据
-⚠ OpenAI Agents SDK：28 周没用，JD 高频，下一年第一季度补一个小 Demo
-· Docker 沙箱：能写但证据只有 2 个，补测试或数据
+Java 基础：90 分 ################## 精通（能讲给别人听）
+Spring：84 分 ################ 熟练（能独立干活）
+MySQL：80 分 ################ 熟练（能独立干活）
+Redis：86 分 ################# 精通（能讲给别人听）
+并发：52 分 ########## 待补（列入明年计划）
+JVM：51 分 ########## 待补（列入明年计划）
+AI 应用：91 分 ################## 精通（能讲给别人听）
+系统设计：74 分 ############## 熟练（能独立干活）
+前端：94 分 ################## 精通（能讲给别人听）
+平均分：78.0
+明年重点：JVM、并发、系统设计
+会做不会讲：JVM（周测 75，面试 58）
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-今天代码里哪些技术进了"采用 Adopt"？
+```python
+new Skill("并发", 70, 62, false).score()
+// score = (quiz×3 + iv×5 + (proj ? 100 : 0)×2) / 10，整数除法
+```
 
-- A. FastAPI、pgvector + 混合检索、LangGraph
-- B. FastAPI、MCP、Docker 沙箱
-- C. 全部
+- A. 52
+- B. 66
+- C. 72
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。条件是熟练度 3 且证据 &gt;= 3。
+**正确答案：A**。(210 + 310 + 0) / 10 = 52。没有项目落地，直接少了 20 分。
 
 </details>
 
 ### 2. 先作答
 
-OpenAI Agents SDK 被提醒的原因是？
+某方向周测 90 分，模拟面试只有 60 分，最该做什么？
 
-- A. 证据太多
-- B. 28 周没用、JD 高频
-- C. 版本太新
+- A. 再刷一遍题库
+- B. 把高频题写成 30 秒回答并录音练表达
+- C. 换一个方向学
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。NOW 52 − last_week 24 = 28 周，且 jd_hot 为 True。
+**正确答案：B**。题会做但讲不出来，问题在表达和组织，刷题解决不了。
 
 </details>
 
 ### 3. 先作答
 
-Pydantic 在前端世界最接近的是？
+T 型人才里的"一竖"指什么？
 
-- A. zod
-- B. lodash
-- C. webpack
+- A. 会的技术种类多
+- B. 在一个领域有足够深度
+- C. 职级更高
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。都是运行时校验 + 类型推导。
+**正确答案：B**。一竖是深度，一横是广度。资深全栈通常要有两竖。
 
 </details>
 
 ### 4. 先作答
 
-面试时说到快速变化的库的 API，最稳妥的说法是？
+并发、JVM 分数偏低，最主要的原因通常是？
 
-- A. 按记忆讲最新的
-- B. 说明"以我用的 X 版本为准"，并说明锁版本和升级回归的做法
-- C. 说这个库不重要
+- A. 这两块太简单
+- B. 项目里很少真正遇到，只靠刷题
+- C. 面试不考
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。版本变化快，说清版本和升级策略显示工程经验。
+**正确答案：B**。补法是在项目里造场景：压测打满线程池、看真实 GC 日志和线程栈。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 技术雷达四个环？</summary>
+<details><summary>1. 技能评分用哪三类证据？</summary>
 
-采用（能讲原理 + 有证据）、试用（能写但证据少）、评估（只跑过 Demo 但需要）、暂缓（不常用也不热门）。
+周测正确率（会做）、模拟面试得分（讲得出）、项目落地（真做过），面试权重最高。
 
 </details>
 
-<details><summary>2. 怎么讲技术栈？</summary>
+<details><summary>2. 怎么回答"这一年最大的成长"？</summary>
 
-按层讲，每层一句"选了什么 + 为什么 + 一个数字"，不念清单。
+讲一个具体对比：之前不会什么、现在能独立做什么，用项目或数据证明，再说下一步补什么。
+
+</details>
+
+<details><summary>3. "会做不会讲"怎么补？</summary>
+
+周测比面试分高 10 分以上时，把高频题写成 30 秒回答并录音回听，而不是继续刷题。
 
 </details>
 
 ## 动手任务
 
-把你全年用过的技术（至少 12 项）填进今天代码的 `STACK`，诚实标熟练度和证据数，运行得到你的雷达。写 `yoke-agent/docs/career/tech-radar.md`：四个环各有哪些技术、每个"采用"的技术写一句"为什么选 + 一个数字"、提醒里的风险项各写一个补救动作。最后录一段 60 秒"介绍一下你的技术栈"。
+① 到"复习""面试""项目"页，统计你自己 9 个方向的周测正确率、面试均分、是否在项目落地。② 把 `SkillRadar.java` 的样例数据换成你的真实数据运行。③ 写 `java-365/annual/skill-radar.md`：贴输出，写最弱 3 项各自的原因和一个补法，写出"会做不会讲"的方向。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位 AI Agent 平台研发岗的面试官，第一题是"介绍一下你的技术栈"。规则：听我讲完后，挑我说的 3 个技术分别追问"为什么选它不选 X""你用的哪个版本、升级踩过什么坑""它的原理是什么"；如果我只是在念名词，直接指出；最后告诉我哪些技术我讲得像"采用"级别，哪些只像"试用"级别，建议我简历上怎么排序。
+我做了年度技能雷达（粘贴分数）。请你扮演面试官，挑我分数最低的两个方向，各问一道大厂高频题，等我回答后指出我答案里缺的关键点，再给我一个提示让我重答一次。不要直接给标准答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 360 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

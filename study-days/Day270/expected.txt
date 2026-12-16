@@ -1,12 +1,6 @@
-run-1:
-  结果: succeeded
-  配额=800 沙箱=['run-1'] 已部署=['run-1']
-run-2:
-  deploy 失败: 部署失败：镜像拉取超时，开始补偿
-  补偿 create_sandbox 第 1 次失败: sandbox 服务超时
-  补偿 create_sandbox 成功（第 2 次）
-  补偿 freeze_quota 成功（第 1 次）
-  结果: compensated
-  配额=800 沙箱=['run-1'] 已部署=['run-1']
-重复补偿后配额: 800
-Saga 日志: ['freeze_quota:run-1', 'create_sandbox:run-1', 'deploy:run-1', 'freeze_quota:run-2', 'create_sandbox:run-2', 'comp_create_sandbox:run-2', 'comp_freeze_quota:run-2']
+策略            成功      总成本(分)      平均时延     小模型占比
+all_large     10/10        40.0      1800ms         0/10
+all_small      5/10         3.0       400ms        10/10
+rule           9/10        21.5      1100ms         5/10
+cascade       10/10        23.0      1300ms         5/10
+规则路由翻车的任务: ['提取地址'] → 类型简单不等于题目简单，需要校验兜底

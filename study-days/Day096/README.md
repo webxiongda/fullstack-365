@@ -1,20 +1,21 @@
-# Day 096 · GraphRAG 与 Agentic RAG 概览
+# Day 096 · SSE 流式协议与多端渲染
 
-> 第 14 周 · RAG 评测与优化 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-03-19（周五） ｜ 类型：课程日
+> 第 14 周 · LLM 原理（面试向） ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-03-26（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 GraphRAG 和 Agentic RAG 各自解决什么问题、怎么工作、代价是什么，并用代码跑通图上多跳和多轮检索
+**今天学完你要能做到**：能手写一个符合规范的 SSE 解析器，说清 SSE 的报文格式、重连机制、和 WebSocket 的区别，以及部署时的缓冲坑
 
-**为什么值得学**：普通 RAG 对多跳问题和总结类问题很吃力；GraphRAG 和 Agentic RAG 是面试里的"进阶题"，Agentic RAG 也是下一阶段 Agent 的入口
+**为什么值得学**：大模型流式输出几乎都用 SSE；面试官常让你现场讲"分包怎么处理""EventSource 为什么不能用""为什么上线后不流式了"
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. GraphRAG 怎么工作？
-2. Agentic RAG 和普通 RAG 的区别？
+1. SSE 报文格式？
+2. 流式解析的三个要点？
+3. 线上流式不生效怎么排查？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,53 +23,75 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 知识图谱 | 用"实体 - 关系 - 实体"三元组表示知识，比如（张三，所属部门，研发部） |
-| GraphRAG | 入库时用 LLM 抽取实体关系建图，检索时沿图找相关内容 |
-| 社区摘要 | 把图里联系紧密的一群实体聚成"社区"，提前为每个社区写摘要，回答全局问题 |
-| Agentic RAG | 把检索做成工具，让模型自己决定搜什么、搜几次、什么时候停 |
-| 多跳 multi-hop | 答案要经过好几步推理才能拿到，每一步依赖上一步的结果 |
+| SseEmitter | Spring MVC 里推送 SSE 的对象，send 一次推一条 |
+| executor.submit | 把任务交给线程池在后台跑，不占住当前请求线程 |
+| WebFlux / Flux | Spring 响应式框架；Flux 是异步元素流，像 Observable |
+| ReadableStream | 浏览器的流对象，fetch 的 res.body 就是它，可一块块读 |
+| X-Accel-Buffering | 响应头，设为 no 让 Nginx 不缓冲、收到就转发 |
+| HTTP/2 | 同一连接上并发多个请求（多路复用），没有每域名 6 个连接的限制 |
+| \uFFFD | Unicode 替换字符 �，解码遇到非法字节时显示它 |
 
-**结论**：普通 RAG 是"**一次检索、一次生成**"，适合单跳事实题。**GraphRAG** 用入库时建好的关系图解决多跳和全局总结；**Agentic RAG** 用多轮检索 + 模型决策解决多跳和复杂问题。两者都更贵、更慢，先用评测集证明普通 RAG 不够再上。
+**结论**：SSE 就是一个**不关闭的 HTTP 响应**，服务端按固定文本格式一段段往里写。解析的关键只有三条：**按行切**、**空行表示一个事件结束**、**不完整的行和半个汉字要留到下一块**。
 
-**1. 普通 RAG 为什么答不好多跳题**：问"YokePro 负责人所在部门的报销上限"，答案要走三步：YokePro → 张三 → 研发部 → 800 元。一次检索时，第二跳"张三属于研发部"里没有问题中的任何关键词，很难被召回。今天代码一次检索拿到 c1 和 c3，**缺了 c2**，而 c3 只是因为同分时 id 排在 c4（市场部）前面碰巧选对，换个顺序就答错了。
-
-**2. GraphRAG 怎么做（以微软 GraphRAG 的思路为准）**
-
-1. **入库**：每个切片让 LLM 抽取实体和关系，合并同名实体，建成图；每条边记住出自哪个切片（今天 TRIPLES 的第 4 列），回答时才能引用。
-2. **聚社区**：用 Leiden 等社区发现算法把图分成若干群，为每个社区生成摘要。
-3. **Local Search**：问题里有具体实体时，从实体出发沿边走几跳，收集相关的三元组和原始切片。今天的 `graph_walk` 就是这个，三跳拿到 800 元和证据 c1、c2、c3。
-4. **Global Search**：问"所有报销制度有什么共同点"这种全局问题，对社区摘要做 map-reduce，普通 RAG 的 top 5 根本覆盖不了。
-
-**代价**：入库时每个切片都要调 LLM 抽取，成本是普通 RAG 的几倍到几十倍；文档更新后图要增量维护；实体合并（"张三""张总""zhangsan"）容易出错。轻量方案有 LightRAG 等，入库成本低一些。
-
-**3. Agentic RAG 怎么做**：把 `search(query)` 做成第 10 周学的工具，模型在循环里决定下一步：
+**1. 报文格式**
 
 ```
-while 步数 < 上限:
-    动作 = 模型(问题 + 已经检索到的内容)
-    if 动作 == 回答: 校验引用 → 返回
-    if 动作 == 检索: 结果 = search(动作.query)，追加到消息里
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Connection: keep-alive
+
+: ping                      ← 冒号开头是注释，常用作心跳防止代理断开
+id: 2                       ← 事件 id，断线重连时浏览器放进 Last-Event-ID 请求头
+event: usage                ← 事件类型，不写默认是 message
+data: {"prompt_tokens":12,  ← 可以有多行 data，用换行拼起来
+data: "completion_tokens":5}
+retry: 3000                 ← 建议的重连间隔（毫秒）
+                            ← 空行：这个事件结束，派发出去
 ```
 
-今天的代码里，模型三次检索分别拿到 c1、c2、c3，第 4 步回答并引用这三个片段。程序检查引用的片段**是不是自己真的检索到的**（"非法引用"为空才通过）。几个必须有的护栏：**最大步数**（防止一直搜）、**每步超时**、**总 token 预算**、**引用校验**。这其实就是一个最小的 Agent Loop，第 17 周会正式手写。
+- 字段格式是 `名字: 值`，冒号后面**只去掉一个空格**。
+- 行尾可能是 `\n`、`\r\n` 或 `\r`，都要兼容。
+- OpenAI 风格的接口最后会发 `data: [DONE]`，这是厂商约定，不是 SSE 标准。
 
-**4. 相关的变体**
+**2. 为什么大模型场景不用 EventSource**
 
-- **Self-RAG**：模型自己判断要不要检索、检索结果有没有用、答案是否被支持。
-- **Corrective RAG（CRAG）**：先给检索结果打分，质量差就改写问题重搜，或者转去网页搜索。
-- **路由**：先判断问题类型，事实题走普通 RAG，多跳走 Agentic，总结题走 GraphRAG Global。
+- 浏览器自带的 `EventSource` 只能发 **GET**，不能带请求体，也不能自定义请求头（没法放 Authorization）。
+- 所以实际都是 `fetch` POST + `response.body.getReader()` 自己解析，也就是今天代码做的事；停止生成用 `AbortController`。
+- 解码要用 `new TextDecoder().decode(chunk, { stream: true })`，否则被切开的中文会变成乱码（代码里 7 字节一块，汉字一定被切断，结果依然正确）。
 
-**5. 怎么选**
+**3. SSE 和 WebSocket 怎么选**
 
-| 方案 | 擅长 | 代价 | 什么时候用 |
-| --- | --- | --- | --- |
-| 普通 RAG | 单跳事实题 | 最低，1 次检索 + 1 次生成 | 默认方案，大部分 FAQ 和制度问答 |
-| GraphRAG | 实体关系多跳、全局总结 | 入库很贵，图要维护 | 实体关系密集的领域（组织架构、供应链、案件） |
-| Agentic RAG | 多跳、需要追问的复杂问题 | 时延和 token 是普通 RAG 的几倍，结果不稳定 | 问题复杂、用户能接受多等几秒 |
+|  | SSE | WebSocket |
+| --- | --- | --- |
+| 方向 | 服务端 → 客户端单向 | 双向 |
+| 协议 | 普通 HTTP，网关、鉴权、日志都能复用 | 升级成独立协议 |
+| 重连 | EventSource 自带，配合 Last-Event-ID 续传 | 自己实现 |
+| 适合 | 大模型输出、通知、进度 | 聊天室、协同编辑、游戏 |
 
-**在 YokeAgent 里**：第 13～16 周先做好普通 RAG 并用评测集打底；评测里多跳题明显偏低时，在 Agent 阶段把知识库检索注册成工具（`kb_search`），由 Agent 多轮调用，这就是 Agentic RAG，不需要另起一套。
+大模型对话是"一问一答、答案很长"，用 SSE 正合适。注意 HTTP/1.1 下浏览器对同一域名最多 6 个连接，多开几个流式标签页会卡住，HTTP/2 没有这个问题。
 
-**面试这样答：**普通 RAG 一次检索一次生成，多跳题的中间环节因为没有问题里的关键词很难被召回，总结类问题 top k 也覆盖不了。GraphRAG 在入库时用 LLM 抽实体关系建图并做社区摘要，局部问题沿图多跳，全局问题对社区摘要做 map-reduce，代价是入库成本高、图要维护。Agentic RAG 把检索做成工具，让模型多轮决定搜什么，配合最大步数、超时、token 预算和引用校验。我的做法是普通 RAG 打底，用评测集证明多跳题不行再按问题类型路由到这两种方案。
+**4. 服务端与部署**
+
+```
+// Spring MVC：SseEmitter
+@GetMapping(value = "/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+public SseEmitter chat(String q) {
+    SseEmitter emitter = new SseEmitter(300_000L);           // 超时 5 分钟
+    executor.submit(() -> {
+        for (String delta : llm.stream(q)) emitter.send(SseEmitter.event().data(delta));
+        emitter.complete();
+    });
+    return emitter;
+}
+// Spring WebFlux / Spring AI：直接返回 Flux<String>
+```
+
+- Nginx：`proxy_buffering off`，或者响应头加 `X-Accel-Buffering: no`；调大 `proxy_read_timeout`。
+- 关掉对这个接口的 gzip 压缩和 CDN 缓存，它们也会把数据攒起来。
+- 客户端断开（用户点停止）时，服务端要能感知并取消对大模型的请求，否则还在白白消耗 Token。
+
+**面试这样答：**SSE 是基于 HTTP 的单向推送，响应类型是 text/event-stream，每个事件由 data、event、id、retry 字段组成，以空行结束，冒号开头是注释可做心跳。大模型接口要 POST 并带鉴权头，所以不用 EventSource，而是 fetch 读 ReadableStream 自己解析：用缓冲区按行切分，不完整的行留到下一块，TextDecoder 开 stream 模式处理被切开的多字节字符，用 AbortController 停止。部署时要关掉 Nginx 缓冲和压缩、调大超时，客户端断开时服务端要取消上游请求。
 
 ## 代码：一行一行敲
 
@@ -77,8 +100,8 @@ while 步数 < 上限:
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day96_graph_agentic_rag.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.mjs` | 完整参考代码，运行输出就是课程真实输出 |
+| `sse.mjs` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -89,204 +112,196 @@ node study-days/day.js 96 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day96_graph_agentic_rag.py
+node sse.mjs
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 14 | `def graph_walk()` |
-| 21 | `def keyword_search()` |
-| 36 | `def fake_llm()` |
-| 39 | `def agentic_rag()` |
+| 2 | `const raw` |
+| 10 | `const bytes` |
+| 11 | `const chunks` |
+| 14 | `function createParser` |
+| 41 | `const feed` |
 
-### 分段参考（共 8 段，建议每段敲完保存一次）
+### 分段参考（共 5 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～7 行
 
-```python
-# GraphRAG：用三元组图做多跳；Agentic RAG：让（假）模型决定搜什么、搜几次、什么时候停
-import json
-from collections import defaultdict
+```javascript
+// SSE 解析器：处理分包、UTF-8 多字节被切开、注释心跳、event / id 字段、多行 data、[DONE]
+const raw = ': ping\n\n' +                                       // 冒号开头是注释，常用作心跳
+  'id: 1\nevent: message\ndata: {"delta":"你好"}\n\n' +
+  'id: 2\ndata: {"delta":"，世界"}\n\n' +
+  'event: usage\ndata: {"prompt_tokens":12,\ndata: "completion_tokens":5}\n\n' +   // 多行 data 用 \n 拼接
+  'retry: 3000\n\n' +
+  'data: [DONE]\n\n'
 ```
 
-#### 第 2 段 · 原文件第 5～12 行
+#### 第 2 段 · 原文件第 9～12 行
 
-```python
-CHUNKS = {"c1": "YokePro 项目的负责人是张三。", "c2": "张三属于研发部。",
-          "c3": "研发部的差旅报销上限是每晚 800 元。", "c4": "市场部的差旅报销上限是每晚 600 元。"}
-# GraphRAG 入库时让 LLM 从每个切片抽取 (实体, 关系, 实体)，这里直接写出抽取结果
-TRIPLES = [("YokePro", "负责人", "张三", "c1"), ("张三", "所属部门", "研发部", "c2"),
-           ("研发部", "报销上限", "每晚 800 元", "c3"), ("市场部", "报销上限", "每晚 600 元", "c4")]
-GRAPH: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-for h, r, t, src in TRIPLES:
-    GRAPH[h].append((r, t, src))
+```javascript
+// 模拟网络：把字节流切成 7 字节一块，中文（3 字节）一定会被切断
+const bytes = new TextEncoder().encode(raw)
+const chunks = []
+for (let i = 0; i < bytes.length; i += 7) chunks.push(bytes.slice(i, i + 7))
 ```
 
-#### 第 3 段 · 原文件第 14～19 行
+#### 第 3 段 · 原文件第 14～29 行
 
-```python
-def graph_walk(start: str, relations: list[str]) -> tuple[str, list[str]]:
-    node, path = start, []
-    for rel in relations:                      # 沿着关系一跳一跳走，每跳记下证据片段
-        r, node, src = next(e for e in GRAPH[node] if e[0] == rel)
-        path.append(src)
-    return node, path
+```javascript
+function createParser(onEvent) {
+  const decoder = new TextDecoder()
+  let buffer = '', ev = { event: 'message', data: [], id: null }, lastId = null, retry = null
+  return function feed(chunk) {
+    buffer += decoder.decode(chunk, { stream: true })      // stream: true 会暂存半个汉字的字节
+    let nl
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).replace(/\r$/, '')
+      buffer = buffer.slice(nl + 1)                         // 不完整的最后一行留在 buffer 里
+      if (line === '') {                                    // 空行 = 一个事件结束
+        if (ev.data.length) onEvent({ ...ev, data: ev.data.join('\n'), lastId })
+        ev = { event: 'message', data: [], id: null }
+        continue
+      }
+      if (line.startsWith(':')) continue                    // 注释 / 心跳
+      const i = line.indexOf(':')
 ```
 
-#### 第 4 段 · 原文件第 21～23 行
+#### 第 4 段 · 原文件第 30～38 行
 
-```python
-def keyword_search(q: str, k: int = 2) -> list[str]:
-    score = {cid: sum(w in t for w in q.split()) for cid, t in CHUNKS.items()}
-    return [cid for cid in sorted(score, key=lambda c: (-score[c], c)) if score[cid] > 0][:k]
+```javascript
+      const field = i < 0 ? line : line.slice(0, i)
+      const value = i < 0 ? '' : line.slice(i + 1).replace(/^ /, '')   // 冒号后只去掉一个空格
+      if (field === 'data') ev.data.push(value)
+      else if (field === 'event') ev.event = value
+      else if (field === 'id') lastId = value               // 断线重连时放进 Last-Event-ID 请求头
+      else if (field === 'retry') { retry = +value; console.log(`服务端建议重连间隔 ${retry}ms`) }
+    }
+  }
+}
 ```
 
-#### 第 5 段 · 原文件第 25～27 行
+#### 第 5 段 · 原文件第 40～50 行
 
-```python
-question = "YokePro 负责人 所在部门 报销上限"
-print("一次检索 top2:", keyword_search(question), "<- 缺第二跳 c2；c3 只是同分时碰巧排在 c4 前面")
-print("图上三跳:", graph_walk("YokePro", ["负责人", "所属部门", "报销上限"]))
-```
-
-#### 第 6 段 · 原文件第 29～37 行
-
-```python
-# Agentic RAG：假模型按脚本输出"下一步动作"，真实项目里就是带 search 工具的 tool calling
-SCRIPT = iter([
-    {"action": "search", "query": "YokePro 负责人"},
-    {"action": "search", "query": "张三 属于"},
-    {"action": "search", "query": "研发部 报销上限"},
-    {"action": "answer", "text": "每晚 800 元", "cite": ["c1", "c2", "c3"]},
-])
-def fake_llm(messages: list[dict]) -> dict:
-    return next(SCRIPT)
-```
-
-#### 第 7 段 · 原文件第 39～50 行
-
-```python
-def agentic_rag(question: str, max_steps: int = 5) -> dict:
-    messages, seen = [{"role": "user", "content": question}], []
-    for step in range(1, max_steps + 1):       # 一定要有步数上限，防止模型一直搜下去
-        act = fake_llm(messages)
-        if act["action"] == "answer":
-            missing = [c for c in act["cite"] if c not in seen]   # 只能引用自己真正检索到的片段
-            return {"answer": act["text"], "steps": step, "cite": act["cite"], "非法引用": missing}
-        hits = keyword_search(act["query"], k=1)
-        seen += hits
-        print(f"第 {step} 步 search({act['query']}) -> {hits} {CHUNKS[hits[0]]}")
-        messages.append({"role": "tool", "content": json.dumps({h: CHUNKS[h] for h in hits}, ensure_ascii=False)})
-    return {"answer": "不知道", "steps": max_steps, "cite": [], "非法引用": []}
-```
-
-#### 第 8 段 · 原文件第 52 行
-
-```python
-print(agentic_rag("YokePro 负责人所在部门的差旅报销上限是多少？"))
+```javascript
+let text = '', events = 0
+const feed = createParser(e => {
+  events++
+  if (e.data === '[DONE]') return console.log('收到 [DONE]，结束')
+  const json = JSON.parse(e.data)
+  if (e.event === 'usage') return console.log(`[usage] 输入 ${json.prompt_tokens} / 输出 ${json.completion_tokens} token`)
+  text += json.delta
+  console.log(`[${e.event}#${e.lastId}] +${json.delta}`)
+})
+for (const c of chunks) feed(c)
+console.log(`共 ${chunks.length} 个数据块，${events} 个事件，拼出：${text}`)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-一次检索 top2: ['c1', 'c3'] <- 缺第二跳 c2；c3 只是同分时碰巧排在 c4 前面
-图上三跳: ('每晚 800 元', ['c1', 'c2', 'c3'])
-第 1 步 search(YokePro 负责人) -> ['c1'] YokePro 项目的负责人是张三。
-第 2 步 search(张三 属于) -> ['c2'] 张三属于研发部。
-第 3 步 search(研发部 报销上限) -> ['c3'] 研发部的差旅报销上限是每晚 800 元。
-{'answer': '每晚 800 元', 'steps': 4, 'cite': ['c1', 'c2', 'c3'], '非法引用': []}
+[message#1] +你好
+[message#2] +，世界
+[usage] 输入 12 / 输出 5 token
+服务端建议重连间隔 3000ms
+收到 [DONE]，结束
+共 27 个数据块，4 个事件，拼出：你好，世界
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 今天代码：一次关键词检索 top2
-print(keyword_search("YokePro 负责人 所在部门 报销上限"))
-```
+SSE 中，一个事件在什么时候结束？
 
-- A. ['c1', 'c2']
-- B. ['c1', 'c3']
-- C. ['c3', 'c4']
+- A. 遇到 data: 行
+- B. 遇到空行
+- C. 遇到 [DONE]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。c1 命中 YokePro 和负责人得 2 分；c3、c4 都只命中"报销上限"得 1 分，同分按 id 排，c3 在前。c2 一个词都没命中。
+**正确答案：B**。空行触发派发；[DONE] 只是 OpenAI 风格接口的约定。
 
 </details>
 
 ### 2. 先作答
 
-"把所有部门的报销制度对比总结一下"，最适合哪种方案？
+调大模型流式接口为什么一般不用 EventSource？
 
-- A. 普通 RAG top 5
-- B. GraphRAG 的 Global Search（社区摘要 map-reduce）
-- C. 只用 BM25
+- A. EventSource 不支持中文
+- B. 只能 GET，不能带请求体和自定义 Authorization 头
+- C. 浏览器不支持
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。全局总结类问题需要覆盖大量文档，top 5 不够；社区摘要提前做好了聚合。
+**正确答案：B**。所以用 fetch + ReadableStream 手动解析。
 
 </details>
 
 ### 3. 先作答
 
-Agentic RAG 里最不能少的护栏是？
+decoder.decode(chunk) 不加 { stream: true }，可能出现？
 
-- A. 更长的系统提示词
-- B. 最大步数、超时和 token 预算
-- C. 更高的 temperature
+- A. 没有区别
+- B. 被切开的中文变成乱码 \uFFFD
+- C. 解析速度变慢
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。模型可能一直搜下去或越搜越偏，必须有步数和预算上限，到了上限就收尾或回答不知道。
+**正确答案：B**。一个汉字 3 字节，跨块时不开 stream 模式会被当成非法字节。
 
 </details>
 
 ### 4. 先作答
 
-GraphRAG 相比普通 RAG 最大的代价在哪？
+"data:  hello"（冒号后两个空格），解析出的值是？
 
-- A. 检索时要用 GPU
-- B. 入库时每个切片都要调 LLM 抽取实体关系，成本高，图还要维护
-- C. 不能引用来源
+- A. "hello"
+- B. " hello"（保留一个空格）
+- C. "  hello"
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。建图要对每个切片调 LLM，文档更新后要增量维护图，实体合并也容易出错。
+**正确答案：B**。规范只去掉冒号后的第一个空格。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. GraphRAG 怎么工作？</summary>
+<details><summary>1. SSE 报文格式？</summary>
 
-入库时 LLM 抽取实体关系建图并聚社区写摘要；局部问题从实体出发沿边多跳，全局问题对社区摘要做 map-reduce。
+text/event-stream，字段 data / event / id / retry，空行结束一个事件，冒号开头是注释。
 
 </details>
 
-<details><summary>2. Agentic RAG 和普通 RAG 的区别？</summary>
+<details><summary>2. 流式解析的三个要点？</summary>
 
-普通 RAG 一次检索一次生成；Agentic RAG 把检索做成工具，模型多轮决定搜什么、何时停，要配步数、超时、预算和引用校验。
+缓冲区按行切分、不完整行留到下一块；TextDecoder stream 模式；空行派发事件。
+
+</details>
+
+<details><summary>3. 线上流式不生效怎么排查？</summary>
+
+Nginx proxy_buffering / X-Accel-Buffering、gzip 压缩、CDN 缓存、超时，服务端是否及时 flush。
 
 </details>
 
 ## 动手任务
 
-在今天的代码上：① 给 `TRIPLES` 加一条（李四，所属部门，市场部）和（YokeLite，负责人，李四），用 `graph_walk` 回答"YokeLite 负责人所在部门的报销上限"；② 把 `SCRIPT` 改成模型一直输出 search，确认 `max_steps=3` 时返回"不知道"。交付：代码 + 两段输出。
+在 `sse.mjs` 里把切块大小改成 1 字节和 1000 字节各跑一次，确认结果一样；再支持 `\r\n` 和单独的 `\r` 换行（把 raw 里的换行全部替换成 \r\n 测试）；最后加一个 `AbortController` 模拟：收到第 2 个事件后调用 abort，停止喂数据并打印"用户已停止"。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 GraphRAG 和 Agentic RAG（粘贴代码）。请你扮演架构评审，给我 3 个业务场景（比如公司制度问答、供应链关系查询、法律案件分析），每次一个，让我判断用普通 RAG、GraphRAG 还是 Agentic RAG，并说出代价；我答完你追问一个反例，不要直接给答案。
+我今天学了 SSE 协议细节，写了一个解析器（粘贴在下面）。请你像大厂前端面试官那样出 3 个刁钻的输入用例（例如跨块的 \r\n、没有 data 的事件、超长单行），让我判断我的解析器会输出什么。我答完后你再告诉我是否正确、规范怎么规定，不要直接改我的代码。
+我的代码：（粘贴）
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 96 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

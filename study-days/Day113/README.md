@@ -1,69 +1,61 @@
-# Day 113 · Agent 和普通 LLM 调用的区别
+# Day 113 · Agent 与 ReAct 模式
 
-> 第 17 周 · Agent 入门 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-04-05（周一） ｜ 类型：课程日
+> 第 17 周 · Agent 与 MCP（Java 视角） ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-04-12（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清普通 LLM 调用、写死流程的 Workflow 和 Agent 的区别，并用一个假模型把三种做法跑一遍
+**今天学完你要能做到**：能用"想 → 做 → 看"的循环讲清 ReAct，并手写一个带最大步数保护的 Agent 主循环
 
-**为什么值得学**："你理解的 Agent 是什么"几乎是 Agent 岗的第一道面试题；从这周起 YokeAgent 要从"问答应用"升级成"会自己做事的执行平台"
+**为什么值得学**：AI 应用岗必问"Agent 和普通对话有什么区别、怎么防死循环"；所有 Agent 框架（LangChain、Spring AI、OpenAI Agents SDK）底层都是这个循环
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Agent 和普通 LLM 调用的本质区别？
-2. Agent 由哪几部分组成？
-3. 什么时候不用 Agent？
+1. ReAct 是什么？
+2. Agent 循环要有哪些护栏？
+3. 模型会自己执行工具吗？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-| 名词 | 一句话人话解释 |
-| --- | --- |
-| Agent 智能体 | 让模型在一个循环里自己决定"下一步调哪个工具、什么时候结束"的程序 |
-| Tool Calling 工具调用 | 模型不直接回答，而是返回"我要调 get_weather，参数是 city=武汉"，由你的代码去执行（第 10 周学过） |
-| Workflow 工作流 | 步骤由开发者写死，模型只是其中的一个或几个节点，比如"先检索再总结" |
-| 控制流 | "下一步做什么"由谁决定。写死在代码里是 Workflow，交给模型决定是 Agent |
-| Agent Runtime | 跑 Agent 循环的那层基础设施：调模型、执行工具、记录步骤、决定何时停止 |
-| 停止条件 | 循环什么时候结束：模型给出最终回答、步数用完、预算用完、超时、检测到死循环 |
+**结论**：Agent = 大模型 + 工具 + 循环。ReAct（Reason + Act）让模型在一个循环里交替做三件事：**想**（Thought）下一步做什么 → **做**（Action）调用一个工具 → **看**（Observation）工具返回了什么。把观察结果追加进上下文，再进入下一轮，直到模型认为信息够了，给出最终答案。
 
-**结论**：区别不在于"用没用工具"，而在于**控制流在谁手里**。普通调用是一次函数调用；Workflow 是开发者把步骤写死；Agent 是把"下一步做什么"交给模型，程序只负责执行和兜底。
+**和普通对话的区别**：普通对话一问一答，模型只能用训练时学到的知识；Agent 能查库、调接口、算数，答案建立在"现查"的事实上，也能完成多步任务。
 
-**1. 三种做法放在一起看（今天的代码就是这三段）**
+| 组成 | 做什么 | 前端类比 |
+| --- | --- | --- |
+| 模型决策 | 读问题 + 历史观察，输出下一步 | reducer：(state, action) => next |
+| 工具 | 名字 + 参数 JSON Schema + 实现函数 | 注册在对象上的 API 函数 |
+| 循环控制器 | 你写的 while 循环：执行工具、拼接观察 | redux-saga 里的 while(true) |
+| 终止条件 | 给出答案 / 超过最大步数 / 超过 token 预算 | 请求超时 |
 
-|  | 普通调用 | Workflow | Agent |
-| --- | --- | --- | --- |
-| 模型调用次数 | 固定 1 次 | 固定 N 次（代码里写死） | 不固定，模型决定 |
-| 能拿到外部数据吗 | 不能，只能凭训练数据猜 | 能，但只能走预设的路 | 能，路线自己选 |
-| 可预测性 | 最高 | 高，好测试 | 低，同一问题可能走不同路线 |
-| 成本和时延 | 最低 | 可预估 | 上不封顶，必须设上限 |
-| 典型场景 | 翻译、改写、分类 | RAG 问答、固定审批流 | 排查故障、写代码、跨系统办事 |
+#### 核心讲解
 
-代码第 2 段的问题在于：开发者提前决定了"先查天气"。如果用户问的是"团建要不要改期"，真正该先查的是**日程**，Workflow 想不到；第 3 段 Agent 自己先查日程、再查天气，步数也是它决定的。
+**真实项目怎么写**：早期 ReAct 让模型输出 "Action: weather[深圳]" 这样的文本再用正则解析，很容易解析失败。现在统一用厂商的 **Function Calling（Tool Calling）**：请求里带 `tools` 列表，模型返回结构化的 `tool_calls`，你执行后用 `role: "tool"` 的消息把结果回传。循环结构不变，只是 Action 从文本变成了 JSON。
 
-**2. Agent 的四个组成部分**
+```
+while (step++ < maxSteps) {
+  const res = await llm({ messages, tools })
+  const call = res.tool_calls?.[0]
+  if (!call) return res.content                 // 不再要工具 = 最终答案
+  const out = await TOOLS[call.name](JSON.parse(call.arguments))
+  messages.push(res, { role: 'tool', tool_call_id: call.id, content: out })
+}
+```
 
-- **模型**：负责"想"，决定下一步。
-- **工具**：负责"做"，查数据库、调 API、读文件。工具的说明书（JSON Schema）写得好不好，直接决定模型会不会用。
-- **上下文 / 记忆**：messages 列表，装着用户问题、每一步的工具调用和结果。模型每次都靠它知道"做到哪了"。
-- **循环和停止条件**：Runtime 的核心。模型可能永远不停、可能反复调同一个工具，所以工程上的重点是**什么时候让它停**。
+**注意**：模型从来不会自己执行工具，它只输出"我想调用什么"。真正执行的是你的代码，所以权限控制也必须在你这一侧做（第 117 天细讲）。
 
-**3. 用前端的话理解**：普通调用像一次 `fetch`；Workflow 像写死的 `await a(); await b();` 链；Agent 像一个 `while` 循环，每一轮服务端告诉你"下一步调哪个接口"，你照做并把结果带回去，直到服务端说"结束"。你写的那层循环就是 Runtime。
+**工程上必须有的护栏**：
 
-**4. 什么时候不该用 Agent**：步骤固定、能写成流程图的需求（比如"上传文档 → 切片 → 入库"），用 Workflow 更便宜、更稳、更好测。Anthropic 的 Building effective agents 一文也是这个建议：先用最简单的方案，只有步骤真的无法预先确定时才上 Agent。面试里能主动说出这一点，比只会夸 Agent 加分。
+- **最大步数**：模型可能反复调同一个工具死循环。示例里 maxSteps=2 时直接停下，返回已知信息。
+- **工具出错当观察**：工具报错不要直接抛异常结束，把错误文本喂回去，模型经常能自己换参数重试。
+- **可观测**：每一步的 Thought / Action / Observation 都写 trace 日志，排查"模型为什么这么做"全靠它。
+- **成本和延迟**：每一轮都要把完整历史再发一遍，步数越多越贵越慢。能一步查完的就别拆三步。
 
-**5. Agent 带来的新问题（这两周要解决的）**
-
-- 不停：模型一直调工具不交卷，要有**步数上限、token 预算、总超时**（第 116 天）。
-- 乱调：调不存在的工具、参数写错、同一调用反复来，要**把错误回传**并做**死循环检测**（第 117 天）。
-- 乱做：删库、退款这类操作不能由模型说了算，要**工具分级 + 人工确认**（第 123 天）。
-
-**在 YokeAgent 里**：第 16 周上线的知识库问答是 Workflow（检索 → 拼提示词 → 生成）。从 M17 开始，YokeAgent 有了 run / step 的概念：一次任务是一个 run，模型的每次决定和工具调用是一个 step，全部写进数据库，前端可以回放 Agent 每一步做了什么。
-
-**面试这样答：**我区分 Agent 和普通调用的标准是控制流在谁手里。普通调用是一问一答；Workflow 是开发者把步骤写死，模型只做其中一环；Agent 是模型在循环里根据工具结果决定下一步调什么、什么时候结束。它适合步数事先不确定的任务，代价是不可预测、成本上不封顶，所以 Runtime 必须有步数、预算、超时和死循环检测。步骤能画成固定流程图的需求，我会优先用 Workflow。
+**面试这样答：**ReAct 是让大模型在循环里交替推理和行动：每一轮模型根据问题和已有观察决定调用哪个工具，程序执行工具，把结果作为 Observation 追加到上下文，再进入下一轮，直到模型给出最终答案。工程上我用 Function Calling 拿结构化的工具调用，设置最大步数和 token 预算防死循环，工具报错作为观察回传让模型自我纠正，每一步记 trace 方便排查。
 
 ## 代码：一行一行敲
 
@@ -72,8 +64,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day113_llm_vs_agent.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `ReactAgent.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -84,214 +76,184 @@ node study-days/day.js 113 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day113_llm_vs_agent.py
+java ReactAgent.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 4 | `def call()` |
-| 8 | `class FakeLLM` |
-| 10 | `def __init__()` |
-| 12 | `def chat()` |
-| 23 | `# 1.` |
-| 27 | `# 2.` |
-| 37 | `# 3.` |
-| 38 | `def run_agent()` |
-
-### 分段参考（共 8 段，建议每段敲完保存一次）
+### 分段参考（共 6 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```python
-# 同一个需求，三种做法：普通 LLM 调用 / 写死流程的工具调用 / Agent 循环
-import json
+```java
+import java.util.*;
+import java.util.function.Function;
 ```
 
 #### 第 2 段 · 原文件第 4～6 行
 
-```python
-def call(i: int, name: str, args: dict) -> dict:  # 构造 OpenAI 格式的 tool_call
-    return {"id": f"call_{i}", "type": "function",
-            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+```java
+public class ReactAgent {
+    // 模型每一步的决策：要么调用工具（action + input），要么给最终答案（answer）
+    record Step(String thought, String action, String input, String answer) {}
 ```
 
-#### 第 3 段 · 原文件第 8～15 行
+#### 第 3 段 · 原文件第 8～16 行
 
-```python
-class FakeLLM:
-    """按脚本依次返回固定回复，代替真实大模型（不联网、输出确定）"""
-    def __init__(self, script: list[dict]):
-        self.script, self.calls = script, 0
-    def chat(self, messages: list[dict]) -> dict:
-        reply = self.script[self.calls]
-        self.calls += 1
-        return {"role": "assistant", "content": reply.get("content"), "tool_calls": reply.get("tool_calls")}
+```java
+    // 工具注册表：名字 -> 函数，相当于前端的 { [name]: fn }
+    static final Map<String, Function<String, String>> TOOLS = new LinkedHashMap<>();
+    static {
+        TOOLS.put("weather", city -> Map.of("深圳", "28", "北京", "12").getOrDefault(city, "未知城市"));
+        TOOLS.put("calc", expr -> {
+            String[] p = expr.split("-");
+            return String.valueOf(Integer.parseInt(p[0].trim()) - Integer.parseInt(p[1].trim()));
+        });
+    }
 ```
 
-#### 第 4 段 · 原文件第 17～21 行
+#### 第 4 段 · 原文件第 18～26 行
 
-```python
-TOOLS = {
-    "get_weather": lambda city: {"city": city, "weather": "小雨", "temp": 12},
-    "list_events": lambda date: [{"time": "15:00", "title": "户外团建"}],
+```java
+    // 用固定规则代替大模型：看已有的观察结果，决定下一步（真实项目里这里是一次 LLM 调用）
+    static Step decide(String question, List<String> obs) {
+        return switch (obs.size()) {
+            case 0 -> new Step("要比较两地，先查深圳气温", "weather", "深圳", null);
+            case 1 -> new Step("再查北京气温", "weather", "北京", null);
+            case 2 -> new Step("两个数都有了，算差值", "calc", obs.get(0) + " - " + obs.get(1), null);
+            default -> new Step("信息够了，直接回答", null, null, "深圳比北京高 " + obs.get(2) + " 度");
+        };
+    }
+```
+
+#### 第 5 段 · 原文件第 28～43 行
+
+```java
+    // ReAct 主循环：Thought → Action → Observation，直到给出答案或超过最大步数
+    static String run(String question, int maxSteps) {
+        List<String> obs = new ArrayList<>();
+        for (int i = 1; i <= maxSteps; i++) {
+            Step s = decide(question, obs);
+            System.out.println("[" + i + "] Thought: " + s.thought());
+            if (s.answer() != null) return s.answer();
+            Function<String, String> tool = TOOLS.get(s.action());
+            // 工具不存在也不抛异常，把错误当成观察结果喂回去，让模型自己纠正
+            String o = tool == null ? "错误：没有工具 " + s.action() : tool.apply(s.input());
+            System.out.println("    Action: " + s.action() + "(" + s.input() + ")");
+            System.out.println("    Observation: " + o);
+            obs.add(o);
+        }
+        return "超过最大步数 " + maxSteps + "，停止并返回已知信息";
+    }
+```
+
+#### 第 6 段 · 原文件第 45～51 行
+
+```java
+    public static void main(String[] args) {
+        System.out.println("== maxSteps = 6 ==");
+        System.out.println("Final: " + run("深圳比北京高几度？", 6));
+        System.out.println("== maxSteps = 2 ==");
+        System.out.println("Final: " + run("深圳比北京高几度？", 2));
+    }
 }
-QUESTION = "明天下午的户外团建要不要改期？"
-```
-
-#### 第 5 段 · 原文件第 23～25 行
-
-```python
-# 1. 普通 LLM 调用：一问一答，模型拿不到真实数据，只能凭感觉回答
-llm = FakeLLM([{"content": "建议看看天气预报再决定。"}])
-print("[普通调用]", llm.chat([{"role": "user", "content": QUESTION}])["content"], "| 调用次数", llm.calls)
-```
-
-#### 第 6 段 · 原文件第 27～35 行
-
-```python
-# 2. 写死流程：开发者决定"先查天气，再总结"，步数固定为 2
-llm = FakeLLM([{"tool_calls": [call(1, "get_weather", {"city": "武汉"})]},
-               {"content": "明天小雨 12 度，建议改期。"}])
-msgs = [{"role": "user", "content": QUESTION}]
-first = llm.chat(msgs)
-tc = first["tool_calls"][0]
-result = TOOLS[tc["function"]["name"]](**json.loads(tc["function"]["arguments"]))
-msgs += [first, {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(result, ensure_ascii=False)}]
-print("[写死流程]", llm.chat(msgs)["content"], "| 调用次数", llm.calls)
-```
-
-#### 第 7 段 · 原文件第 37～50 行
-
-```python
-# 3. Agent：循环由模型决定下一步，直到它不再调用工具（这里模型自己决定先查日程、再查天气）
-def run_agent(llm: FakeLLM, question: str, max_steps: int = 5) -> str:
-    msgs = [{"role": "user", "content": question}]
-    for step in range(1, max_steps + 1):
-        reply = llm.chat(msgs)
-        msgs.append(reply)
-        if not reply["tool_calls"]:  # 没有工具调用 = 模型认为可以交卷了
-            return reply["content"]
-        for tc in reply["tool_calls"]:
-            name, args = tc["function"]["name"], json.loads(tc["function"]["arguments"])
-            out = TOOLS[name](**args)
-            print(f"  第 {step} 步 -> {name}({args}) = {out}")
-            msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(out, ensure_ascii=False)})
-    return "达到步数上限"
-```
-
-#### 第 8 段 · 原文件第 52～57 行
-
-```python
-llm = FakeLLM([{"tool_calls": [call(1, "list_events", {"date": "明天"})]},
-               {"tool_calls": [call(2, "get_weather", {"city": "武汉"})]},
-               {"content": "明天 15:00 有户外团建，但武汉小雨 12 度，建议改到室内或改期。"}])
-print("[Agent]")
-answer = run_agent(llm, QUESTION)
-print("[Agent]", answer, "| 调用次数", llm.calls)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-[普通调用] 建议看看天气预报再决定。 | 调用次数 1
-[写死流程] 明天小雨 12 度，建议改期。 | 调用次数 2
-[Agent]
-  第 1 步 -> list_events({'date': '明天'}) = [{'time': '15:00', 'title': '户外团建'}]
-  第 2 步 -> get_weather({'city': '武汉'}) = {'city': '武汉', 'weather': '小雨', 'temp': 12}
-[Agent] 明天 15:00 有户外团建，但武汉小雨 12 度，建议改到室内或改期。 | 调用次数 3
+== maxSteps = 6 ==
+[1] Thought: 要比较两地，先查深圳气温
+    Action: weather(深圳)
+    Observation: 28
+[2] Thought: 再查北京气温
+    Action: weather(北京)
+    Observation: 12
+[3] Thought: 两个数都有了，算差值
+    Action: calc(28 - 12)
+    Observation: 16
+[4] Thought: 信息够了，直接回答
+Final: 深圳比北京高 16 度
+== maxSteps = 2 ==
+[1] Thought: 要比较两地，先查深圳气温
+    Action: weather(深圳)
+    Observation: 28
+[2] Thought: 再查北京气温
+    Action: weather(北京)
+    Observation: 12
+Final: 超过最大步数 2，停止并返回已知信息
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码，第 3 段 Agent 跑完后
-print(llm.calls)
-```
+run("深圳比北京高几度？", 2) 最后打印的 Final 是？
 
-- A. 1
-- B. 2
-- C. 3
+- A. 深圳比北京高 16 度
+- B. 超过最大步数 2，停止并返回已知信息
+- C. 抛出异常，程序退出
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。模型先要 list_events，再要 get_weather，第 3 次给出最终回答，一共调用 3 次。
+**正确答案：B**。两步只查到两地气温，还没算差值就到了上限，循环退出返回兜底文案。
 
 </details>
 
 ### 2. 先作答
 
-下面哪个描述最能区分 Agent 和 Workflow？
+模型让 Agent 调用一个不存在的工具 "wether"，示例代码怎么处理？
 
-- A. Agent 用了工具调用，Workflow 没用
-- B. 下一步做什么由模型决定还是由代码写死
-- C. Agent 用的模型更大
+- A. 抛异常，结束整个循环
+- B. 把"错误：没有工具 wether"当成 Observation 喂回给模型
+- C. 静默跳过，不告诉模型
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Workflow 也可以调工具，区别在控制流：Agent 把"下一步"交给模型。
+**正确答案：B**。把错误当成观察结果回传，模型下一轮可以自我纠正。
 
 </details>
 
 ### 3. 先作答
 
-需求：用户上传 PDF 后，切片、向量化、入库，完成后发通知。用什么实现最合适？
+Function Calling 模式下，模型怎么表达"我要调用工具"？
 
-- A. Agent，让模型决定先做什么
-- B. Workflow / 异步任务，步骤写死
-- C. 普通单次 LLM 调用
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。步骤固定且可预知，用流程或任务队列更便宜、更稳、更好测，不需要模型做决定。
-
-</details>
-
-### 4. 先作答
-
-Agent 循环里，模型返回的消息没有 tool_calls，意味着？
-
-- A. 出错了，需要重试
-- B. 模型认为可以给出最终回答，循环结束
-- C. 需要再调用一次模型确认
+- A. 返回一段文本，由你用正则解析
+- B. 返回结构化的 tool_calls（工具名 + JSON 参数）
+- C. 模型在厂商服务端直接执行了工具
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。最小 Agent 循环的正常结束条件就是"这一轮没有工具调用"。
+**正确答案：B**。模型只输出调用意图，执行永远在你的应用里。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 和普通 LLM 调用的本质区别？</summary>
+<details><summary>1. ReAct 是什么？</summary>
 
-控制流在谁手里：普通调用一问一答，Workflow 由代码写死步骤，Agent 由模型在循环里决定下一步和何时结束。
-
-</details>
-
-<details><summary>2. Agent 由哪几部分组成？</summary>
-
-模型（决策）、工具（执行）、上下文 / 记忆（状态）、循环和停止条件（Runtime）。
+让模型在循环里交替 Thought（推理）、Action（调工具）、Observation（看结果），直到给出最终答案。
 
 </details>
 
-<details><summary>3. 什么时候不用 Agent？</summary>
+<details><summary>2. Agent 循环要有哪些护栏？</summary>
 
-步骤固定、能画成流程图的需求用 Workflow，更便宜、稳定、好测；只有步数事先无法确定时才上 Agent。
+最大步数和 token 预算防死循环；工具错误作为观察回传；每步记录 trace。
+
+</details>
+
+<details><summary>3. 模型会自己执行工具吗？</summary>
+
+不会。模型只输出调用意图，工具在应用侧执行，所以权限控制也在应用侧。
 
 </details>
 
 ## 动手任务
 
-在 `yoke-agent/playground/day113/` 运行今天的代码，然后：① 给 `TOOLS` 加一个 `book_room(date)`（预订室内会议室）；② 改第 3 段的 FakeLLM 脚本，让 Agent 在查完天气后调用 `book_room`，最后回答"已改到室内"；③ 在 README 里用 3 句话写出"这个需求为什么用 Workflow 写会很别扭"。交付：代码 + 运行输出 + 3 句话。
+在 `ReactAgent.java` 里：① 加一个工具 `toF`，把摄氏温差换算成华氏温差（×9/5）；② 修改 `decide`，在算完差值后再调一次 `toF`，最终答案同时给出两种单位；③ 把第 1 步的工具名故意写成 `wether`，观察输出里 Observation 怎么变，想一想真实模型拿到这条观察后会怎么做。交付：改后的代码和运行输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Agent、Workflow 和普通 LLM 调用的区别，下面是我的理解（粘贴你的 3 句话总结）。请你扮演 Agent 岗面试官：先问我"你怎么定义 Agent"，再给我 3 个具体需求让我判断该用 Workflow 还是 Agent 并说理由。一次只问一个，等我回答后再点评哪里说得不准，不要直接给标准答案。
+我是转全栈的高级前端，今天学了 ReAct 和 Agent 主循环。请你扮演字节 AI 应用岗的面试官，围绕"Agent 循环怎么设计、怎么防死循环、工具报错怎么办、怎么排查模型乱调工具"追问我，一次只问一个问题，等我回答后再点评并追问，不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

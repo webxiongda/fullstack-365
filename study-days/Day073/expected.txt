@@ -1,10 +1,12 @@
-classify 2k: ['small', 'large', 'long']
-code 200k: ['long']
-chat 900k: []
-t= 0s large(503) → small(closed 成功)
-t= 1s large(503) → small(closed 成功)
-t= 2s large(503) → small(closed 成功)
-t= 3s large(熔断跳过) → small(closed 成功)
-t=10s large(熔断跳过) → small(closed 成功)
-t=33s large(half_open 成功) | large 状态: closed
-t=34s large(closed 成功) | large 状态: closed
+限流 QPS=5：0ms✓ 100ms✓ 200ms✓ 300ms✓ 600ms✓ 900ms✗ 1000ms✓ 1100ms✓ 1300ms✓
+t=0 [CLOSED] 调用成功 → CLOSED
+t=100 [CLOSED] 调用超时 → CLOSED
+t=200 [CLOSED] 调用超时 → CLOSED
+t=300 [CLOSED] 调用超时 → CLOSED
+t=400 [CLOSED] 调用超时 → OPEN
+t=500 熔断中 → 降级：返回缓存答案
+t=3000 熔断中 → 降级：返回缓存答案
+t=5400 [HALF_OPEN] 调用超时 → OPEN
+t=8000 熔断中 → 降级：返回缓存答案
+t=10400 [HALF_OPEN] 调用成功 → CLOSED
+t=10500 [CLOSED] 调用成功 → CLOSED

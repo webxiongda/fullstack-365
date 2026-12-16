@@ -1,21 +1,21 @@
-# Day 011 · 闭包与装饰器
+# Day 011 · 泛型类、泛型方法与类型擦除
 
-> 第 2 周 · Python 进阶语法 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2026-12-24（周四） ｜ 类型：课程日
+> 第 2 周 · 面向对象与泛型 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2026-12-31（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：理解闭包和延迟绑定，能手写普通装饰器、带参数的装饰器和注册型装饰器，说清多个装饰器的执行顺序
+**今天学完你要能做到**：会写泛型类和泛型方法，用 Result&lt;T&gt; 写出后端统一返回体
 
-**为什么值得学**：FastAPI 的 @app.get、Agent 框架的 @tool、重试和限流都是装饰器；"手写一个带参数的重试装饰器"是 Python 面试的经典手写题
+**为什么值得学**：Spring 项目里的统一返回体、分页对象、BaseMapper 全靠泛型；你熟悉 TS 泛型，这一课是最好迁移的一课
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 装饰器的本质是什么？什么时候执行？
-2. 为什么要用 functools.wraps？
-3. 多个装饰器的执行顺序？
+1. 泛型的作用？
+2. 静态方法为什么不能用类的类型参数？
+3. T extends Comparable<T> 是什么意思？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,90 +23,62 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 闭包 closure | 内层函数记住了外层函数的变量，外层函数返回后还能用，和 JS 完全一样 |
-| 延迟绑定 late binding | 闭包记住的是**变量**，调用时才去读它当时的值，不是创建时的值 |
-| 装饰器 decorator | 接收一个函数、返回一个新函数的函数；@deco 是语法糖 |
-| 高阶函数 | 参数或返回值是函数的函数，装饰器就是高阶函数 |
-| functools.wraps | 把原函数的名字、文档复制到包装函数上，避免"改头换面" |
-| 注册型装饰器 | 不包装函数，只是把函数登记到某个表里再原样返回，如 @app.get、@tool |
-| lru_cache | 标准库自带的缓存装饰器，相同参数直接返回上次结果 |
+| Function`<T, R>` | JDK 函数式接口，输入 T 返回 R，即 TS 的 (t: T) => R |
+| String::length | 方法引用，等于 s -> s.length()，见第 15 天 |
+| @SuppressWarnings | 注解，让编译器别报某类警告（如 unchecked），类似 eslint-disable |
+| ResponseEntity | Spring 的 HTTP 响应包装，可设状态码和头，类似 new Response(body, init) |
+| MyBatis-Plus / BaseMapper | Java 常用数据库框架，接口继承 BaseMapper 就自带增删改查；第 8 周学 |
+| CRUD | 增删改查：Create / Read / Update / Delete |
+| 类型擦除 | 编译后泛型参数被抹掉，运行时不知道 T 是什么；第 18 天细讲 |
 
-**结论**：`@deco` 放在函数上面，等价于定义完之后执行 `fn = deco(fn)`。装饰器就是前端熟悉的**高阶函数 / React HOC**，只是 Python 给了一个专门的语法，而且**在定义函数时（通常是 import 时）就执行**。
+**结论**：泛型就是"类型参数"，把类型错误从运行时提前到编译期，还省掉强制类型转换。语法和 TS 泛型几乎一样。
 
-#### 1. 闭包和延迟绑定
+**1. 没有泛型的年代**：Java 5 之前，`List` 里存的都是 Object，什么都能放，取出来要强转，放错了只有运行时才抛 ClassCastException（示例最后一段）。泛型让编译器帮你检查。
 
-- 闭包和 JS 一样：`make_counter()` 返回的 `inc` 记住了 count，改它要写 `nonlocal count`（第 4 天）。
-- **延迟绑定坑**：`[lambda: i for i in range(3)]` 三个函数调用结果都是 2。因为它们记住的是同一个变量 i，调用时循环早已结束，i 停在 2。
-- JS 里 `for (var i ...)` 有同样的问题，`let` 每轮新建绑定所以没问题。**Python 没有 let**，修法是用默认参数在创建时"拍快照"：`lambda i=i: i`，或者用 `functools.partial`。
-- 这个坑在 Agent 代码里很常见：循环里给每个工具生成回调函数，结果所有回调都指向最后一个工具。
-
-#### 2. 装饰器的三种写法
+**2. 泛型类**
 
 ```
-# ① 最基本的包装型：在调用前后加逻辑
-def log_call(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        print("调用", fn.__name__)
-        return fn(*args, **kwargs)
-    return wrapper
-
-# ② 带参数：多一层，先接参数，返回真正的装饰器
-def retry(times):
-    def decorator(fn):
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):
-            ...  # 失败就重试 times 次
-        return wrapper
-    return decorator
-
-@retry(times=3)        # 先执行 retry(3) 得到 decorator，再 decorator(fn)
-def web_search(q): ...
-
-# ③ 注册型：不包装，只登记
-TOOLS = {}
-def tool(fn):
-    TOOLS[fn.__name__] = fn
-    return fn
+// 统一返回体：后端每个接口都返回它
+record Result<T>(int code, String msg, T data) {
+    static <T> Result<T> ok(T data) { return new Result<>(0, "ok", data); }
+}
+Result<UserDTO> r = Result.ok(user);   // data() 的类型就是 UserDTO，不用强转
 ```
 
-- wrapper 用 `*args, **kwargs` 接收并原样透传，这样能装饰任何签名的函数（第 4 天学的就用在这里）。
-- **一定加 `@functools.wraps(fn)`**：不加的话被装饰后的函数 `__name__` 变成 "wrapper"、docstring 丢失。注册表按名字登记、日志打印函数名、FastAPI 根据签名生成文档都会出错。
-- 带参数和不带参数的区别只看 `@` 后面：`@retry(times=3)` 有括号，说明 retry 是"返回装饰器的函数"。
+- 类型参数命名惯例：`T` 类型、`E` 元素、`K / V` 键值、`R` 返回值。
+- `new ArrayList<>()` 的 `<>` 叫**菱形语法**，让编译器根据左边推断类型。
 
-#### 3. 多个装饰器的顺序（必考）
+**3. 泛型方法**：类型参数写在**返回值前面**，和 TS 写在函数名后面不一样。
 
-```
-@tool          # 第 3 个装饰，拿到的是已经包了两层的函数
-@log_call      # 第 2 个装饰
-@retry(3)      # 第 1 个装饰，离函数最近
-def web_search(q): ...
-# 等价于：web_search = tool(log_call(retry(3)(web_search)))
-```
-
-**装饰时从下往上，调用时从外往里**。像洋葱：retry 在最里层，log 在外面，所以日志只打一次，重试在日志里面发生；如果把 log_call 放到 retry 下面，每次重试都会打一条日志。
-
-#### 4. 装饰器什么时候执行
-
-- 装饰器在 **def 语句执行时**运行，也就是模块被 import 时，而不是函数被调用时。
-- 所以注册型装饰器有个隐含前提：**定义工具的模块必须被 import 过**，工具才会出现在注册表里。这就是为什么 YokeAgent 要在 `tools/__init__.py` 里统一 import 所有工具模块。FastAPI 的路由也是同理。
-
-#### 5. 和前端对照，以及常见内置装饰器
-
-| Python | 前端 |
+| TS | Java |
 | --- | --- |
-| 函数装饰器 | 高阶函数 `withRetry(fn)`、React HOC `withAuth(Page)` |
-| 装饰类、方法 | TS / ES 装饰器（只能用在 class 和成员上，Python 能用在任何函数上） |
-| `@functools.lru_cache` | `useMemo` / lodash.memoize |
-| `@app.get("/runs")` | Express 的 `app.get("/runs", handler)` |
+| `function first<T>(a: T[]): T` | `static <T> T first(List<T> a)` |
+| `first<string>(arr)` | `Util.<String>first(list)`（一般靠推断，不用写） |
+| `<T extends { id: number }>` | `<T extends HasId>` |
 
-本周已经见过的内置装饰器：`@property`、`@classmethod`、`@dataclass`、`@total_ordering`，明天还有 `@contextmanager`。给装饰器写精确的类型注解要用 `ParamSpec`，第 3 周学泛型时补上。
+- **静态方法用不了类上的 T**：类的类型参数属于"某个对象"，static 方法不属于任何对象，所以 `Result.ok` 要自己再声明一个 ``。
+- 示例里 `Result.fail("用户不存在")` 显式指定了 T，因为后面紧跟 `.map(String::length)`，编译器无法从上下文推断。
 
-#### 在 YokeAgent 里用在哪
+**4. 上界约束**
 
-`@tool` 把函数注册进工具表，并从函数名、docstring、类型注解生成给模型看的工具描述；`@retry` 包住调用外部 API 的工具，只对网络类错误重试；后面还会有 `@trace` 记录每次工具调用的参数和耗时。
+- `>`：T 必须能和自己比较大小，方法里才能调用 `compareTo`。这里的 extends 对接口也用 extends，不写 implements。
+- 多个约束：`>`，类必须写在最前面。
 
-**面试这样答：**装饰器是接收函数返回新函数的高阶函数，@deco 等价于 fn = deco(fn)，在函数定义时执行。包装函数用 *args、**kwargs 透传参数，并用 functools.wraps 保留原函数的元信息。带参数的装饰器多一层，先接收参数再返回装饰器。多个装饰器从下往上装饰、从外往里执行。闭包记住的是变量而不是值，循环里创建闭包要用默认参数绑定当前值。
+**5. 三条限制（明天讲原因）**
+
+- 类型参数只能是**引用类型**：没有 `List`，要写 `List`，所以会有自动装箱（回忆第 4 天）。
+- 不能 `new T()`、不能 `new T[10]`。
+- 不能 `obj instanceof List`。
+
+**6. 后端项目里会天天见到的泛型**
+
+```
+Result<PageResult<UserDTO>> list(...)          // 统一返回体 + 分页
+interface UserMapper extends BaseMapper<User> {}  // MyBatis-Plus：继承就有 CRUD
+ResponseEntity<Result<Void>> delete(...)          // 没有 data 时用 Void
+```
+
+**面试这样答：**泛型是参数化类型，作用是把类型检查提前到编译期，并省去强制转换，Java 5 之前集合里都是 Object，类型错误只能在运行时暴露。泛型可以用在类、接口和方法上，泛型方法的类型参数写在返回值前面，静态方法不能使用类的类型参数。可以用 extends 设置上界，比如 T extends Comparable`<T>`。类型参数只能是引用类型，并且因为类型擦除，不能 new T 或对泛型类型做 instanceof。项目里最典型的用法是统一返回体 Result`<T>` 和 MyBatis-Plus 的 BaseMapper`<T>`。
 
 ## 代码：一行一行敲
 
@@ -115,8 +87,8 @@ def web_search(q): ...
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day11_decorator.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `GenericDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -127,276 +99,224 @@ node study-days/day.js 11 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day11_decorator.py
+java GenericDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 12 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 6 | `# 1.` |
-| 11 | `# 2.` |
-| 15 | `def tool()` |
-| 20 | `# 3.` |
-| 21 | `def retry()` |
-| 22 | `def decorator()` |
-| 24 | `def wrapper()` |
-| 37 | `def log_call()` |
-| 39 | `def wrapper()` |
-| 52 | `def web_search()` |
-| 65 | `def always_fail()` |
+#### 第 1 段 · 原文件第 1～2 行
 
-### 分段参考（共 14 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～4 行
-
-```python
-# 第 11 天：闭包与装饰器
-import functools
-from collections.abc import Callable
-from typing import Any
+```java
+import java.util.*;
+import java.util.function.Function;
 ```
 
-#### 第 2 段 · 原文件第 6～9 行
+#### 第 2 段 · 原文件第 4～8 行
 
-```python
-# 1. 闭包的经典坑：循环里的 lambda 记住的是变量，不是当时的值
-late = [lambda: i for i in range(3)]
-bound = [lambda i=i: i for i in range(3)]  # 用默认参数把当时的值"拍个快照"
-print([f() for f in late], [f() for f in bound])
+```java
+public class GenericDemo {
+    // ① 泛型类：后端统一返回体，T 是 data 的类型（Spring 项目里天天用）
+    record Result<T>(int code, String msg, T data) {
+        static <T> Result<T> ok(T data) { return new Result<>(0, "ok", data); }
+        static <T> Result<T> fail(String msg) { return new Result<>(500, msg, null); }
 ```
 
-#### 第 3 段 · 原文件第 11～12 行
+#### 第 3 段 · 原文件第 10～14 行
 
-```python
-# 2. 装饰器 = 接收函数、返回新函数的高阶函数；@tool 等价于 fn = tool(fn)
-TOOLS: dict[str, Callable[..., Any]] = {}
+```java
+        // 把 data 从 T 转成 R，失败结果原样透传
+        <R> Result<R> map(Function<T, R> fn) {
+            return code == 0 ? ok(fn.apply(data)) : fail(msg);
+        }
+    }
 ```
 
-#### 第 4 段 · 原文件第 15～17 行
+#### 第 4 段 · 原文件第 16～17 行
 
-```python
-def tool(fn: Callable[..., Any]) -> Callable[..., Any]:
-    TOOLS[fn.__name__] = fn  # 注册后原样返回，不包装
-    return fn
+```java
+    // ② 两个类型参数
+    record Pair<K, V>(K key, V value) {}
 ```
 
-#### 第 5 段 · 原文件第 20～30 行
+#### 第 5 段 · 原文件第 19～25 行
 
-```python
-# 3. 带参数的装饰器 = 三层：参数 -> 装饰器 -> 包装函数
-def retry(times: int) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-        @functools.wraps(fn)  # 保留原函数的 __name__ / __doc__
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            for attempt in range(1, times + 1):
-                try:
-                    return fn(*args, **kwargs)
-                except ConnectionError as e:
-                    print(f"  第 {attempt} 次失败：{e}")
-            raise RuntimeError(f"{fn.__name__} 重试 {times} 次仍失败")
+```java
+    // ③ 泛型方法 + 上界：T 必须能比较大小
+    static <T extends Comparable<T>> T max(List<T> list) {
+        if (list.isEmpty()) throw new IllegalArgumentException("列表为空");
+        T best = list.get(0);
+        for (T x : list) if (x.compareTo(best) > 0) best = x;
+        return best;
+    }
 ```
 
-#### 第 6 段 · 原文件第 32 行
+#### 第 6 段 · 原文件第 27～32 行
 
-```python
-        return wrapper
+```java
+    // ④ 泛型方法：编译器根据参数推断 T
+    static <T> List<T> repeat(T x, int n) {
+        List<T> out = new ArrayList<>();
+        for (int i = 0; i < n; i++) out.add(x);
+        return out;
+    }
 ```
 
-#### 第 7 段 · 原文件第 34 行
+#### 第 7 段 · 原文件第 34～38 行
 
-```python
-    return decorator
+```java
+    @SuppressWarnings("unchecked") // raw 类型会有 unchecked 警告，演示用先压掉
+    public static void main(String[] args) {
+        Result<String> r = Result.ok("Bear");
+        String name = r.data();                      // 不用强转，编译期就知道是 String
+        System.out.println(r + " " + name.length());
 ```
 
-#### 第 8 段 · 原文件第 37～41 行
+#### 第 8 段 · 原文件第 40～41 行
 
-```python
-def log_call(fn: Callable[..., Any]) -> Callable[..., Any]:
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        print(f"→ 调用 {fn.__name__}，参数 {args}")
-        return fn(*args, **kwargs)
+```java
+        Result<Integer> len = r.map(String::length);
+        System.out.println(len.data() + 1);
 ```
 
-#### 第 9 段 · 原文件第 43 行
+#### 第 9 段 · 原文件第 43～44 行
 
-```python
-    return wrapper
+```java
+        Result<Integer> bad = Result.<String>fail("用户不存在").map(String::length);
+        System.out.println(bad);
 ```
 
-#### 第 10 段 · 原文件第 46 行
+#### 第 10 段 · 原文件第 46～47 行
 
-```python
-calls = {"n": 0}  # 用来模拟"前两次网络失败，第三次成功"
+```java
+        Pair<String, Long> p = new Pair<>("uid", 1001L);
+        System.out.println(p.key() + "=" + p.value());
 ```
 
-#### 第 11 段 · 原文件第 49～57 行
+#### 第 11 段 · 原文件第 49～50 行
 
-```python
-@tool  # 最外层：最后装饰，拿到的是已经包了 retry 和 log 的函数
-@log_call
-@retry(times=3)  # 最里层：最先装饰
-def web_search(query: str) -> str:
-    """搜索网页"""
-    calls["n"] += 1
-    if calls["n"] < 3:
-        raise ConnectionError("网络抖动")
-    return f"关于 {query} 的 5 条结果"
+```java
+        System.out.println(max(List.of(3, 9, 4)) + " " + max(List.of("apple", "pear", "fig")));
+        System.out.println(repeat("ha", 3));
 ```
 
-#### 第 12 段 · 原文件第 60～61 行
+#### 第 12 段 · 原文件第 52～63 行
 
-```python
-print(web_search("uv 是什么"))
-print(list(TOOLS), web_search.__name__, web_search.__doc__)
-```
-
-#### 第 13 段 · 原文件第 64～66 行
-
-```python
-@retry(times=2)
-def always_fail() -> None:
-    raise ConnectionError("服务挂了")
-```
-
-#### 第 14 段 · 原文件第 69～72 行
-
-```python
-try:
-    always_fail()
-except RuntimeError as e:
-    print("RuntimeError:", e)
+```java
+        // 没有泛型的年代：raw List 什么都能放，取出来要强转，错了运行时才炸
+        List raw = new ArrayList();
+        raw.add("text");
+        raw.add(42);
+        try {
+            String s = (String) raw.get(1);
+        } catch (ClassCastException e) {
+            System.out.println("ClassCastException: 运行时才发现类型错");
+        }
+        // List<int> 不允许：类型参数只能是引用类型，要写 List<Integer>
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-[2, 2, 2] [0, 1, 2]
-→ 调用 web_search，参数 ('uv 是什么',)
-  第 1 次失败：网络抖动
-  第 2 次失败：网络抖动
-关于 uv 是什么 的 5 条结果
-['web_search'] web_search 搜索网页
-  第 1 次失败：服务挂了
-  第 2 次失败：服务挂了
-RuntimeError: always_fail 重试 2 次仍失败
+Result[code=0, msg=ok, data=Bear] 4
+5
+Result[code=500, msg=用户不存在, data=null]
+uid=1001
+9 pear
+[ha, ha, ha]
+ClassCastException: 运行时才发现类型错
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-fs = [lambda: i for i in range(3)]
-print([f() for f in fs])
-```
+List&lt;int&gt; list = new ArrayList&lt;&gt;();
 
-- A. [0, 1, 2]
-- B. [2, 2, 2]
-- C. [3, 3, 3]
+- A. 正常编译
+- B. 编译错误
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。三个 lambda 记住的是同一个变量 i，调用时 i 已经是 2。用 lambda i=i: i 修复。
+**正确答案：B**。类型参数只能是引用类型，要写 List&lt;Integer&gt;。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-def deco(fn):
-    print("装饰", fn.__name__)
-    return fn
-
-@deco
-def a():
-    print("运行 a")
-
-print("开始")
-a()
+class Box<T> {
+  static T empty() { return null; }
+}
 ```
 
-- A. 开始 / 装饰 a / 运行 a
-- B. 装饰 a / 开始 / 运行 a
-- C. 开始 / 运行 a
+- A. 正常编译
+- B. 编译错误
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。装饰器在 def 执行时就运行，比"开始"更早。
+**正确答案：B**。静态方法不能使用类的类型参数 T，要写成 static &lt;T&gt; T empty()。
 
 </details>
 
 ### 3. 看代码，猜输出
 
 ```python
-def tag(name):
-    def deco(fn):
-        def w():
-            return f"<{name}>{fn()}</{name}>"
-        return w
-    return deco
-
-@tag("b")
-@tag("i")
-def hi():
-    return "hi"
-
-print(hi())
+static <T extends Comparable<T>> T max(List<T> list)
+// 能调用 max(List.of(new Object())) 吗？
 ```
 
-- A. &lt;i&gt;&lt;b&gt;hi&lt;/b&gt;&lt;/i&gt;
-- B. &lt;b&gt;&lt;i&gt;hi&lt;/i&gt;&lt;/b&gt;
-- C. &lt;b&gt;hi&lt;/b&gt;
+- A. 能
+- B. 不能，Object 没实现 Comparable
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。从下往上装饰：先包 i，再在外面包 b；调用时从外往里。
+**正确答案：B**。上界约束要求 T 实现 Comparable，编译期就会拦住。
 
 </details>
 
 ### 4. 先作答
 
-接上题，print(hi.__name__) 输出？
+Java 泛型方法的类型参数写在哪？
 
-- A. hi
-- B. w
-- C. deco
+- A. 方法名后面：T max&lt;T&gt;(...)
+- B. 返回值前面：&lt;T&gt; T max(...)
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。没用 functools.wraps，被装饰后的函数就是内部的 w。
+**正确答案：B**。和 TS 不同，Java 写在修饰符和返回值类型之间。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 装饰器的本质是什么？什么时候执行？</summary>
+<details><summary>1. 泛型的作用？</summary>
 
-接收函数返回新函数的高阶函数，@deco 等价于 fn = deco(fn)；在 def 执行时（通常是 import 时）运行。
-
-</details>
-
-<details><summary>2. 为什么要用 functools.wraps？</summary>
-
-保留原函数的 __name__、__doc__、签名等元信息，否则注册表、日志、文档生成都会拿到 wrapper。
+把类型检查提前到编译期，避免 ClassCastException，并省去强制类型转换。
 
 </details>
 
-<details><summary>3. 多个装饰器的执行顺序？</summary>
+<details><summary>2. 静态方法为什么不能用类的类型参数？</summary>
 
-装饰时从下往上（离函数最近的先装饰），调用时从外往里，像洋葱。
+类的类型参数属于具体对象，静态方法不属于任何对象，要自己声明 &lt;T&gt;。
+
+</details>
+
+<details><summary>3. T extends Comparable&lt;T&gt; 是什么意思？</summary>
+
+上界约束：T 必须实现 Comparable，方法里才能调用 compareTo。
 
 </details>
 
 ## 动手任务
 
-写 `tool_decorators.py`：① 写注册型装饰器 `@tool`，把函数登记到 `TOOLS`，同时记录它的 docstring 作为描述；② 写带参数的 `@timeout_budget(max_calls: int)`，同一个函数调用超过 max_calls 次就抛异常（用闭包计数）；③ 写 `@log_call` 打印函数名和参数；④ 三个叠在一个工具上，调换 log_call 和 timeout_budget 的顺序，观察输出差别，并在注释里解释。
+写 `Page.java`：泛型 record `PageResult(List records, long total, int page, int size)`。① 写静态泛型方法 `static  PageResult of(List all, int page, int size)`，从全量列表里切出第 page 页（page 从 1 开始，越界返回空列表）；② 再写 ` PageResult map(Function fn)`，把 User 分页转成 UserDTO 分页。用 10 条数据测试第 1、4、5 页。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Python 闭包和装饰器。请你像面试官一样让我现场手写一个带参数的重试装饰器 retry(times, exceptions)：只对指定异常重试，最终失败时抛出最后一次的异常，并保留原函数元信息。我贴出代码后，你逐条指出问题（有没有 wraps、异常有没有被吞、参数透传是否完整），只给提示不给答案。然后追问"多个装饰器的执行顺序"和"装饰器在什么时候执行"。
+我是 7 年 TS 开发，今天学了 Java 泛型类和泛型方法。请出 4 道题，每道给一段 TS 泛型代码，让我改写成等价的 Java 代码，涵盖泛型类、泛型方法、extends 约束、静态方法的泛型。我写完后你指出错误和不地道的地方，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

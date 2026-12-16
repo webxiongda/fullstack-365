@@ -1,67 +1,68 @@
-# 任务分解成 DAG：校验依赖 → 分批并行 → 算关键路径 → 某个节点失败时只跳过它的下游
-import asyncio
-from graphlib import CycleError, TopologicalSorter
-
-# 规划模型输出的子任务：id -> (依赖, 预计耗时秒)
-TASKS: dict[str, tuple[list[str], int]] = {
-    "需求拆解": ([], 2),
-    "查竞品": (["需求拆解"], 3),
-    "查技术方案": (["需求拆解"], 4),
-    "估算成本": (["查技术方案"], 1),
-    "写方案": (["查竞品", "估算成本"], 2),
-}
+# 上下文压缩：超过阈值时把早期轮次交给（假）模型做增量摘要，最近 keep_turns 轮原样保留
+import json
+import re
 
 
-def check(tasks: dict[str, tuple[list[str], int]]) -> list[str]:
-    errors = [f"{t} 依赖了不存在的 {d}" for t, (deps, _) in tasks.items() for d in deps if d not in tasks]
-    try:
-        tuple(TopologicalSorter({t: deps for t, (deps, _) in tasks.items()}).static_order())
-    except CycleError as e:
-        errors.append(f"有环: {' -> '.join(e.args[1])}")
-    return errors
+def count_tokens(text: str) -> int:  # 和第 99 天同一个粗估
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
+    return cjk + (len(re.sub(r"[\u4e00-\u9fff\s]", "", text)) + 3) // 4
 
 
-def batches(tasks: dict[str, tuple[list[str], int]]) -> list[list[str]]:
-    ts = TopologicalSorter({t: deps for t, (deps, _) in tasks.items()})
-    ts.prepare()
-    out = []
-    while ts.is_active():
-        ready = sorted(ts.get_ready())   # 同一批没有互相依赖，可以并行
-        out.append(ready)
-        ts.done(*ready)
-    return out
+class FakeSummarizer:
+    """假模型：按脚本返回结构化摘要，同时记录每次收到了什么，方便检查"增量"是否生效"""
+
+    def __init__(self, replies: list[dict]) -> None:
+        self.replies, self.calls = replies, []
+
+    def __call__(self, prev: dict | None, msgs: list[dict]) -> dict:
+        self.calls.append({"带旧摘要": prev is not None, "新消息数": len(msgs)})
+        return self.replies[len(self.calls) - 1]
 
 
-def critical_path(tasks: dict[str, tuple[list[str], int]]) -> tuple[int, list[str]]:
-    finish: dict[str, tuple[int, list[str]]] = {}
-    for t in TopologicalSorter({t: deps for t, (deps, _) in tasks.items()}).static_order():
-        deps, cost = tasks[t]
-        best = max((finish[d] for d in deps), default=(0, []))
-        finish[t] = (best[0] + cost, best[1] + [t])
-    return max(finish.values())
+class Conversation:
+    def __init__(self, system: str, budget: int, keep_turns: int, llm: FakeSummarizer) -> None:
+        self.system, self.budget, self.keep_turns, self.llm = system, budget, keep_turns, llm
+        self.turns: list[list[dict]] = []  # 全量历史：数据库里永远完整保留
+        self.summary: dict | None = None
+        self.summarized = 0  # 已经被摘要覆盖到第几轮（对应表里的 summarized_until）
+
+    def context(self) -> list[dict]:
+        msgs = [{"role": "system", "content": self.system}]
+        if self.summary:
+            msgs.append({"role": "system", "content": "[早期对话摘要] " + json.dumps(self.summary, ensure_ascii=False, separators=(",", ":"))})
+        return msgs + [m for t in self.turns[self.summarized:] for m in t]
+
+    def tokens(self) -> int:
+        return sum(count_tokens(m["content"]) for m in self.context())
+
+    def add_turn(self, user: str, assistant: str) -> None:
+        self.turns.append([{"role": "user", "content": user}, {"role": "assistant", "content": assistant}])
+        if self.tokens() > self.budget * 0.8:  # 到 80% 就压缩，给本轮回答留余量
+            cut = len(self.turns) - self.keep_turns
+            evicted = [m for t in self.turns[self.summarized:cut] for m in t]
+            if evicted:
+                before = self.tokens()
+                self.summary = self.llm(self.summary, evicted)  # 只把"旧摘要 + 新挤出去的消息"发给模型
+                self.summarized = cut
+                print(f"  第 {len(self.turns)} 轮触发压缩：{before} -> {self.tokens()} tokens")
 
 
-async def run(tasks: dict[str, tuple[list[str], int]], fail: str) -> dict[str, str]:
-    status: dict[str, str] = {}
-    for batch in batches(tasks):
-        async def one(t: str) -> None:
-            if any(status[d] != "ok" for d in tasks[t][0]):
-                status[t] = "skipped"            # 上游失败，下游不执行
-            else:
-                await asyncio.sleep(0)           # 真实项目这里调子 Agent / 工具
-                status[t] = "failed" if t == fail else "ok"
-        await asyncio.gather(*(one(t) for t in batch))
-    return status
-
-
-print("校验:", check(TASKS) or "通过")
-bad = {**TASKS, "需求拆解": (["写方案"], 2)}
-print("坏计划:", check(bad))
-print("坏计划2:", check({"写方案": (["调研"], 1)}))
-for i, b in enumerate(batches(TASKS), 1):
-    print(f"第 {i} 批: {b}")
-total, path = critical_path(TASKS)
-print(f"串行总耗时: {sum(c for _, c in TASKS.values())}s，并行最少: {total}s")
-print("关键路径:", " -> ".join(path))
-result = asyncio.run(run(TASKS, fail="查技术方案"))
-print("查技术方案失败后:", {k: result[k] for k in sorted(result)})
+llm = FakeSummarizer([
+    {"目标": "帮公司选报销系统", "约束": ["预算 3 万以内", "要对接飞书"], "待办": []},
+    {"目标": "帮公司选报销系统", "约束": ["预算 3 万以内", "要对接飞书", "50 人规模"], "待办": ["对比 A、B 两家"]},
+])
+conv = Conversation("你是采购助手。", budget=110, keep_turns=1, llm=llm)
+dialog = [
+    ("我们想买一个报销系统，预算 3 万以内。", "好的，预算 3 万以内，我先了解一下需求。"),
+    ("必须能对接飞书审批。", "明白，对接飞书审批是硬性要求。"),
+    ("公司大概 50 人。", "50 人规模，按人数计费的方案也在预算内。"),
+    ("帮我对比 A 和 B 两家。", "A 家按年付费功能全，B 家按人头付费上手快。"),
+    ("哪家对接飞书更省事？", "B 家有现成的飞书插件，A 家需要二次开发。"),
+]
+for i, (u, a) in enumerate(dialog, 1):
+    conv.add_turn(u, a)
+    print(f"第 {i} 轮后上下文 {conv.tokens()} tokens，原文保留 {len(conv.turns) - conv.summarized} 轮")
+print("模型调用记录:", llm.calls)
+print("最终摘要:", json.dumps(conv.summary, ensure_ascii=False))
+print("发给模型的角色:", [m["role"] for m in conv.context()])
+print("全量历史仍有", sum(len(t) for t in conv.turns), "条消息")

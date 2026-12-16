@@ -1,21 +1,21 @@
-# Day 218 · SSE 还是 WebSocket
+# Day 218 · PostgreSQL：建表、约束与 JSONB
 
-> 第 32 周 · 实时通信与前端 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-19（周一） ｜ 类型：课程日
+> 第 32 周 · PostgreSQL 与 ORM ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-26（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 Agent 执行过程推送为什么首选 SSE、什么时候必须上 WebSocket，并能手写 SSE 的线上格式（data / event / id / retry / 注释行）和解析规则
+**今天学完你要能做到**：能用 PostgreSQL 的类型和约束建出 Agent / Run 表，知道什么时候用 JSONB、怎么查
 
-**为什么值得学**：面试常问"流式输出你用的什么、为什么不用 WebSocket"；YokeAgent 的 Run 页面（M32）要实时显示每一步，选错协议后面断线补发、网关配置、鉴权都会很难做
+**为什么值得学**：约束是数据正确性的最后一道防线；M32 要求 Step 用 JSONB 存输入输出，面试常问"JSONB 和普通列怎么选"
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Agent 执行过程推送为什么选 SSE？
-2. SSE 上线最常见的三个坑？
-3. SSE 解析的三条规则？
+1. 已经有 Pydantic 校验了，为什么还要数据库约束？
+2. JSON 和 JSONB 的区别？
+3. 什么数据适合放 JSONB？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,78 +23,73 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| SSE（Server-Sent Events） | 服务端通过一个一直不关的 HTTP 响应，持续往浏览器推文本事件，单向：服务端 → 客户端 |
-| EventSource | 浏览器内置的 SSE 客户端，自带断线重连，会自动带上 Last-Event-ID 请求头 |
-| WebSocket | 先用 HTTP 握手升级，再变成一条双向的长连接，两边都能随时发消息，支持二进制 |
-| text/event-stream | SSE 响应的 Content-Type，浏览器看到它才按事件流解析 |
-| 心跳 | 定时发一行注释（冒号开头），防止代理和负载均衡把"很久没数据"的连接掐掉 |
-| 代理缓冲 | Nginx 等反向代理默认攒够一批再转发，会让"逐字输出"变成"最后一次性出来" |
+| PostgreSQL | 开源关系型数据库，简称 PG，AI 应用的首选（自带 JSONB，装 pgvector 就能做向量检索） |
+| 主键 PRIMARY KEY | 每行的唯一身份证，不能重复也不能为空 |
+| 外键 FOREIGN KEY | "这一列的值必须在另一张表里存在"，比如 run.agent_id 必须是真实的 agent |
+| 约束 constraint | 数据库替你把关的规则：NOT NULL、UNIQUE、CHECK、外键 |
+| JSONB | PG 的二进制 JSON 类型，可以按字段查询、建索引 |
+| GIN 索引 | 给 JSONB、数组、全文检索用的索引，能快速回答"包含某个键值吗" |
 
-**结论**：Agent 的执行过程是**服务端单向往外推**（思考、工具调用、结果、最终回答），用户的操作（批准、拒绝、取消）频率很低，用普通 `POST` 就够了。所以 **SSE + REST** 是默认方案：它就是普通 HTTP，网关、鉴权、日志、限流都不用改，还自带断线重连和续传。只有**双向高频**或**二进制**的场景（实时语音、协同编辑、多人游戏）才上 WebSocket。OpenAI、Anthropic 的流式接口都是 SSE。
+**先说结论**：校验要做两层。Pydantic 在接口边界拦住大部分错误，数据库约束兜住并发、脚本、后台任务这些绕过接口的写入。结构固定、要筛选和关联的字段建成普通列；结构不固定、主要是整块读写的数据放 JSONB。
 
-**1. 两者对比**
+#### PG 常用类型
 
-|  | SSE | WebSocket |
+| 场景 | PG 类型 | 说明 |
 | --- | --- | --- |
-| 方向 | 服务端 → 客户端 | 双向 |
-| 协议 | 普通 HTTP 响应，一直不结束 | HTTP 握手后升级成独立协议（ws / wss） |
-| 数据 | UTF-8 文本 | 文本或二进制 |
-| 断线重连 | EventSource 自动重连 + Last-Event-ID 续传 | 自己写重连、自己设计续传 |
-| 鉴权 | Cookie 直接带；EventSource 不能加自定义请求头 | 握手时带 Cookie / URL 参数，或连上后发鉴权消息 |
-| 网关 / 代理 | 当普通 HTTP 处理，注意关缓冲、调超时 | 要配置 Upgrade 头，部分企业代理会拦 |
-| 连接数 | HTTP/1.1 下同域名最多约 6 条，HTTP/2 多路复用无此问题 | 每条一个 TCP 连接 |
-| 适合 | LLM 流式输出、任务进度、通知 | 实时语音、协同编辑、游戏 |
+| 自增主键 | bigint GENERATED ALWAYS AS IDENTITY | 新写法，替代 serial；表大了用 bigint 不怕溢出 |
+| 对外暴露的 ID | uuid | 不可猜测，适合放在 URL 里 |
+| 字符串 | text / varchar(n) | PG 里两者性能一样，需要长度限制才用 varchar(n) |
+| 时间 | timestamptz | 带时区，统一存 UTC，**不要用 timestamp** |
+| 金额 / token 费用 | numeric(12, 6) | 精确小数，不能用 float |
+| 不固定结构 | jsonb | Step 的输入输出、模型原始返回 |
 
-前端类比：SSE 像 `fetch` 拿到一个永远读不完的 `ReadableStream`；WebSocket 像在页面里开了一条 `postMessage` 通道。
-
-**2. SSE 的线上格式（今天代码演示的就是这个）**
+#### YokeAgent 的建表语句（PostgreSQL 写法）
 
 ```
-: connected                  ← 冒号开头是注释，浏览器忽略，常用来做心跳
-retry: 3000                  ← 断线后 3 秒重连
-id: 2                        ← 事件编号，浏览器记住它，重连时放进 Last-Event-ID
-event: llm.delta             ← 事件类型，不写就是 message
-data: 第一行
-data: 第二行                 ← 多个 data 行用换行拼接
-                             ← 空行 = 这条事件结束，派发出去
+CREATE TABLE agents (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name       text NOT NULL UNIQUE,
+    max_steps  int  NOT NULL DEFAULT 10 CHECK (max_steps BETWEEN 1 AND 50),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE runs (
+    id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    agent_id bigint NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    status   text NOT NULL DEFAULT 'pending'
+             CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
+    meta     jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX idx_runs_meta ON runs USING gin (meta);   -- 支持 @> 包含查询
+
+-- JSONB 查询
+SELECT meta -> 'tools'      FROM runs;                     -- 取出 jsonb
+SELECT meta ->> 'model'     FROM runs;                     -- 取出 text
+SELECT * FROM runs WHERE meta @> '{"priority": "high"}';    -- 包含，能走 GIN 索引
+SELECT * FROM runs WHERE meta ? 'tools';                   -- 有没有这个键
 ```
 
-运行结果里，`id=2` 的 data 是 `'第一行\n第二行'`，`id=3` 没写 event 所以类型是 `message`。解析规则就三条：**空行派发、data 多行拼接、id 会被记住**。数据本身一般放一行 JSON，不要在 JSON 里换行。
+#### JSON 还是 JSONB
 
-**3. 服务端写法（FastAPI，参考）**
+|  | json | jsonb |
+| --- | --- | --- |
+| 存储 | 原样存文本 | 解析成二进制 |
+| 写入 | 快一点 | 要解析，慢一点 |
+| 查询 | 每次重新解析，慢 | 快，能建 GIN 索引 |
+| 键顺序和重复键 | 保留 | 不保留顺序，重复键只留最后一个 |
 
-```
-from fastapi.responses import StreamingResponse
+几乎所有场景都选 jsonb。前端类比：json 像存了一段 JSON.stringify 的字符串，jsonb 像存了 JSON.parse 之后的对象。
 
-@app.get("/runs/{run_id}/events")
-async def run_events(run_id: str):
-    async def gen():
-        async for ev in subscribe(run_id):          # 事件来源：Redis / 队列
-            yield f"id: {ev.seq}\nevent: {ev.type}\ndata: {ev.json()}\n\n"
-    return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-```
+#### 今天的代码为什么用 SQLite
 
-**4. 浏览器端（参考）**
+SQLite 是 Python 自带的，不用装服务就能演示约束和 JSON 查询。和 PG 的差异要记住：**SQLite 默认不检查外键**，要先执行 `PRAGMA foreign_keys = ON`；SQLite 的类型很宽松，往 INTEGER 列塞字符串也可能成功；SQLite 的 `->>` 要写 JSON 路径 `'$.model'`，PG 直接写键名 `'model'`。
 
-```
-const es = new EventSource('/api/runs/r1/events', { withCredentials: true })
-es.addEventListener('llm.delta', (e) => append(JSON.parse(e.data).text))
-es.addEventListener('run.finished', () => es.close())   // 不 close 会一直自动重连
-```
+#### 什么时候用 JSONB，什么时候拆列
 
-注意：服务端写了 `event: llm.delta`，前端用 `es.onmessage` 是**收不到**的，只能 `addEventListener('llm.delta')`。要带 `Authorization` 头或用 POST 发请求体（像 OpenAI 那样），就不能用 EventSource，改用 `fetch` + `ReadableStream` 自己解析（或 `@microsoft/fetch-event-source`），重连也要自己写。
+- 要 WHERE 筛选、JOIN、排序、做唯一约束的（status、agent_id、created_at）：**普通列**。
+- 结构跟着工具变的（search 工具返回 hits，sql 工具返回 rows）：**JSONB**。
+- 反模式：把所有字段都塞进一个 data jsonb，等于放弃了约束和类型，查询也写不好。
 
-**5. 上线常见坑**
-
-- **代理缓冲**：Nginx 配 `proxy_buffering off` 或响应头 `X-Accel-Buffering: no`；gzip 压缩也会攒数据，SSE 路径要关掉。
-- **空闲超时**：Nginx `proxy_read_timeout` 默认 60 秒，Agent 想 2 分钟没输出就会被断开。每 15 秒发一行 `: ping`。
-- **连接数**：HTTP/1.1 下开 7 个标签页，第 7 个会一直挂起。线上用 HTTP/2，或多标签页共用一条连接。
-- **服务端资源**：每条 SSE 连接都占一个协程，客户端断开要能感知并退出循环（第 220 天）。
-
-**在 YokeAgent 里**：`GET /runs/{id}/events` 用 SSE 推执行事件，`POST /approvals/{id}/decision`、`POST /runs/{id}/cancel` 走 REST。以后做语音助手再单独加 WebSocket。
-
-**面试这样答：**Agent 执行过程是服务端单向推送，用户操作很少，所以我用 SSE 推事件、REST 接用户操作。SSE 是普通 HTTP，网关、鉴权、监控都不用改，浏览器自带重连，还能用 Last-Event-ID 续传。上线要注意三点：关掉代理缓冲，否则前端看不到逐字输出；定时发注释行当心跳，防止空闲超时；用 HTTP/2 避免同域名 6 条连接的限制。只有实时语音、协同编辑这种双向高频或二进制的场景，我才会选 WebSocket。
+**面试这样答：**我会把校验做两层，接口用 Pydantic，数据库用 NOT NULL、UNIQUE、CHECK 和外键兜底，因为后台任务和脚本会绕过接口写库。PG 里时间用 timestamptz，主键用 identity，金额用 numeric。结构固定、需要筛选关联的字段建普通列，结构不固定的数据用 JSONB，比如 Agent 每一步的工具输入输出；JSONB 是解析后的二进制格式，查询比 json 快，可以建 GIN 索引支持 @> 包含查询。
 
 ## 代码：一行一行敲
 
@@ -104,7 +99,7 @@ es.addEventListener('run.finished', () => es.close())   // 不 close 会一直�
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day218_sse_wire.py` | **你的练习文件**，从空行开始自己敲 |
+| `day36_schema_json.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -115,119 +110,112 @@ node study-days/day.js 218 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day218_sse_wire.py
+python day36_schema_json.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 15 | `class Handler` |
-| 16 | `def do_GET()` |
-| 26 | `def log_message()` |
-| 29 | `def parse_sse()` |
+| 23 | `def try_sql()` |
 
 ### 分段参考（共 7 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～4 行
+#### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# SSE 线上格式：标准库起一个本地 SSE 服务，客户端按规范逐行解析（不联网，只连 127.0.0.1）
-import http.client
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+"""建表、约束与 JSON 字段（用 SQLite 演示，PostgreSQL 写法见讲解）"""
+import json
+import sqlite3
 ```
 
-#### 第 2 段 · 原文件第 6～13 行
+#### 第 2 段 · 原文件第 5～20 行
 
 ```python
-FRAMES = [
-    ": connected\n\n",                                    # 冒号开头是注释，常用来做心跳
-    "retry: 3000\n\n",                                    # 告诉浏览器断线后 3 秒重连
-    "id: 1\nevent: step.started\ndata: {\"step\": \"search\"}\n\n",
-    "id: 2\nevent: llm.delta\ndata: 第一行\ndata: 第二行\n\n",  # 多个 data 行用 \n 拼起来
-    "id: 3\ndata: 没写 event 就是 message\n\n",
-    "id: 4\nevent: run.finished\ndata: {\"status\": \"ok\"}\n\n",
+conn = sqlite3.connect(":memory:")
+conn.execute("PRAGMA foreign_keys = ON")  # SQLite 默认不检查外键，PostgreSQL 默认检查
+conn.executescript("""
+CREATE TABLE agents (
+    id        INTEGER PRIMARY KEY,
+    name      TEXT    NOT NULL UNIQUE,
+    max_steps INTEGER NOT NULL DEFAULT 10 CHECK (max_steps BETWEEN 1 AND 50)
+);
+CREATE TABLE runs (
+    id       INTEGER PRIMARY KEY,
+    agent_id INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    status   TEXT    NOT NULL DEFAULT 'pending'
+             CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
+    meta     TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(meta))
+);
+""")
+```
+
+#### 第 3 段 · 原文件第 23～28 行
+
+```python
+def try_sql(label: str, sql: str, params: tuple = ()) -> None:
+    try:
+        conn.execute(sql, params)
+        print(f"{label}: OK")
+    except sqlite3.IntegrityError as e:
+        print(f"{label}: {e}")
+```
+
+#### 第 4 段 · 原文件第 31～37 行
+
+```python
+try_sql("新建 planner", "INSERT INTO agents (name) VALUES (?)", ("planner",))
+try_sql("重名", "INSERT INTO agents (name) VALUES (?)", ("planner",))
+try_sql("缺 name", "INSERT INTO agents (max_steps) VALUES (5)")
+try_sql("步数 99", "INSERT INTO agents (name, max_steps) VALUES ('coder', 99)")
+try_sql("不存在的 agent", "INSERT INTO runs (agent_id) VALUES (999)")
+try_sql("非法状态", "INSERT INTO runs (agent_id, status) VALUES (1, 'done')")
+try_sql("非法 JSON", "INSERT INTO runs (agent_id, meta) VALUES (1, '{bad')")
+```
+
+#### 第 5 段 · 原文件第 39～44 行
+
+```python
+metas = [
+    {"model": "deepseek-chat", "priority": "high", "tools": ["search", "sql"]},
+    {"model": "qwen-max", "priority": "low", "tools": []},
 ]
+for m in metas:
+    conn.execute("INSERT INTO runs (agent_id, meta) VALUES (1, ?)", (json.dumps(m),))
 ```
 
-#### 第 3 段 · 原文件第 15～24 行
+#### 第 6 段 · 原文件第 46～52 行
 
 ```python
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")       # 让 Nginx 别缓冲，否则前端一次性收到
-        self.end_headers()
-        for frame in FRAMES:
-            self.wfile.write(frame.encode())
-            self.wfile.flush()
+# ->> 取出文本值，和 PostgreSQL JSONB 的 ->> 写法一样
+rows = conn.execute(
+    "SELECT id, meta ->> '$.model', json_array_length(meta, '$.tools') "
+    "FROM runs WHERE meta ->> '$.priority' = 'high'"
+).fetchall()
+print("高优先级 run:", rows)
+print("status 走默认值:", conn.execute("SELECT status, meta FROM runs WHERE id = 1").fetchone())
 ```
 
-#### 第 4 段 · 原文件第 26～27 行
+#### 第 7 段 · 原文件第 54～55 行
 
 ```python
-    def log_message(self, *args) -> None:                 # 关掉访问日志，保持输出干净
-        pass
-```
-
-#### 第 5 段 · 原文件第 29～44 行
-
-```python
-def parse_sse(lines):
-    # 规范要点：空行触发派发；data 多行拼接；id 会被记住（断线重连时作为 Last-Event-ID）
-    event, data, last_id = "message", [], None
-    for raw in lines:
-        line = raw.decode().rstrip("\n")
-        if line == "":
-            if data:
-                yield last_id, event, "\n".join(data)
-            event, data = "message", []
-            continue
-        if line.startswith(":"):
-            continue
-        field, _, value = line.partition(":")
-        value = value[1:] if value.startswith(" ") else value
-        if field == "data":
-            data.append(value)
-```
-
-#### 第 6 段 · 原文件第 45～50 行
-
-```python
-        elif field == "event":
-            event = value
-        elif field == "id":
-            last_id = value
-        elif field == "retry":
-            print("收到 retry =", value, "毫秒")
-```
-
-#### 第 7 段 · 原文件第 52～60 行
-
-```python
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-threading.Thread(target=server.serve_forever, daemon=True).start()
-conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
-conn.request("GET", "/runs/r1/events", headers={"Accept": "text/event-stream"})
-resp = conn.getresponse()
-print("Content-Type:", resp.getheader("Content-Type"))
-for last_id, event, data in parse_sse(iter(resp.readline, b"")):
-    print(f"id={last_id} event={event} data={data!r}")
-server.shutdown()
+conn.execute("DELETE FROM agents WHERE id = 1")  # 级联删除它的 runs
+print("删除 agent 后剩余 runs:", conn.execute("SELECT count(*) FROM runs").fetchone()[0])
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-Content-Type: text/event-stream; charset=utf-8
-收到 retry = 3000 毫秒
-id=1 event=step.started data='{"step": "search"}'
-id=2 event=llm.delta data='第一行\n第二行'
-id=3 event=message data='没写 event 就是 message'
-id=4 event=run.finished data='{"status": "ok"}'
+新建 planner: OK
+重名: UNIQUE constraint failed: agents.name
+缺 name: NOT NULL constraint failed: agents.name
+步数 99: CHECK constraint failed: max_steps BETWEEN 1 AND 50
+不存在的 agent: FOREIGN KEY constraint failed
+非法状态: CHECK constraint failed: status IN ('pending', 'running', 'succeeded', 'failed')
+非法 JSON: CHECK constraint failed: json_valid(meta)
+高优先级 run: [(1, 'deepseek-chat', 2)]
+status 走默认值: ('pending', '{"model": "deepseek-chat", "priority": "high", "tools": ["search", "sql"]}')
+删除 agent 后剩余 runs: 0
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -235,96 +223,91 @@ id=4 event=run.finished data='{"status": "ok"}'
 ### 1. 看代码，猜输出
 
 ```python
-# 服务端发出下面这段（最后有一个空行），EventSource 收到的 e.data 是？
-id: 7
-data: a
-data: b
+SQLite 里建了 REFERENCES agents(id) 的外键，
+没有执行 PRAGMA foreign_keys = ON，
+插入 agent_id = 999（不存在）会怎样？
 ```
 
-- A. 'a'
-- B. 'b'
-- C. 'a\nb'
-- D. 'ab'
+- A. 报 FOREIGN KEY constraint failed
+- B. 插入成功
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。同一条事件里的多个 data 行用换行符拼接，今天代码 id=2 的输出就是这样。
+**正确答案：B**。SQLite 默认不检查外键，我实际运行插入成功、count 为 1。PostgreSQL 默认检查，会直接报错。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-本地开发逐字输出正常，部署到 Nginx 后前端等很久才一次性出现全部内容。最可能的原因？
+```python
+PG 里 meta = '{"model": "x"}'
+meta -> 'model' 和 meta ->> 'model' 的区别？
+```
 
-- A. 模型变慢了
-- B. Nginx 代理缓冲把数据攒起来了
-- C. EventSource 不支持中文
-- D. HTTP/2 的问题
+- A. 没区别
+- B. -&gt; 返回 jsonb（"x" 带引号），-&gt;&gt; 返回 text（x）
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。关掉 proxy_buffering 或返回 X-Accel-Buffering: no，同时 SSE 路径关 gzip。
+**正确答案：B**。-&gt; 取出的还是 JSON 值，-&gt;&gt; 取出文本。比较字符串时要用 -&gt;&gt;。SQLite 里同样如此：-&gt; 得到 '"x"'，-&gt;&gt; 得到 'x'。
 
 </details>
 
 ### 3. 先作答
 
-服务端每条都写了 event: llm.delta，前端写了 es.onmessage = (e) =&gt; ...，结果？
+Run 的 status 经常用来筛选，应该怎么存？
 
-- A. 正常收到所有事件
-- B. 一条都收不到，onmessage 只接收类型为 message 的事件
-- C. 只收到第一条
-- D. 浏览器报错
+- A. 放进 meta jsonb 里
+- B. 单独一列 + CHECK 约束 + 索引
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。指定了 event 字段的事件要用 addEventListener("llm.delta") 监听。
+**正确答案：B**。要筛选、要约束的字段建普通列；JSONB 放结构不固定、整块读写的数据。
 
 </details>
 
 ### 4. 先作答
 
-下面哪个场景更应该用 WebSocket 而不是 SSE？
+PG 里存"创建时间"推荐哪个类型？
 
-- A. 展示 Agent 每一步的执行过程
-- B. LLM 逐字输出
-- C. 实时语音对话，双向传音频帧
-- D. 任务完成通知
+- A. timestamp
+- B. timestamptz
+- C. text
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。双向、高频、二进制才是 WebSocket 的主场。
+**正确答案：B**。timestamptz 按 UTC 存储，读取时按会话时区转换，不会出现时区错乱。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 执行过程推送为什么选 SSE？</summary>
+<details><summary>1. 已经有 Pydantic 校验了，为什么还要数据库约束？</summary>
 
-单向推送为主、用户操作走 REST；SSE 是普通 HTTP，网关和鉴权不用改，浏览器自带重连和 Last-Event-ID 续传。
-
-</details>
-
-<details><summary>2. SSE 上线最常见的三个坑？</summary>
-
-代理缓冲（关 proxy_buffering / gzip）、空闲超时（15 秒注释心跳）、HTTP/1.1 同域名 6 条连接上限（用 HTTP/2）。
+后台任务、脚本、并发写入会绕过接口；约束是最后一道防线，比如 UNIQUE 能防止并发下重复创建。
 
 </details>
 
-<details><summary>3. SSE 解析的三条规则？</summary>
+<details><summary>2. JSON 和 JSONB 的区别？</summary>
 
-空行派发一条事件；多个 data 行用换行拼接；id 被记住，重连时作为 Last-Event-ID 发回服务端。
+json 存原文本，jsonb 存解析后的二进制，查询更快、能建 GIN 索引，不保留键顺序。几乎都用 jsonb。
+
+</details>
+
+<details><summary>3. 什么数据适合放 JSONB？</summary>
+
+结构不固定、主要整块读写的数据，如 Agent 每一步的工具输入输出；要筛选和关联的字段建普通列。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后改两处：① 在 FRAMES 里加一条 `: ping` 心跳和一条没有 data 的事件（只有 `event: x` 和空行），观察解析器是不是正确地忽略了它们；② 给 `parse_sse` 加一个 `last_id` 返回值，模拟"断线后要带回服务端的 Last-Event-ID"。再写一段 3 行的笔记：YokeAgent 为什么用 SSE + REST，什么情况下你会改用 WebSocket。
+用 Docker 起一个 PG 试一试（`docker run -d --name pg -e POSTGRES_PASSWORD=$PG_PW -p 5432:5432 postgres:16`，密码用环境变量，不写进文件）：① 用 psql 执行上面的建表语句；② 分别插入违反 NOT NULL、UNIQUE、CHECK、外键的数据，记下 4 条报错；③ 插 3 条带 meta 的 run，用 `@>` 查出高优先级的。交付：一个 `sql/day36.sql` 文件 + 报错截图。没有 Docker 就把今天的 SQLite 脚本改成 tasks 表再跑一遍。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在为 Agent 执行过程的实时推送做技术选型（SSE 还是 WebSocket）。请你扮演架构评审的同事，连续问我 5 个问题，覆盖：两者的协议区别、断线重连、鉴权、经过 Nginx / 网关时的坑、连接数限制。每次只问一个，我回答后你点评哪里说得不准确、给一个提示让我自己补全，不要直接给出完整答案。
+我刚学 PostgreSQL 建表、约束和 JSONB，下面是我给 Agent 平台设计的 agents、runs、steps 三张表（粘贴 DDL）。请你像数据库 Review 一样提问：类型选得对不对、约束有没有漏、哪些字段不该放进 JSONB、外键的删除策略是否合理。只提问题和理由，让我自己改。
 ```
 
 ## 完成标准（今天算学会的证据）

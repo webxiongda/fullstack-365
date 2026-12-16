@@ -1,20 +1,21 @@
-# Day 205 · Langfuse 接入
+# Day 205 · asyncio 事件循环：对照 JS Event Loop
 
-> 第 30 周 · 可观测性 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-06（周二） ｜ 类型：课程日
+> 第 30 周 · 并发与 asyncio ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-13（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 Langfuse 的数据模型（trace、observation、generation、session、user、score），会用 Langfuse SDK 或纯 OTLP 两种方式接入，并在数据离开进程前做脱敏
+**今天学完你要能做到**：能对照 JS Event Loop 讲清 asyncio 事件循环怎么调度协程，并准确预测 await、create_task、call_soon 的执行顺序
 
-**为什么值得学**：Langfuse 是开源、可自托管的 LLM 可观测性平台，国内团队用得多；M30 要求在 Langfuse 里看到完整调用树，面试也常问"你们怎么看每次模型调用的输入输出和花费"
+**为什么值得学**：asyncio 是 FastAPI 和 Agent Runtime 的地基，"Python 协程和 JS async 有什么区别"是前端转后端必被追问的题；不懂调度就会写出卡住整个服务的代码
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. Langfuse 和 OpenTelemetry 是什么关系？
-2. Langfuse 接入要注意什么？
+1. Python 协程和 JS async 函数最大的区别？
+2. 事件循环一轮做什么？
+3. 协程里不得不调用同步阻塞函数怎么办？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,84 +23,65 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Langfuse | 开源的 LLM 应用可观测性平台：看调用树、每次模型调用的输入输出、token、费用，还能做评分、数据集和提示词管理。可自托管 |
-| Observation | Langfuse 里 trace 下面的每个节点，对应 OTel 的 span。类型有 span、generation、event，新版还有 agent、tool、retriever 等 |
-| Generation | 一次模型调用，专门记录模型名、参数、输入输出、usage 和 cost |
-| Session / User | 把多条 trace 归到同一个会话、同一个用户下，方便按用户查问题、看多轮对话 |
-| Score | 给 trace 或 observation 打分：用户点赞点踩、LLM-as-Judge 评分、规则检查结果 |
-| OTLP | OpenTelemetry 的标准上报协议。Langfuse 提供 OTLP 接收端点，任何 OTel 埋点都能直接发过去 |
+| 事件循环 event loop | 一个死循环：取出准备好的任务执行，遇到 await 就切到别的任务，和 Node 的事件循环是同一个思路 |
+| 协程 coroutine | `async def` 函数调用后返回的对象，**此时一行都没执行**，要被 await 或包成 Task 才会运行 |
+| Task | 被事件循环调度的协程，`asyncio.create_task(coro)` 创建，对照"已经开始跑的 Promise" |
+| await | 等待一个可等待对象；等的过程中把控制权还给事件循环 |
+| 就绪队列 | 循环里"下一轮要执行的回调"列表，`call_soon` 往里加，先进先出 |
+| 定时器 | `call_later(秒, fn)` 到点后放进就绪队列，对照 setTimeout |
 
-**结论**：新版 Langfuse 的 Python SDK 本身就是建在 OpenTelemetry 上的，Langfuse 服务端本质是一个"懂 LLM 的 OTLP 后端"。所以接入就是两条路：**用 Langfuse SDK**（写法更顺手，自动算 generation），或者**继续用昨天的 OTel 代码，只把导出器指向 Langfuse**（不绑定厂商）。不管哪条路，属性按约定起名，脱敏在**数据离开进程之前**做。下面的 SDK 写法以 langfuse 5.3.0 为准（本机配合内存导出器跑通过 API，课程代码不联网所以不直接用它）。
+**结论**：asyncio 和 Node 一样是**单线程 + 事件循环 + 协作式切换**：只有在 `await` 处才会切换，所以任何一个协程里写了阻塞代码，整个循环都会停摆。最大的不同是：**JS 调用 async 函数会立刻同步执行到第一个 await；Python 调用 async 函数只得到一个协程对象，什么都不执行**。
 
-**1. 方式一：Langfuse SDK**
+**1. 和 JS 对照**
 
-```
-import re
-from langfuse import Langfuse, observe, propagate_attributes
-
-def mask(data, **kwargs):                 # 所有 input / output 发送前都会经过它
-    if isinstance(data, str):
-        return re.sub(r"sk-[\w-]{6,}", "sk-***", data)
-    if isinstance(data, dict):
-        return {k: mask(v) for k, v in data.items()}
-    if isinstance(data, list):
-        return [mask(v) for v in data]
-    return data
-
-# 密钥从环境变量读：LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_BASE_URL
-langfuse = Langfuse(mask=mask)
-
-@observe(as_type="tool")                  # 装饰器：函数参数和返回值自动记成 input / output
-def search_jobs(city: str) -> list[str]: ...
-
-with propagate_attributes(user_id="u-polarbear", session_id="s-0712"):   # 下面所有节点都带上
-    with langfuse.start_as_current_observation(name="agent.run", as_type="agent",
-                                               input={"q": question}) as run:
-        with langfuse.start_as_current_observation(name="llm.plan", as_type="generation",
-                                                   model="gpt-4o-mini") as gen:
-            resp = call_llm(...)
-            gen.update(output=resp.text,
-                       usage_details={"input": resp.usage.prompt_tokens,
-                                      "output": resp.usage.completion_tokens})
-        search_jobs("武汉")
-        run.update(output=answer, metadata={"run_id": run_id})
-langfuse.flush()                          # 脚本、Worker 退出前必须 flush
-```
-
-这里的 `@observe` 和前端的高阶函数包一层埋点是一个思路。`propagate_attributes` 的作用和今天代码里的 `PropagateAttrs` 一样：user_id / session_id 要打到每一个节点上，Langfuse 才能按用户筛选。
-
-**2. 方式二：纯 OpenTelemetry + OTLP**
-
-```
-OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://<你的 Langfuse 域名>/api/public/otel/v1/traces
-OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Basic <base64(public_key:secret_key)>
-```
-
-昨天的 TracerProvider 加一个 `BatchSpanProcessor(OTLPSpanExporter())` 就行（端点和认证以 Langfuse 文档为准）。Langfuse 会按属性把 span 映射成不同类型的 observation：有 `gen_ai.request.model` 的识别为 generation，`langfuse.observation.type` 可以显式指定，`user.id`、`session.id` 归到用户和会话。今天的代码就是用一个自写的导出器**模拟这套映射规则**，让你看清"打什么属性 → 在 Langfuse 里变成什么"。
-
-**3. 今天代码的输出怎么读**
-
-| span | 映射成 | 原因 |
+|  | JavaScript | Python asyncio |
 | --- | --- | --- |
-| llm.plan | generation | 有 gen_ai.request.model，usage 从 gen_ai.usage.* 取 |
-| search_jobs | tool，level=ERROR | 显式指定类型；状态 ERROR 映射成错误级别 |
-| agent.run | agent | 显式指定；根 span 最后结束所以最后导出 |
+| 调用 async 函数 | 立刻执行到第一个 await，返回 Promise | 返回协程对象，**函数体不执行** |
+| 让它开始跑 | 调用即开始 | `await coro`（当场执行）或 `create_task(coro)`（排队执行） |
+| 事件循环 | Node / 浏览器自带，一直存在 | `asyncio.run(main())` 创建，跑完 main 就关闭 |
+| 队列 | 微任务（Promise）优先于宏任务（setTimeout） | 就绪队列 FIFO + 定时器堆 + IO 多路复用，没有微任务优先级 |
+| 让出一次 | `await Promise.resolve()` | `await asyncio.sleep(0)` |
+| 定时 | `setTimeout(fn, 10)` | `loop.call_later(0.01, fn)` 或 `await asyncio.sleep(0.01)` |
+| 忘了 await | Promise 照样在跑，只是没人接结果 | 协程根本没运行，退出时报 `RuntimeWarning: coroutine ... was never awaited` |
 
-三行都带 user 和 session，是 SpanProcessor 的 `on_start` 统一打上的；手机号和 `sk-live-abc123` 在导出前已经被 mask 掉。
+同一段代码两边输出不同（都是实际运行结果）：
 
-**4. 自托管还是云服务**：Langfuse 可以用 Docker Compose 或 Helm 自托管，依赖 PostgreSQL、ClickHouse（存 trace 数据）、Redis 和 S3 兼容存储（MinIO）。**数据不出公司**是国内企业选它的主要原因，客户的提示词和业务数据不能发到海外 SaaS。开发阶段用云服务最快。
+```
+# Python：输出 A B C                // JS：输出 B A C
+async def f():                      async function f() { console.log("B") }
+    print("B")                      const c = f()      // 这里已经打印 B
+async def main():                   console.log("A")
+    c = f()        # 只拿到协程     await c
+    print("A")                      console.log("C")
+    await c        # 这时才打印 B
+    print("C")
+```
 
-**5. 在 YokeAgent 里怎么用**：Runtime 启动时初始化一次 Langfuse 客户端（单例）；每个 Run 一条 trace，metadata 里放 run_id，trace_id 写回 runs 表（第 209 天做双向跳转）；用户在前端点踩时调 `create_score` 记到对应 trace 上，后面做评测数据集（第 31 周）。
+**2. 事件循环每一轮做什么**（简化版，记住这 3 步就够了）
 
-**6. 常见坑**
+1. 把就绪队列里**当前已有的**回调按顺序全部执行一遍（Task 的每一步也是一个回调）。
+2. 算出离最近一个定时器还有多久，用 select / epoll / kqueue 等 IO 事件，最多等这么久。
+3. 把到点的定时器和 IO 就绪的回调放进就绪队列，回到第 1 步。
 
-- Worker 或脚本退出前没 `flush()`，最后一批数据丢了。
-- 只在根节点设了 user_id，子节点没有，按用户筛选时只能看到根节点。
-- mask 只处理字符串，input 是 dict 时原样发出去了（上面的 mask 递归处理了 dict 和 list）。
-- 流式响应只记了第一个 chunk，usage 为空。要在流结束后再 `update(usage_details=...)`。
-- 本机有代理环境变量时 SDK 的 httpx 客户端会走代理，自托管内网地址要配 NO_PROXY。
+对照示例第 3 段：`call_soon` 的回调在"下一轮"就跑；两个 `call_later` 按到期时间先后执行，和注册顺序无关；当前协程的同步代码永远先跑完。`create_task` 内部也是用 call_soon 安排第一步，所以先 call_soon 的回调先执行，再轮到新 Task（周测里有这道题）。
 
-**面试这样答：**我们用 Langfuse 做 LLM 可观测性，主要看重开源可自托管，数据不出公司。新版 SDK 建在 OpenTelemetry 上，所以我们的埋点是 OTel 写法，Langfuse 只是 OTLP 后端之一：模型调用按 GenAI 语义约定记模型名和 usage，会被识别成 generation 自动算费用；user_id、session_id 用 propagate_attributes 打到每个节点上；输入输出在导出前统一经过 mask 函数脱敏。每个 Run 一条 trace，run_id 和 trace_id 双向关联，用户反馈记成 score，后面用来建评测集。Worker 退出前一定 flush。
+**3. await 协程 vs create_task**
+
+- `await coro`：在当前 Task 里**直接执行**这个协程，像调用普通函数，不会并发。
+- `create_task(coro)`：交给事件循环排队，**当前协程下次 await 让出时**它才开始。示例第 2 段：创建后打印"还没开始"，`sleep(0)` 让出一次后 B 才执行到第一个 await。
+- 想并发就要先 create_task（或用 gather），第 206 天详细讲。
+
+**4. 最致命的错：在协程里阻塞**
+
+- `time.sleep`、`requests.get`、同步数据库驱动、大循环计算都会**占住唯一的线程**，期间所有协程都停摆。示例第 5 段：ticker 只需等 10ms，但 `time.sleep(0.05)` 期间它完全没机会运行。
+- 在 FastAPI 里这意味着：一个请求里写了 `time.sleep(5)`，这 5 秒内所有用户的请求都卡住。
+- 解决：换异步库（httpx、asyncpg、aiosqlite），或者 `await asyncio.to_thread(同步函数, 参数)`。调试时可以开 `asyncio.run(main(), debug=True)`，执行超过 100ms 的回调会被记录成警告。
+
+**5. 其他要知道的**：一个线程同一时刻只能有一个运行中的事件循环，已经在循环里（比如 Jupyter、FastAPI 的处理函数）就不能再调 `asyncio.run`，直接 await；`uvloop` 是基于 libuv（Node 用的同一个库）的高性能事件循环实现，uvicorn 装了它会自动使用。
+
+**在 YokeAgent 里**：Agent Runtime 在一个事件循环里同时跑很多个 Run，每个 Run 在等模型、等工具时让出；所以工具实现里禁止同步阻塞调用，code review 的必查项。
+
+**面试这样答：**asyncio 和 Node 一样是单线程事件循环加协作式调度，只有在 await 处让出控制权。区别是 JS 调用 async 函数会立刻执行到第一个 await，而 Python 调用 async 函数只返回协程对象，必须 await 或者用 create_task 交给事件循环才会运行。事件循环每轮先执行就绪队列里的回调，再根据最近的定时器去等待 IO 事件，然后把就绪的回调放回队列。因为是单线程，协程里任何阻塞调用都会卡住所有任务，所以要用异步库，或者用 to_thread 把同步调用放到线程池。
 
 ## 代码：一行一行敲
 
@@ -109,7 +91,7 @@ OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Basic <base64(public_key:secret_
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day205_langfuse_mapping.py` | **你的练习文件**，从空行开始自己敲 |
+| `day23_event_loop.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -120,210 +102,246 @@ node study-days/day.js 205 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with opentelemetry-sdk==1.46.1 python day205_langfuse_mapping.py
+python day23_event_loop.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 14 | `class PropagateAttrs` |
-| 16 | `def on_start()` |
-| 20 | `def mask()` |
-| 24 | `class LangfuseLikeExporter` |
-| 25 | `def __init__()` |
-| 28 | `def export()` |
+| 6 | `def greet()` |
+| 13 | `def main()` |
+| 41 | `def wait()` |
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～5 行
+#### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# Langfuse 接入原理：Langfuse 本质是一个 OTLP 后端。按它的属性约定打 span，导出时它映射成 trace / generation / tool
-# 不联网：用一个"模拟 Langfuse 映射规则"的导出器代替 OTLPSpanExporter
-import contextvars
-import json
-import re
+"""asyncio 事件循环：对照 JS Event Loop 看执行顺序。"""
+import asyncio
+import time
 ```
 
-#### 第 2 段 · 原文件第 7～9 行
+#### 第 2 段 · 原文件第 6～10 行
 
 ```python
-from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
-from opentelemetry.trace import Status, StatusCode
+async def greet(name: str) -> str:
+    print(f"   {name}: 函数体开始执行")
+    await asyncio.sleep(0)  # 主动让出控制权，对照 await Promise.resolve()
+    print(f"   {name}: await 之后继续")
+    return f"hi {name}"
 ```
 
-#### 第 3 段 · 原文件第 11 行
+#### 第 3 段 · 原文件第 13～14 行
 
 ```python
-TRACE_ATTRS: contextvars.ContextVar[dict] = contextvars.ContextVar("trace_attrs", default={})
+async def main() -> None:
+    loop = asyncio.get_running_loop()
 ```
 
-#### 第 4 段 · 原文件第 14～17 行
+#### 第 4 段 · 原文件第 16～20 行
 
 ```python
-class PropagateAttrs(SpanProcessor):
-    # 对应 Langfuse SDK 的 propagate_attributes：user / session 要打到每个 span 上才能按用户筛选
-    def on_start(self, span, parent_context=None) -> None:
-        span.set_attributes(TRACE_ATTRS.get())
+    # 1. 调用 async 函数只得到协程对象，函数体一行都没执行（JS 会同步执行到第一个 await）
+    print("1. 调用 greet() 不会执行")
+    coro = greet("A")
+    print("   拿到:", type(coro).__name__)
+    print("   await 之后才执行:", await coro)
 ```
 
-#### 第 5 段 · 原文件第 20～21 行
+#### 第 5 段 · 原文件第 22～28 行
 
 ```python
-def mask(text: str) -> str:  # 对应 Langfuse(mask=...)：数据离开进程之前脱敏
-    return re.sub(r"1[3-9]\d{9}", "1**********", re.sub(r"sk-[\w-]{6,}", "sk-***", text))
+    # 2. create_task 把协程排进循环，当前协程让出时才轮到它
+    print("2. create_task")
+    task = asyncio.create_task(greet("B"))
+    print("   任务已创建，还没开始")
+    await asyncio.sleep(0)
+    print("   主协程让出一次后，B 跑到了第一个 await")
+    print("   结果:", await task)
 ```
 
-#### 第 6 段 · 原文件第 24～26 行
+#### 第 6 段 · 原文件第 30～36 行
 
 ```python
-class LangfuseLikeExporter(SpanExporter):
-    def __init__(self) -> None:
-        self.rows: list[str] = []
+    # 3. call_soon / call_later 对照 queueMicrotask / setTimeout
+    print("3. 回调顺序")
+    loop.call_later(0.02, print, "   call_later 20ms")
+    loop.call_later(0.01, print, "   call_later 10ms")
+    loop.call_soon(print, "   call_soon（下一轮就跑）")
+    print("   同步代码先跑完")
+    await asyncio.sleep(0.05)
 ```
 
-#### 第 7 段 · 原文件第 28～38 行
+#### 第 7 段 · 原文件第 38～39 行
 
 ```python
-    def export(self, spans) -> SpanExportResult:
-        for s in spans:
-            a = dict(s.attributes)
-            # 映射规则：显式 langfuse.observation.type 优先，其次有模型名就算 generation，否则 span
-            kind = a.get("langfuse.observation.type") or ("generation" if "gen_ai.request.model" in a else "span")
-            level = "ERROR" if s.status.status_code is StatusCode.ERROR else "DEFAULT"
-            usage = {k.split(".")[-1]: v for k, v in a.items() if k.startswith("gen_ai.usage.")}
-            io = mask(a.get("langfuse.observation.input", ""))
-            self.rows.append(f"{kind:<10} {s.name:<16} {level:<7} user={a.get('user.id')} "
-                             f"session={a.get('session.id')} usage={usage or '-'} input={io or '-'}")
-        return SpanExportResult.SUCCESS
+    # 4. 并发等待：两个 sleep 是同时等的
+    print("4. 两个协程同时等待")
 ```
 
-#### 第 8 段 · 原文件第 41～45 行
+#### 第 8 段 · 原文件第 41～44 行
 
 ```python
-exporter = LangfuseLikeExporter()
-provider = TracerProvider()
-provider.add_span_processor(PropagateAttrs())
-provider.add_span_processor(SimpleSpanProcessor(exporter))
-tracer = provider.get_tracer("yoke.runtime")
+    async def wait(name: str, sec: float) -> str:
+        await asyncio.sleep(sec)
+        print(f"   {name} 醒了")
+        return name
 ```
 
-#### 第 9 段 · 原文件第 47～56 行
+#### 第 9 段 · 原文件第 46～48 行
 
 ```python
-TRACE_ATTRS.set({"user.id": "u-polarbear", "session.id": "s-0712"})
-with tracer.start_as_current_span("agent.run", attributes={"langfuse.observation.type": "agent"}):
-    question = "我的手机号 13812345678，帮我查武汉 Agent 岗位"
-    with tracer.start_as_current_span("llm.plan") as span:
-        span.set_attributes({"gen_ai.request.model": "fake-4o", "gen_ai.usage.input_tokens": 812,
-                             "gen_ai.usage.output_tokens": 64,
-                             "langfuse.observation.input": json.dumps({"q": question}, ensure_ascii=False)})
-    with tracer.start_as_current_span("search_jobs", attributes={"langfuse.observation.type": "tool"}) as span:
-        span.set_attribute("langfuse.observation.input", '{"city": "武汉", "api_key": "sk-live-abc123"}')
-        span.set_status(Status(StatusCode.ERROR, "429 Too Many Requests"))
+    start = time.perf_counter()
+    print("   结果:", await asyncio.gather(wait("慢", 0.2), wait("快", 0.1)))
+    print("   总耗时接近 0.2 秒而不是 0.3 秒:", time.perf_counter() - start < 0.28)
 ```
 
-#### 第 10 段 · 原文件第 58 行
+#### 第 10 段 · 原文件第 50～55 行
 
 ```python
-print("\n".join(exporter.rows))   # 子 span 先结束，所以根 span 最后导出
+    # 5. 在协程里写 time.sleep 会卡住整个循环，别的协程全部停摆
+    print("5. 阻塞调用")
+    ticker = asyncio.create_task(wait("ticker", 0.01))
+    time.sleep(0.05)  # 错误示范：阻塞 50ms，ticker 到点了也跑不了
+    print("   time.sleep 结束时 ticker 完成了吗:", ticker.done())
+    await ticker
+```
+
+#### 第 11 段 · 原文件第 58 行
+
+```python
+asyncio.run(main())  # 创建事件循环、跑完 main、关闭循环，对照 Node 进程自带的循环
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-generation llm.plan         DEFAULT user=u-polarbear session=s-0712 usage={'input_tokens': 812, 'output_tokens': 64} input={"q": "我的手机号 1**********，帮我查武汉 Agent 岗位"}
-tool       search_jobs      ERROR   user=u-polarbear session=s-0712 usage=- input={"city": "武汉", "api_key": "sk-***"}
-agent      agent.run        DEFAULT user=u-polarbear session=s-0712 usage=- input=-
+1. 调用 greet() 不会执行
+   拿到: coroutine
+   A: 函数体开始执行
+   A: await 之后继续
+   await 之后才执行: hi A
+2. create_task
+   任务已创建，还没开始
+   B: 函数体开始执行
+   主协程让出一次后，B 跑到了第一个 await
+   B: await 之后继续
+   结果: hi B
+3. 回调顺序
+   同步代码先跑完
+   call_soon（下一轮就跑）
+   call_later 10ms
+   call_later 20ms
+4. 两个协程同时等待
+   快 醒了
+   慢 醒了
+   结果: ['慢', '快']
+   总耗时接近 0.2 秒而不是 0.3 秒: True
+5. 阻塞调用
+   time.sleep 结束时 ticker 完成了吗: False
+   ticker 醒了
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，llm.plan 被映射成什么类型？为什么？
+```python
+async def f():
+    print("B")
 
-- A. span，因为没有显式指定
-- B. generation，因为有 gen_ai.request.model 属性
-- C. agent，因为它在 agent.run 下面
+async def main():
+    c = f()
+    print("A")
+    await c
+    print("C")
+
+asyncio.run(main())
+```
+
+- A. B A C
+- B. A B C
+- C. A C B
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。映射规则：显式 langfuse.observation.type 优先，其次有模型名就算 generation，否则是普通 span。
+**正确答案：B**。Python 调用 async 函数只得到协程对象，await 时才执行。同样的 JS 代码输出 B A C。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# search_jobs 那一行的 input 是？
+```python
+async def t(): print("task")
 
-- A. {"city": "武汉", "api_key": "sk-live-abc123"}
-- B. {"city": "武汉", "api_key": "sk-***"}
-- C. -
+async def main():
+    asyncio.get_running_loop().call_soon(print, "soon")
+    asyncio.create_task(t())
+    print("sync")
+    await asyncio.sleep(0)
+
+asyncio.run(main())
+```
+
+- A. sync soon task
+- B. sync task soon
+- C. soon task sync
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。mask 在导出前把 sk- 开头的密钥替换掉了，数据离开进程前就已经脱敏。
+**正确答案：A**。同步代码先跑完；create_task 内部也是 call_soon 排队，FIFO，所以先注册的 soon 先执行。实际运行输出就是 sync、soon、task。
 
 </details>
 
 ### 3. 先作答
 
-# 为什么 agent.run 是最后一行？
+协程里写 time.sleep(2)，同一事件循环里的其他协程会怎样？
 
-- A. 因为它最重要
-- B. 因为根 span 最后结束，SimpleSpanProcessor 按结束顺序导出
-- C. 因为导出器做了排序
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。和昨天一样，子 span 先结束先导出。Langfuse 服务端会按 parent 重新组装成树。
-
-</details>
-
-### 4. 先作答
-
-用 Langfuse SDK 的 Celery Worker 处理完任务就退出了，Langfuse 里经常缺最后几条数据。最可能的原因？
-
-- A. Langfuse 服务端丢数据
-- B. 数据在后台批量发送，进程退出前没有调用 flush()
-- C. trace_id 冲突
+- A. 照常运行
+- B. 全部停 2 秒
+- C. 自动切到线程池
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。SDK 底层是 BatchSpanProcessor，短命进程退出前要 flush 或 shutdown。
+**正确答案：B**。单线程事件循环，阻塞调用占住了唯一的线程。要用 await asyncio.sleep 或 to_thread。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Langfuse 和 OpenTelemetry 是什么关系？</summary>
+<details><summary>1. Python 协程和 JS async 函数最大的区别？</summary>
 
-新版 Langfuse SDK 建在 OTel 上，服务端提供 OTLP 端点；可以用 Langfuse SDK 埋点，也可以用纯 OTel 埋点只把导出器指向 Langfuse。
+JS 调用即执行到第一个 await；Python 调用只返回协程对象，要 await 或 create_task 才会运行。
 
 </details>
 
-<details><summary>2. Langfuse 接入要注意什么？</summary>
+<details><summary>2. 事件循环一轮做什么？</summary>
 
-user_id / session_id 传播到每个节点；generation 记模型和 usage；导出前用 mask 递归脱敏；短命进程退出前 flush；自托管保证数据不出公司。
+执行就绪队列里的回调 → 按最近的定时器等待 IO → 把到点的定时器和就绪的 IO 回调放回队列。
+
+</details>
+
+<details><summary>3. 协程里不得不调用同步阻塞函数怎么办？</summary>
+
+await asyncio.to_thread(fn, 参数) 放到线程池；CPU 重活用 run_in_executor 配进程池。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 给 `LangfuseLikeExporter` 加一条规则：有 `gen_ai.operation.name == "embeddings"` 的映射成 embedding；② 把 `mask` 改成递归处理 dict / list 的版本（参考 theory），并加一个嵌套 dict 里带密钥的用例；③ 如果你愿意，用 Docker Compose 自托管一个 Langfuse（或注册云服务），把方式一的代码改成用你的假模型跑一次，截图调用树；没条件就写清楚做了 ①②。交付：代码 + 输出（+ 截图）。
+写 `day23.py`，**先在纸上预测输出再运行**：① 用 `call_soon`、`call_later(0.01)`、`create_task`、普通 print 混合 4 种调度，打印顺序；② 写两个协程，一个每 0.05 秒打印一次心跳、共 3 次，另一个分别用 `time.sleep(0.2)` 和 `await asyncio.to_thread(time.sleep, 0.2)`，观察心跳是否被卡住。交付：预测 vs 实际输出的对比。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Langfuse 接入，理解是"Langfuse 是懂 LLM 的 OTLP 后端"，写了一个模拟它映射规则的导出器（粘贴代码）。请你扮演 YokeAgent 的技术负责人，问我接入方案的取舍：用 Langfuse SDK 还是纯 OTel、自托管还是云服务、哪些字段要脱敏、user / session 怎么传、用户反馈怎么回写、流式调用的 usage 怎么记。一次只问一个问题，等我回答后点评，不要直接替我做决定。
+我今天对照 JS Event Loop 学了 asyncio 事件循环。请你出 3 道"预测输出顺序"的题（混合 create_task、call_soon、call_later、await asyncio.sleep(0)），难度递增，一次一道。我回答后你告诉我对错，并让我用"就绪队列 / 定时器"的语言解释原因；我解释不清时给提示，不要直接讲答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 205 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

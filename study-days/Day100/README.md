@@ -1,21 +1,20 @@
-# Day 100 · 上下文压缩与摘要
+# Day 100 · Spring AI ChatClient 与多模型配置
 
-> 第 15 周 · 多轮对话与上下文工程 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-03-23（周二） ｜ 类型：课程日
+> 第 15 周 · Spring AI 企业接入 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-03-30（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能在上下文超过阈值时把早期轮次增量压缩成结构化摘要，并说清摘要失真、触发时机和原文保留的处理方式
+**今天学完你要能做到**：会用 Spring AI 的 ChatClient 发同步和流式请求，理解"换模型只改配置"是怎么做到的
 
-**为什么值得学**：滑动窗口会把"预算 3 万以内""必须对接飞书"这种早期约束丢掉，用户会觉得 AI 很健忘；摘要压缩是长对话和长时间运行 Agent 的标配，也是 M15 的验收项
+**为什么值得学**：项目里 M17 要把对话链路迁到 Spring AI；面试常问"为什么用 Spring AI、它和直接调 HTTP 比好在哪"
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 摘要压缩的流程？
-2. 为什么要增量摘要？
-3. 摘要失真怎么防？
+1. ChatModel 和 ChatClient 的区别？
+2. Spring AI 怎么做到换模型只改配置？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,63 +22,81 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 摘要压缩 | 把早期的多轮对话交给模型写成一段短摘要，用摘要代替原文进上下文 |
-| 增量摘要 | 每次只把"旧摘要 + 新挤出去的消息"发给模型，生成新摘要，不重复处理全部历史 |
-| 结构化摘要 | 按固定字段写摘要：目标、约束、已确认事实、待办，比一段自由文本更不容易丢信息 |
-| 压缩阈值 | 上下文达到预算的某个比例（比如 80%）就触发压缩，给本轮回答留余量 |
-| 摘要游标 | summarized_until：摘要已经覆盖到第几条消息，之后的消息原样保留 |
+| Bean / @Configuration | Bean 见第 31 天；@Configuration 是声明 Bean 的类 |
+| 构造器注入 | 依赖通过构造函数传入，见第 31 天 |
+| BOM | 统一管理一组依赖版本的清单，像 monorepo 锁版本 |
+| starter | 一个依赖带上一整套功能和默认配置，原理第 120 天细讲 |
+| Reactor / Flux | Spring 的响应式库；Flux 是异步元素流，像 Observable |
+| Advisor | 包在模型调用前后的拦截器，像 axios 拦截器，第 103 天细讲 |
+| CompletableFuture | Java 的 Promise：代表一个将来才有的结果 |
 
-**结论**：上下文 = **system + 早期摘要 + 最近 N 轮原文 + 新问题**。到阈值就把最近 N 轮之前、还没被摘要覆盖的部分，连同旧摘要一起交给模型生成新摘要，然后移动游标。**数据库里的原文一条不删**，摘要只影响"发给模型的那份"。
+Spring AI 做的事和前端的 **Vercel AI SDK** 很像：给不同厂商的大模型套上统一接口，业务代码只认接口，换厂商改配置就行。它分两层：
 
-**1. 为什么光裁剪不够**
-
-用户第 1 轮说"预算 3 万以内"，聊到第 20 轮问"那就买 A 吧？"。滑动窗口早把第 1 轮丢了，模型推荐了 5 万的方案。摘要压缩就是把这类长期有效的信息留下来，类似前端把关键状态从组件 state 提到全局 store，组件卸载了状态还在。
-
-**2. 流程（今天代码的 add_turn）**
-
-1. 新一轮写入后算上下文 token 数。
-2. 超过 `budget × 0.8`：挑出"游标之后、最近 keep_turns 轮之前"的消息。
-3. 调用摘要模型：输入 = 旧摘要 + 这批消息；输出 = 新的结构化摘要。
-4. 保存摘要，游标移到这批消息末尾。之后发给模型的是 system + 摘要 + 游标之后的原文。
-
-今天的输出里，第 4 轮压缩时模型收到 6 条新消息、没有旧摘要；第 5 轮只收到 2 条新消息和旧摘要。这就是增量：每次压缩的成本和新增内容成正比，和总长度无关。
-
-**3. 摘要 Prompt 怎么写**
-
-```
-你在为一段客服对话维护"工作记忆"。根据【旧摘要】和【新对话】输出新的 JSON：
-{"目标": "...", "约束": ["..."], "已确认事实": ["..."], "待办": ["..."], "用户偏好": ["..."]}
-规则：
-1. 数字、金额、日期、人名、专有名词必须原样保留，不要改写或约分
-2. 旧摘要里的内容除非被新对话明确推翻，否则保留
-3. 不要加入对话里没有出现的信息
-4. 只输出 JSON
-【旧摘要】{prev_summary}
-【新对话】{messages}
-```
-
-用第 10 周学的 Structured Output 约束成 JSON，再用 Pydantic 校验，失败就重试一次，还失败就先不压缩（宁可多花 token，也不要写坏摘要）。
-
-**4. 什么时候触发**
-
-| 方式 | 做法 | 取舍 |
+| 层 | 是什么 | 前端类比 |
 | --- | --- | --- |
-| 同步、请求前 | 拼上下文时发现超了，先压缩再回答 | 简单，但这次的首 token 要多等一次模型调用 |
-| 异步、回答后 | 本轮回答结束后投递一个压缩任务（第 50 天的队列） | 不影响用户等待，推荐；下一轮开始前大概率已经压缩好 |
-| 兜底 | 异步任务还没完成又来了新消息，就临时用滑动窗口裁剪 | 保证任何时候都不超限 |
+| **ChatModel** | 底层接口，每个厂商一个实现（OpenAI、DeepSeek、通义、Ollama……），负责把 Prompt 转成厂商的 HTTP 请求 | AI SDK 里的 provider |
+| **ChatClient** | 上层的链式 API，带默认 system、默认参数、Advisor（拦截器）、工具、结构化输出 | `generateText()` / `streamText()` |
 
-**5. 摘要的风险和对策**
+**"换模型只改配置"的原理**：引入某个厂商的 starter 后，Spring Boot 自动配置会读取配置项、创建对应的 ChatModel Bean，再给你注入一个 `ChatClient.Builder`。你的 Service 只依赖 ChatClient，不知道背后是谁。今天的代码就是用纯 JDK 把这套机制模拟了一遍。
 
-- **失真**：模型把"3 万"写成"几万"。对策：Prompt 里要求数字原样保留；关键字段结构化；重要约束同时抽成"用户偏好"写进长期记忆（第 21 周）。
-- **越压越糊**：摘要的摘要再摘要，信息逐层丢失。对策：字段固定，每次是"更新字段"而不是"重写一段话"。
-- **不可追溯**：用户问"我之前说的预算是多少"，摘要里写错了。对策：原文全量保留，需要时按关键词或向量去原文里检索。
-- **成本**：摘要用便宜的小模型，走第 11 周的模型网关路由。
+**配置**（DeepSeek、通义等兼容 OpenAI 格式的厂商，可以直接用 OpenAI starter 改 base-url；也有各自的专用 starter）：
 
-**6. 其他能压的地方**：工具结果（一次 SQL 返回 2000 行，只留前 20 行 + 总行数 + 字段统计）、检索片段（只留和问题相关的句子）、代码文件（只留函数签名）。Claude Code 的 `/compact` 命令就是把长会话压缩成摘要后继续工作，思路一样。
+```
+<!-- pom.xml：用 BOM 统一版本，再引 starter -->
+<artifactId>spring-ai-starter-model-openai</artifactId>
 
-**在 YokeAgent 里**：长时间运行的 Agent 每一步都在累积工具结果，第 18 周的"工具结果裁剪"和今天的摘要压缩一起用，才能让一个 50 步的任务不爆上下文。
+# application.yml
+spring:
+  ai:
+    openai:
+      api-key: ${LLM_API_KEY}          # 从环境变量注入，不写死
+      base-url: https://api.deepseek.com
+      chat:
+        options:
+          model: ${LLM_MODEL}
+          temperature: 0.7
+```
 
-**面试这样答：**我用"摘要 + 最近 N 轮"管理长对话。上下文到预算的 80% 时，把最近 N 轮之前、还没被覆盖的消息连同旧摘要交给小模型，生成结构化摘要（目标、约束、已确认事实、待办），再移动 summarized_until 游标，所以每次压缩只处理新增内容。摘要在回答结束后异步生成，不影响首 token；来不及时用滑动窗口兜底。为了防失真，要求数字原样保留并用 Schema 校验，原文全量留在库里可以回溯。
+**代码**：
+
+```
+@Configuration
+class AiConfig {
+    @Bean
+    ChatClient chatClient(ChatClient.Builder builder) {   // Builder 由自动配置注入
+        return builder.defaultSystem("你是 Java 老师，回答简洁").build();
+    }
+}
+
+@RestController
+class ChatController {
+    private final ChatClient chatClient;
+    ChatController(ChatClient chatClient) { this.chatClient = chatClient; }
+
+    @GetMapping("/chat")                                   // 同步：等完整回答
+    String chat(@RequestParam String q) {
+        return chatClient.prompt().user(q).call().content();
+    }
+
+    @GetMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    Flux<String> stream(@RequestParam String q) {          // 流式：返回 Reactor 的 Flux
+        return chatClient.prompt().user(q).stream().content();
+    }
+
+    record Quiz(String question, List<String> options, int answer) {}
+    @GetMapping("/quiz")                                   // 结构化输出：直接映射成 Java 对象
+    Quiz quiz(@RequestParam String topic) {
+        return chatClient.prompt().user("出一道关于 " + topic + " 的单选题").call().entity(Quiz.class);
+    }
+}
+```
+
+- `call()` 是同步阻塞，`stream()` 返回 `Flux`，相当于前端的 async iterator。Spring MVC 也能直接返回 Flux 做 SSE。
+- 请求级参数用 `.options(...)` 覆盖默认值，比如出题时把 temperature 调低。
+- `entity(Class)` 会在 Prompt 里追加 JSON Schema 格式要求，再把回答反序列化，相当于 AI SDK 的 `generateObject` + zod。
+- Spring AI 1.x 到 2.x 有不少 API 调整（包名、Builder 方法、starter 名称），**具体写法以官方文档为准**，写代码前先看你用的版本的文档。
+
+**面试这样答：**Spring AI 分两层：ChatModel 是各厂商的实现，负责协议转换；ChatClient 是统一的链式 API，支持同步 call、流式 stream、结构化输出 entity，还能挂 Advisor 和工具。我们引入 starter 后由自动配置根据配置项创建 ChatModel，业务只依赖 ChatClient，所以切换 DeepSeek、通义或本地 Ollama 只改配置和依赖，不改业务代码。Key 通过环境变量注入。
 
 ## 代码：一行一行敲
 
@@ -88,8 +105,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day100_summary_compress.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `MiniChatClient.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -100,149 +117,128 @@ node study-days/day.js 100 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day100_summary_compress.py
+java MiniChatClient.java
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 6 | `def count_tokens()` |
-| 11 | `class FakeSummarizer` |
-| 14 | `def __init__()` |
-| 17 | `def __call__()` |
-| 22 | `class Conversation` |
-| 23 | `def __init__()` |
-| 29 | `def context()` |
-| 35 | `def tokens()` |
-| 38 | `def add_turn()` |
+| 37 | `class Spec` |
 
-### 分段参考（共 11 段，建议每段敲完保存一次）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1 行
 
-```python
-# 上下文压缩：超过阈值时把早期轮次交给（假）模型做增量摘要，最近 keep_turns 轮原样保留
-import json
-import re
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 6～8 行
+#### 第 2 段 · 原文件第 3～12 行
 
-```python
-def count_tokens(text: str) -> int:  # 和第 99 天同一个粗估
-    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
-    return cjk + (len(re.sub(r"[\u4e00-\u9fff\s]", "", text)) + 3) // 4
+```java
+// 用纯 JDK 模拟 Spring AI 的核心设计：ChatClient（流式 API）→ ChatModel（厂商实现），模型由配置决定
+public class MiniChatClient {
+    record Options(String model, double temperature) {
+        // 请求级参数覆盖默认参数，没传的字段沿用默认值（演示约定：model 为 null、temperature 为负数表示"没传"）
+        Options merge(Options o) {
+            if (o == null) return this;
+            return new Options(o.model != null ? o.model : model, o.temperature >= 0 ? o.temperature : temperature);
+        }
+    }
+    record Prompt(String system, String user, Options options) {}
 ```
 
-#### 第 3 段 · 原文件第 11～12 行
+#### 第 3 段 · 原文件第 14～21 行
 
-```python
-class FakeSummarizer:
-    """假模型：按脚本返回结构化摘要，同时记录每次收到了什么，方便检查"增量"是否生效"""
+```java
+    // 每个厂商实现同一个接口，业务代码只依赖接口
+    interface ChatModel { String call(Prompt p); }
+    static class DeepSeekModel implements ChatModel {
+        public String call(Prompt p) { return "[deepseek/" + p.options().model() + " t=" + p.options().temperature() + "] 回答：" + p.user(); }
+    }
+    static class QwenModel implements ChatModel {
+        public String call(Prompt p) { return "[qwen/" + p.options().model() + " t=" + p.options().temperature() + "] 回答：" + p.user(); }
+    }
 ```
 
-#### 第 4 段 · 原文件第 14～15 行
+#### 第 4 段 · 原文件第 23～30 行
 
-```python
-    def __init__(self, replies: list[dict]) -> None:
-        self.replies, self.calls = replies, []
+```java
+    // 模拟自动配置：读配置项，决定创建哪个 ChatModel（相当于 starter 做的事）
+    static ChatModel autoConfigure(Map<String, String> props) {
+        return switch (props.get("ai.provider")) {
+            case "deepseek" -> new DeepSeekModel();
+            case "qwen" -> new QwenModel();
+            default -> throw new IllegalStateException("未知厂商：" + props.get("ai.provider"));
+        };
+    }
 ```
 
-#### 第 5 段 · 原文件第 17～19 行
+#### 第 5 段 · 原文件第 32～43 行
 
-```python
-    def __call__(self, prev: dict | None, msgs: list[dict]) -> dict:
-        self.calls.append({"带旧摘要": prev is not None, "新消息数": len(msgs)})
-        return self.replies[len(self.calls) - 1]
+```java
+    // ChatClient：持有默认 system 和默认参数，提供链式调用
+    static class ChatClient {
+        private final ChatModel model; private final String defaultSystem; private final Options defaults;
+        ChatClient(ChatModel model, String defaultSystem, Options defaults) { this.model = model; this.defaultSystem = defaultSystem; this.defaults = defaults; }
+        Spec prompt() { return new Spec(); }
+        class Spec {
+            private String user; private Options opts;
+            Spec user(String u) { this.user = u; return this; }
+            Spec options(Options o) { this.opts = o; return this; }
+            String content() { return model.call(new Prompt(defaultSystem, user, defaults.merge(opts))); }
+        }
+    }
 ```
 
-#### 第 6 段 · 原文件第 22～27 行
+#### 第 6 段 · 原文件第 45～48 行
 
-```python
-class Conversation:
-    def __init__(self, system: str, budget: int, keep_turns: int, llm: FakeSummarizer) -> None:
-        self.system, self.budget, self.keep_turns, self.llm = system, budget, keep_turns, llm
-        self.turns: list[list[dict]] = []  # 全量历史：数据库里永远完整保留
-        self.summary: dict | None = None
-        self.summarized = 0  # 已经被摘要覆盖到第几轮（对应表里的 summarized_until）
+```java
+    static ChatClient build(Map<String, String> props) {
+        Options defaults = new Options(props.get("ai.model"), Double.parseDouble(props.get("ai.temperature")));
+        return new ChatClient(autoConfigure(props), "你是 Java 老师，回答简洁", defaults);
+    }
 ```
 
-#### 第 7 段 · 原文件第 29～33 行
+#### 第 7 段 · 原文件第 50～55 行
 
-```python
-    def context(self) -> list[dict]:
-        msgs = [{"role": "system", "content": self.system}]
-        if self.summary:
-            msgs.append({"role": "system", "content": "[早期对话摘要] " + json.dumps(self.summary, ensure_ascii=False, separators=(",", ":"))})
-        return msgs + [m for t in self.turns[self.summarized:] for m in t]
+```java
+    public static void main(String[] args) {
+        Map<String, String> dev = Map.of("ai.provider", "deepseek", "ai.model", "deepseek-flash", "ai.temperature", "0.7");
+        ChatClient client = build(dev);
+        System.out.println(client.prompt().user("什么是 Bean").content());
+        // 单次请求覆盖参数：只改 temperature，model 沿用默认
+        System.out.println(client.prompt().user("出 3 道面试题").options(new Options(null, 0.2)).content());
 ```
 
-#### 第 8 段 · 原文件第 35～36 行
+#### 第 8 段 · 原文件第 57～59 行
 
-```python
-    def tokens(self) -> int:
-        return sum(count_tokens(m["content"]) for m in self.context())
+```java
+        // 换厂商：只改配置，业务代码一行不动
+        Map<String, String> prod = Map.of("ai.provider", "qwen", "ai.model", "qwen-plus", "ai.temperature", "0.3");
+        System.out.println(build(prod).prompt().user("什么是 Bean").content());
 ```
 
-#### 第 9 段 · 原文件第 38～47 行
+#### 第 9 段 · 原文件第 61～67 行
 
-```python
-    def add_turn(self, user: str, assistant: str) -> None:
-        self.turns.append([{"role": "user", "content": user}, {"role": "assistant", "content": assistant}])
-        if self.tokens() > self.budget * 0.8:  # 到 80% 就压缩，给本轮回答留余量
-            cut = len(self.turns) - self.keep_turns
-            evicted = [m for t in self.turns[self.summarized:cut] for m in t]
-            if evicted:
-                before = self.tokens()
-                self.summary = self.llm(self.summary, evicted)  # 只把"旧摘要 + 新挤出去的消息"发给模型
-                self.summarized = cut
-                print(f"  第 {len(self.turns)} 轮触发压缩：{before} -> {self.tokens()} tokens")
-```
-
-#### 第 10 段 · 原文件第 50～65 行
-
-```python
-llm = FakeSummarizer([
-    {"目标": "帮公司选报销系统", "约束": ["预算 3 万以内", "要对接飞书"], "待办": []},
-    {"目标": "帮公司选报销系统", "约束": ["预算 3 万以内", "要对接飞书", "50 人规模"], "待办": ["对比 A、B 两家"]},
-])
-conv = Conversation("你是采购助手。", budget=110, keep_turns=1, llm=llm)
-dialog = [
-    ("我们想买一个报销系统，预算 3 万以内。", "好的，预算 3 万以内，我先了解一下需求。"),
-    ("必须能对接飞书审批。", "明白，对接飞书审批是硬性要求。"),
-    ("公司大概 50 人。", "50 人规模，按人数计费的方案也在预算内。"),
-    ("帮我对比 A 和 B 两家。", "A 家按年付费功能全，B 家按人头付费上手快。"),
-    ("哪家对接飞书更省事？", "B 家有现成的飞书插件，A 家需要二次开发。"),
-]
-for i, (u, a) in enumerate(dialog, 1):
-    conv.add_turn(u, a)
-    print(f"第 {i} 轮后上下文 {conv.tokens()} tokens，原文保留 {len(conv.turns) - conv.summarized} 轮")
-print("模型调用记录:", llm.calls)
-```
-
-#### 第 11 段 · 原文件第 66～68 行
-
-```python
-print("最终摘要:", json.dumps(conv.summary, ensure_ascii=False))
-print("发给模型的角色:", [m["role"] for m in conv.context()])
-print("全量历史仍有", sum(len(t) for t in conv.turns), "条消息")
+```java
+        try {
+            build(Map.of("ai.provider", "unknown", "ai.model", "x", "ai.temperature", "0"));
+        } catch (IllegalStateException e) {
+            System.out.println("启动失败：" + e.getMessage());
+        }
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-第 1 轮后上下文 39 tokens，原文保留 1 轮
-第 2 轮后上下文 63 tokens，原文保留 2 轮
-第 3 轮后上下文 86 tokens，原文保留 3 轮
-  第 4 轮触发压缩：112 -> 70 tokens
-第 4 轮后上下文 70 tokens，原文保留 1 轮
-  第 5 轮触发压缩：97 -> 81 tokens
-第 5 轮后上下文 81 tokens，原文保留 1 轮
-模型调用记录: [{'带旧摘要': False, '新消息数': 6}, {'带旧摘要': True, '新消息数': 2}]
-最终摘要: {"目标": "帮公司选报销系统", "约束": ["预算 3 万以内", "要对接飞书", "50 人规模"], "待办": ["对比 A、B 两家"]}
-发给模型的角色: ['system', 'system', 'user', 'assistant']
-全量历史仍有 10 条消息
+[deepseek/deepseek-flash t=0.7] 回答：什么是 Bean
+[deepseek/deepseek-flash t=0.2] 回答：出 3 道面试题
+[qwen/qwen-plus t=0.3] 回答：什么是 Bean
+启动失败：未知厂商：unknown
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -250,98 +246,75 @@ print("全量历史仍有", sum(len(t) for t in conv.turns), "条消息")
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码
-print("模型调用记录:", llm.calls)
+chatClient.prompt().user(q).stream().content()
+// 返回类型是？
 ```
 
-- A. [{'带旧摘要': True, '新消息数': 6}]
-- B. [{'带旧摘要': False, '新消息数': 6}, {'带旧摘要': True, '新消息数': 2}]
-- C. [{'带旧摘要': False, '新消息数': 8}, {'带旧摘要': False, '新消息数': 10}]
+- A. String
+- B. Flux&lt;String&gt;
+- C. CompletableFuture&lt;String&gt;
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 4 轮压缩前 3 轮（6 条）；第 5 轮只把第 4 轮这 2 条加上旧摘要发过去，这就是增量摘要。
+**正确答案：B**。stream() 返回 Reactor 的 Flux，每个元素是一段增量文本，可以直接作为 SSE 返回给前端。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# 第 5 轮结束后
-print("全量历史仍有", sum(len(t) for t in conv.turns), "条消息")
-```
+项目从 DeepSeek 切到通义千问，理想情况下要改什么？
 
-- A. 2 条
-- B. 4 条
-- C. 10 条
+- A. 所有调用模型的 Service
+- B. 依赖和配置文件
+- C. 前端代码
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。压缩只改变发给模型的内容，原文一条不删，5 轮共 10 条。
+**正确答案：B**。业务只依赖 ChatClient 接口，具体 ChatModel 由自动配置根据依赖和配置创建。
 
 </details>
 
 ### 3. 先作答
 
-摘要压缩放在哪个时机，对用户等待时间影响最小？
+默认 temperature 0.7，出题接口想用 0.2，怎么做最合适？
 
-- A. 本轮回答结束后异步压缩，来不及时用滑动窗口兜底
-- B. 每天凌晨批量压缩
-- C. 每次请求前同步压缩
-
-<details><summary>答案与解析</summary>
-
-**正确答案：A**。同步压缩会让首 token 多等一次模型调用；凌晨批量对正在进行的长对话没用。
-
-</details>
-
-### 4. 先作答
-
-用户第 1 轮说预算 3 万，摘要里写成了"预算几万"。最有效的预防是？
-
-- A. 把摘要写得更长
-- B. 结构化摘要 + Prompt 要求数字原样保留 + 原文可回溯
-- C. 不做摘要，全部原文发送
+- A. 改全局配置为 0.2
+- B. 在这次请求上用 .options(...) 覆盖
+- C. 再建一个 Spring Boot 应用
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。固定字段和"原样保留数字"能减少失真，原文全量保留可以在需要时回查。
+**正确答案：B**。请求级参数覆盖默认参数，没覆盖的字段沿用默认值，和今天代码里的 merge 一样。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 摘要压缩的流程？</summary>
+<details><summary>1. ChatModel 和 ChatClient 的区别？</summary>
 
-超过阈值（如 80%）→ 取游标之后、最近 N 轮之前的消息 + 旧摘要 → 小模型生成结构化摘要 → 移动 summarized_until 游标；原文不删。
-
-</details>
-
-<details><summary>2. 为什么要增量摘要？</summary>
-
-每次只处理新挤出去的消息和旧摘要，成本和新增内容成正比，不会随对话变长越来越贵。
+ChatModel 是底层的厂商实现，负责协议转换；ChatClient 是上层链式 API，带默认 system、参数、Advisor、工具和结构化输出。
 
 </details>
 
-<details><summary>3. 摘要失真怎么防？</summary>
+<details><summary>2. Spring AI 怎么做到换模型只改配置？</summary>
 
-固定字段的结构化摘要、要求数字和专名原样保留、Schema 校验失败就不压缩、原文全量保留可回溯。
+引入厂商 starter 后，自动配置读取配置项创建对应 ChatModel Bean，业务只依赖 ChatClient 接口。
 
 </details>
 
 ## 动手任务
 
-在今天的代码基础上：① 给摘要加一个"用户偏好"字段，在对话里加一轮"我喜欢简短的回答"，让假模型的第二个回复包含它；② 把 `keep_turns` 改成 2，观察压缩触发的轮次和压缩后的 token 数怎么变；③ 写 3 行结论：keep_turns 调大的好处和代价。交付：代码 + 两次运行的输出 + 结论。
+改造今天的 `MiniChatClient.java`：① 加一个 `OllamaModel` 实现，配置 `ai.provider=ollama` 时使用；② 给 `Spec` 加一个 `system(String)` 方法，可以覆盖默认 system；③ 加一个 `stream()` 方法返回 `List`，把回答按字拆开，模拟流式。在 main 里各测一次。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了长对话的摘要压缩：阈值触发、增量摘要、结构化字段、原文保留。请你扮演面试官，先让我讲一遍整体流程，然后追问：摘要什么时候生成、摘要写错了怎么办、和滑动窗口怎么配合、Agent 长任务里怎么用。一次只问一个问题，等我回答后再点评和追问，不要直接给出答案。
+我在学 Spring AI 的 ChatClient。请你先问我："Spring AI 是怎么做到切换模型不改业务代码的？"等我回答后，从自动配置、条件装配、接口抽象三个角度指出我讲漏的地方，再追问一个相关问题。不要直接给完整答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 100 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

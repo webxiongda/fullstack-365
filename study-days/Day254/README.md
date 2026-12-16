@@ -1,21 +1,20 @@
-# Day 254 · 设计企业级 Agent 平台
+# Day 254 · Langfuse 接入
 
-> 第 37 周 · 系统设计（上） ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-08-24（周二） ｜ 类型：课程日
+> 第 37 周 · 可观测性与评测 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-31（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用七步框架完整设计一个企业级 Agent 平台：说清控制面 / 数据面分离、Run 状态机、幂等提交、多租户、审批和观测，并能回答面试官的常见追问
+**今天学完你要能做到**：能说清 Langfuse 的数据模型（trace、observation、generation、session、user、score），会用 Langfuse SDK 或纯 OTLP 两种方式接入，并在数据离开进程前做脱敏
 
-**为什么值得学**："设计一个企业级 Agent 平台"是 Agent 平台研发岗出现频率最高的系统设计题，而它几乎就是 YokeAgent 本身；能把 M27～M36 做过的东西串成一张架构图，就是最有说服力的回答
+**为什么值得学**：Langfuse 是开源、可自托管的 LLM 可观测性平台，国内团队用得多；M37 要求在 Langfuse 里看到完整调用树，面试也常问"你们怎么看每次模型调用的输入输出和花费"
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 企业级 Agent 平台怎么分层？
-2. Run 状态机为什么是核心？
-3. 同一个任务怎么防止被重复执行？
+1. Langfuse 和 OpenTelemetry 是什么关系？
+2. Langfuse 接入要注意什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,76 +22,84 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 控制面 Control Plane | 管"规则"的部分：Agent 配置、版本、租户、配额、权限，变化慢、请求少 |
-| 数据面 Data Plane | 真正"干活"的部分：队列、Worker、模型调用、工具执行，量大、要能横向扩 |
-| Run / Step | 一次任务执行叫 Run，里面每次模型调用或工具调用叫 Step（M2 定下的领域模型） |
-| 幂等键 Idempotency Key | 客户端给每次提交带一个唯一键，重复提交时返回同一个 Run，不会跑两遍 |
-| 事件日志 | 按顺序追加的执行记录，只增不改，用来回放、审计和断线补发 |
+| Langfuse | 开源的 LLM 应用可观测性平台：看调用树、每次模型调用的输入输出、token、费用，还能做评分、数据集和提示词管理。可自托管 |
+| Observation | Langfuse 里 trace 下面的每个节点，对应 OTel 的 span。类型有 span、generation、event，新版还有 agent、tool、retriever 等 |
+| Generation | 一次模型调用，专门记录模型名、参数、输入输出、usage 和 cost |
+| Session / User | 把多条 trace 归到同一个会话、同一个用户下，方便按用户查问题、看多轮对话 |
+| Score | 给 trace 或 observation 打分：用户点赞点踩、LLM-as-Judge 评分、规则检查结果 |
+| OTLP | OpenTelemetry 的标准上报协议。Langfuse 提供 OTLP 接收端点，任何 OTel 埋点都能直接发过去 |
 
-**结论**：企业级 Agent 平台 = **控制面**（配置、租户、配额、审批）+ **数据面**（队列、Worker、状态机、模型网关、工具沙箱）+ **观测**（Trace、成本、评测）。核心是一个**严格的 Run 状态机**：所有状态变化都经过它、都写事件日志，这样崩溃能恢复、过程能回放、账能对上。
+**结论**：新版 Langfuse 的 Python SDK 本身就是建在 OpenTelemetry 上的，Langfuse 服务端本质是一个"懂 LLM 的 OTLP 后端"。所以接入就是两条路：**用 Langfuse SDK**（写法更顺手，自动算 generation），或者**继续用昨天的 OTel 代码，只把导出器指向 Langfuse**（不绑定厂商）。不管哪条路，属性按约定起名，脱敏在**数据离开进程之前**做。下面的 SDK 写法以 langfuse 5.3.0 为准（本机配合内存导出器跑通过 API，课程代码不联网所以不直接用它）。
 
-**1. 需求澄清（先问这些）**
+**1. 方式一：Langfuse SDK**
 
-- 功能：租户管理员配置 Agent（模型、工具、Prompt、预算）；用户提交任务、实时看进度、审批危险操作、取消；管理员看成本和 Trace。
-- 非功能（假设面试官给的数）：200 个租户、5 万日活、每人每天 4 个任务、平均 2 分钟、8 次模型调用；可用性 99.9%；数据按租户隔离；单任务成本上限可配置。
-- 这次不做：模型训练、私有化 GPU 推理（只接模型 API）。
+```
+import re
+from langfuse import Langfuse, observe, propagate_attributes
 
-**2. 容量估算**（直接用第 253 天的结果）：每天 20 万任务，峰值约 7 次/秒，**同时在跑约 830 个**，模型调用峰值每分钟约 3300 次，每天约 48 亿 token。存储：每个 Run 平均 30 个事件 × 1KB = 30KB，每天 6GB，一年约 2TB，事件表要按月分区，冷数据转对象存储。
+def mask(data, **kwargs):                 # 所有 input / output 发送前都会经过它
+    if isinstance(data, str):
+        return re.sub(r"sk-[\w-]{6,}", "sk-***", data)
+    if isinstance(data, dict):
+        return {k: mask(v) for k, v in data.items()}
+    if isinstance(data, list):
+        return [mask(v) for v in data]
+    return data
 
-**3. 架构分层**
+# 密钥从环境变量读：LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_BASE_URL
+langfuse = Langfuse(mask=mask)
 
-| 层 | 组件 | 关键点 |
+@observe(as_type="tool")                  # 装饰器：函数参数和返回值自动记成 input / output
+def search_jobs(city: str) -> list[str]: ...
+
+with propagate_attributes(user_id="u-polarbear", session_id="s-0712"):   # 下面所有节点都带上
+    with langfuse.start_as_current_observation(name="agent.run", as_type="agent",
+                                               input={"q": question}) as run:
+        with langfuse.start_as_current_observation(name="llm.plan", as_type="generation",
+                                                   model="gpt-4o-mini") as gen:
+            resp = call_llm(...)
+            gen.update(output=resp.text,
+                       usage_details={"input": resp.usage.prompt_tokens,
+                                      "output": resp.usage.completion_tokens})
+        search_jobs("大厂")
+        run.update(output=answer, metadata={"run_id": run_id})
+langfuse.flush()                          # 脚本、Worker 退出前必须 flush
+```
+
+这里的 `@observe` 和前端的高阶函数包一层埋点是一个思路。`propagate_attributes` 的作用和今天代码里的 `PropagateAttrs` 一样：user_id / session_id 要打到每一个节点上，Langfuse 才能按用户筛选。
+
+**2. 方式二：纯 OpenTelemetry + OTLP**
+
+```
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://<你的 Langfuse 域名>/api/public/otel/v1/traces
+OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Basic <base64(public_key:secret_key)>
+```
+
+昨天的 TracerProvider 加一个 `BatchSpanProcessor(OTLPSpanExporter())` 就行（端点和认证以 Langfuse 文档为准）。Langfuse 会按属性把 span 映射成不同类型的 observation：有 `gen_ai.request.model` 的识别为 generation，`langfuse.observation.type` 可以显式指定，`user.id`、`session.id` 归到用户和会话。今天的代码就是用一个自写的导出器**模拟这套映射规则**，让你看清"打什么属性 → 在 Langfuse 里变成什么"。
+
+**3. 今天代码的输出怎么读**
+
+| span | 映射成 | 原因 |
 | --- | --- | --- |
-| 接入层 | API 网关、鉴权、SSE 网关 | JWT + 租户识别；提交接口只写库入队，立即返回 run_id |
-| 控制面 | Agent 配置服务、租户 / 配额、审批服务 | 配置不可变版本 + 灰度（M33）；审批结果写回 Run |
-| 调度 | 任务队列（Redis Stream / PG 队列）、调度器 | 按租户公平调度、优先级、取消传播（M28） |
-| 执行层 | Worker 池（asyncio）、Run 状态机、Checkpoint | 无状态 Worker，状态全在库里，任何 Worker 都能接着跑（M27） |
-| 能力层 | 模型网关、工具注册 / MCP、代码沙箱 | 统一限流、Fallback；工具权限分级；沙箱无网络（M29） |
-| 数据层 | PostgreSQL、Redis、向量库、对象存储 | Run / Step / 事件按 tenant_id 隔离；大文件放对象存储 |
-| 观测 | OpenTelemetry、Langfuse、评测流水线 | 每个 Run 一条 Trace，按租户统计 token 和费用（M30、M31） |
+| llm.plan | generation | 有 gen_ai.request.model，usage 从 gen_ai.usage.* 取 |
+| search_jobs | tool，level=ERROR | 显式指定类型；状态 ERROR 映射成错误级别 |
+| agent.run | agent | 显式指定；根 span 最后结束所以最后导出 |
 
-为什么要分控制面和数据面：两边的**变化频率和扩容方式不同**。控制面请求少、要求强一致；数据面请求多、要求能横向加 Worker。分开之后数据面挂了，管理员还能改配置、关租户；控制面发布新版本，也不会打断正在跑的任务。前端类比：控制面像后台管理系统，数据面像 C 端的高并发页面，两者分开部署。
+三行都带 user 和 session，是 SpanProcessor 的 `on_start` 统一打上的；手机号和 `sk-live-abc123` 在导出前已经被 mask 掉。
 
-**4. 数据模型**
+**4. 自托管还是云服务**：Langfuse 可以用 Docker Compose 或 Helm 自托管，依赖 PostgreSQL、ClickHouse（存 trace 数据）、Redis 和 S3 兼容存储（MinIO）。**数据不出公司**是国内企业选它的主要原因，客户的提示词和业务数据不能发到海外 SaaS。开发阶段用云服务最快。
 
-```
-agents(id, tenant_id, name, current_version)
-agent_versions(agent_id, version, config_json, created_by)   -- 不可变
-runs(id, tenant_id, agent_id, agent_version, status, cursor, idem_key,
-     budget_tokens, used_tokens, version, created_at)
-     UNIQUE (tenant_id, idem_key)                             -- 幂等提交
-steps(run_id, seq, kind, input, output, tokens, status)       -- 一次调用一行
-run_events(run_id, seq, type, payload, ts)  PARTITION BY RANGE (ts)
-approvals(run_id, step_seq, approver, decision, ts)
-```
+**5. 在 YokeAgent 里怎么用**：Runtime 启动时初始化一次 Langfuse 客户端（单例）；每个 Run 一条 trace，metadata 里放 run_id，trace_id 写回 runs 表（第 258 天做双向跳转）；用户在前端点踩时调 `create_score` 记到对应 trace 上，后面做评测数据集（第 37 周）。
 
-**5. 关键流程：提交一个任务到完成**
+**6. 常见坑**
 
-1. 客户端带幂等键调用 `POST /runs`：`INSERT ... ON CONFLICT (tenant_id, idem_key) DO NOTHING`，冲突就返回已有 run_id。今天代码里第二次提交返回同一个 run-1。
-2. 写库和入队要原子：用 Outbox 表或"PG 当队列"（`SELECT ... FOR UPDATE SKIP LOCKED`），避免写库成功、入队失败。
-3. Worker 取任务，`pending → running`，按 Step 执行，每步写 Step 和事件、更新 cursor（Checkpoint）。
-4. 遇到需要审批的工具：`running → waiting`，**Worker 立刻释放**，前端收到审批事件。今天代码里 run-1 停在 waiting 时，Worker 去跑了 run-2。
-5. 审批通过后 Run 重新入队，任意 Worker 从 cursor 接着跑，最后 `running → succeeded`。
-6. 非法流转一律拒绝：今天代码里对已经 succeeded 的 run-2 再改成 running，直接抛错。状态机就是平台的"宪法"，防止并发和 Bug 把状态改乱。
+- Worker 或脚本退出前没 `flush()`，最后一批数据丢了。
+- 只在根节点设了 user_id，子节点没有，按用户筛选时只能看到根节点。
+- mask 只处理字符串，input 是 dict 时原样发出去了（上面的 mask 递归处理了 dict 和 list）。
+- 流式响应只记了第一个 chunk，usage 为空。要在流结束后再 `update(usage_details=...)`。
+- 本机有代理环境变量时 SDK 的 httpx 客户端会走代理，自托管内网地址要配 NO_PROXY。
 
-**6. 扩展与故障**
-
-| 场景 | 处理 |
-| --- | --- |
-| Worker 崩溃 | 租约（lease）过期后别的 Worker 接管，从最后一个 Checkpoint 恢复；有副作用的工具靠幂等键防重复（第 256 天） |
-| 模型 API 限流 / 挂掉 | 模型网关排队 + 熔断 + 切备用厂商（第 260 天） |
-| 某个租户刷爆系统 | 租户级并发上限 + 公平调度 + 预算熔断 |
-| 事件表太大 | 按月分区，90 天前的转对象存储 |
-| 新版本 Agent 配置有问题 | 灰度 + 评测门禁 + 一键回滚（M33） |
-
-**7. 面试官追问**
-
-- "为什么不直接用 Celery？"→ Celery 适合短任务；Agent 任务要暂停等审批、要按步恢复、要按租户公平调度，这些都要自己的状态机，队列只负责"通知有活干"。
-- "状态放 Redis 还是 PostgreSQL？"→ Run 的权威状态放 PostgreSQL（要事务、要查询、要审计），Redis 放队列、限流计数和缓存。
-- "多租户怎么隔离？"→ 默认共享表 + tenant_id + 行级安全（RLS），大客户可以独立 schema 或独立库；配额、限流、缓存 key 都带 tenant_id。
-- "怎么保证同一个 Run 不被两个 Worker 同时跑？"→ 领任务时用 `SKIP LOCKED` + 租约，写 Checkpoint 时带版本号乐观锁。
-
-**面试这样答：**我会把平台拆成控制面和数据面。控制面管 Agent 配置版本、租户配额和审批；数据面是提交接口、任务队列、无状态 Worker 池、模型网关和工具沙箱，状态全部落在 PostgreSQL。核心是 Run 状态机：pending、running、waiting、succeeded、failed、cancelled，所有流转都校验并写事件日志。提交带幂等键防重复；每步写 Checkpoint，Worker 崩溃后别的 Worker 从 cursor 接着跑；等审批时进入 waiting 并释放 Worker。按我们的估算峰值约 830 个任务同时在跑，真正的瓶颈是模型限额，所以模型网关要统一限流和 Fallback，再配合租户级公平调度和预算熔断。
+**面试这样答：**我们用 Langfuse 做 LLM 可观测性，主要看重开源可自托管，数据不出公司。新版 SDK 建在 OpenTelemetry 上，所以我们的埋点是 OTel 写法，Langfuse 只是 OTLP 后端之一：模型调用按 GenAI 语义约定记模型名和 usage，会被识别成 generation 自动算费用；user_id、session_id 用 propagate_attributes 打到每个节点上；输入输出在导出前统一经过 mask 函数脱敏。每个 Run 一条 trace，run_id 和 trace_id 双向关联，用户反馈记成 score，后面用来建评测集。Worker 退出前一定 flush。
 
 ## 代码：一行一行敲
 
@@ -102,7 +109,7 @@ approvals(run_id, step_seq, approver, decision, ts)
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day254_agent_platform.py` | **你的练习文件**，从空行开始自己敲 |
+| `day205_langfuse_mapping.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -113,242 +120,210 @@ node study-days/day.js 254 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day254_agent_platform.py
+uv run --no-project --python 3.12 --with opentelemetry-sdk==1.46.1 python day205_langfuse_mapping.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 14 | `class Run` |
-| 23 | `class Platform` |
-| 24 | `def __init__()` |
-| 29 | `def submit()` |
-| 38 | `def move()` |
-| 44 | `def work_once()` |
-| 57 | `def approve()` |
+| 14 | `class PropagateAttrs` |
+| 16 | `def on_start()` |
+| 20 | `def mask()` |
+| 24 | `class LangfuseLikeExporter` |
+| 25 | `def __init__()` |
+| 28 | `def export()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～5 行
 
 ```python
-# 企业级 Agent 平台的骨架：控制面收任务（幂等）→ 队列 → 数据面 Worker 执行 → 状态机 + 事件日志
-from collections import deque
-from dataclasses import dataclass, field
+# Langfuse 接入原理：Langfuse 本质是一个 OTLP 后端。按它的属性约定打 span，导出时它映射成 trace / generation / tool
+# 不联网：用一个"模拟 Langfuse 映射规则"的导出器代替 OTLPSpanExporter
+import contextvars
+import json
+import re
 ```
 
-#### 第 2 段 · 原文件第 5～10 行
+#### 第 2 段 · 原文件第 7～9 行
 
 ```python
-# 合法的状态流转，其他一律拒绝（状态机是平台的"宪法"）
-TRANSITIONS = {
-    "pending": {"running", "cancelled"},
-    "running": {"waiting", "succeeded", "failed", "cancelled"},
-    "waiting": {"running", "cancelled"},
-}
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.trace import Status, StatusCode
 ```
 
-#### 第 3 段 · 原文件第 13～20 行
+#### 第 3 段 · 原文件第 11 行
 
 ```python
-@dataclass
-class Run:
-    run_id: str
-    tenant: str
-    steps: list[str]
-    status: str = "pending"
-    cursor: int = 0                      # 执行到第几步
-    events: list[str] = field(default_factory=list)
+TRACE_ATTRS: contextvars.ContextVar[dict] = contextvars.ContextVar("trace_attrs", default={})
 ```
 
-#### 第 4 段 · 原文件第 23～27 行
+#### 第 4 段 · 原文件第 14～17 行
 
 ```python
-class Platform:
+class PropagateAttrs(SpanProcessor):
+    # 对应 Langfuse SDK 的 propagate_attributes：user / session 要打到每个 span 上才能按用户筛选
+    def on_start(self, span, parent_context=None) -> None:
+        span.set_attributes(TRACE_ATTRS.get())
+```
+
+#### 第 5 段 · 原文件第 20～21 行
+
+```python
+def mask(text: str) -> str:  # 对应 Langfuse(mask=...)：数据离开进程之前脱敏
+    return re.sub(r"1[3-9]\d{9}", "1**********", re.sub(r"sk-[\w-]{6,}", "sk-***", text))
+```
+
+#### 第 6 段 · 原文件第 24～26 行
+
+```python
+class LangfuseLikeExporter(SpanExporter):
     def __init__(self) -> None:
-        self.runs: dict[str, Run] = {}
-        self.idem: dict[tuple[str, str], str] = {}   # (租户, 幂等键) -> run_id
-        self.queue: deque[str] = deque()
+        self.rows: list[str] = []
 ```
 
-#### 第 5 段 · 原文件第 29～36 行
+#### 第 7 段 · 原文件第 28～38 行
 
 ```python
-    def submit(self, tenant: str, idem_key: str, steps: list[str]) -> str:
-        if (tenant, idem_key) in self.idem:          # 前端重复点击 / 网关重试：返回同一个 run
-            return self.idem[(tenant, idem_key)]
-        run_id = f"run-{len(self.runs) + 1}"
-        self.runs[run_id] = Run(run_id, tenant, steps)
-        self.idem[(tenant, idem_key)] = run_id
-        self.queue.append(run_id)
-        return run_id
+    def export(self, spans) -> SpanExportResult:
+        for s in spans:
+            a = dict(s.attributes)
+            # 映射规则：显式 langfuse.observation.type 优先，其次有模型名就算 generation，否则 span
+            kind = a.get("langfuse.observation.type") or ("generation" if "gen_ai.request.model" in a else "span")
+            level = "ERROR" if s.status.status_code is StatusCode.ERROR else "DEFAULT"
+            usage = {k.split(".")[-1]: v for k, v in a.items() if k.startswith("gen_ai.usage.")}
+            io = mask(a.get("langfuse.observation.input", ""))
+            self.rows.append(f"{kind:<10} {s.name:<16} {level:<7} user={a.get('user.id')} "
+                             f"session={a.get('session.id')} usage={usage or '-'} input={io or '-'}")
+        return SpanExportResult.SUCCESS
 ```
 
-#### 第 6 段 · 原文件第 38～42 行
+#### 第 8 段 · 原文件第 41～45 行
 
 ```python
-    def move(self, run: Run, to: str) -> None:
-        if to not in TRANSITIONS.get(run.status, set()):
-            raise ValueError(f"{run.run_id}: 非法流转 {run.status} -> {to}")
-        run.events.append(f"{run.status}->{to}")
-        run.status = to
+exporter = LangfuseLikeExporter()
+provider = TracerProvider()
+provider.add_span_processor(PropagateAttrs())
+provider.add_span_processor(SimpleSpanProcessor(exporter))
+tracer = provider.get_tracer("yoke.runtime")
 ```
 
-#### 第 7 段 · 原文件第 44～55 行
+#### 第 9 段 · 原文件第 47～56 行
 
 ```python
-    def work_once(self) -> None:
-        # 数据面：Worker 从队列取任务，逐步执行；遇到 approve 步骤进入 waiting，交出 Worker
-        run = self.runs[self.queue.popleft()]
-        self.move(run, "running")
-        while run.cursor < len(run.steps):
-            step = run.steps[run.cursor]
-            if step == "approve":               # 等人审批：不占着 Worker
-                self.move(run, "waiting")
-                return
-            run.events.append(f"step:{step}")
-            run.cursor += 1
-        self.move(run, "succeeded")
+TRACE_ATTRS.set({"user.id": "u-polarbear", "session.id": "s-0712"})
+with tracer.start_as_current_span("agent.run", attributes={"langfuse.observation.type": "agent"}):
+    question = "我的手机号 13812345678，帮我查武汉 Agent 岗位"
+    with tracer.start_as_current_span("llm.plan") as span:
+        span.set_attributes({"gen_ai.request.model": "fake-4o", "gen_ai.usage.input_tokens": 812,
+                             "gen_ai.usage.output_tokens": 64,
+                             "langfuse.observation.input": json.dumps({"q": question}, ensure_ascii=False)})
+    with tracer.start_as_current_span("search_jobs", attributes={"langfuse.observation.type": "tool"}) as span:
+        span.set_attribute("langfuse.observation.input", '{"city": "武汉", "api_key": "sk-live-abc123"}')
+        span.set_status(Status(StatusCode.ERROR, "429 Too Many Requests"))
 ```
 
-#### 第 8 段 · 原文件第 57～61 行
+#### 第 10 段 · 原文件第 58 行
 
 ```python
-    def approve(self, run_id: str) -> None:
-        run = self.runs[run_id]
-        run.events.append("approved")
-        run.cursor += 1                      # 审批步骤本身算完成
-        self.queue.append(run_id)            # 重新入队，任何 Worker 都能接着跑
-```
-
-#### 第 9 段 · 原文件第 64～78 行
-
-```python
-p = Platform()
-a = p.submit("acme", "req-1", ["plan", "search", "approve", "send_mail"])
-b = p.submit("acme", "req-1", ["plan", "search", "approve", "send_mail"])
-c = p.submit("globex", "req-9", ["plan", "summarize"])
-print("重复提交返回同一个 run:", a == b, "| 队列:", list(p.queue))
-p.work_once()
-p.work_once()
-print(a, p.runs[a].status, "|", c, p.runs[c].status)
-p.approve(a)
-p.work_once()
-print(a, p.runs[a].status, p.runs[a].events)
-try:
-    p.move(p.runs[c], "running")
-except ValueError as e:
-    print("拒绝:", e)
+print("\n".join(exporter.rows))   # 子 span 先结束，所以根 span 最后导出
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-重复提交返回同一个 run: True | 队列: ['run-1', 'run-2']
-run-1 waiting | run-2 succeeded
-run-1 succeeded ['pending->running', 'step:plan', 'step:search', 'running->waiting', 'approved', 'waiting->running', 'step:send_mail', 'running->succeeded']
-拒绝: run-2: 非法流转 succeeded -> running
+generation llm.plan         DEFAULT user=u-polarbear session=s-0712 usage={'input_tokens': 812, 'output_tokens': 64} input={"q": "我的手机号 1**********，帮我查武汉 Agent 岗位"}
+tool       search_jobs      ERROR   user=u-polarbear session=s-0712 usage=- input={"city": "武汉", "api_key": "sk-***"}
+agent      agent.run        DEFAULT user=u-polarbear session=s-0712 usage=- input=-
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 今天的代码里，b = p.submit("acme", "req-1", ...) 之后
-print(a == b, list(p.queue))
-```
+# 运行今天的代码，llm.plan 被映射成什么类型？为什么？
 
-- A. True ['run-1', 'run-2']
-- B. False ['run-1', 'run-2', 'run-3']
-- C. True ['run-1']
+- A. span，因为没有显式指定
+- B. generation，因为有 gen_ai.request.model 属性
+- C. agent，因为它在 agent.run 下面
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。同一个租户、同一个幂等键返回已有的 run-1，不再入队；globex 的任务是 run-2，所以队列里只有两个。
+**正确答案：B**。映射规则：显式 langfuse.observation.type 优先，其次有模型名就算 generation，否则是普通 span。
 
 </details>
 
 ### 2. 先作答
 
-# 第一次 work_once() 之后 run-1 的状态是？
+# search_jobs 那一行的 input 是？
 
-- A. succeeded
-- B. running
-- C. waiting
+- A. {"city": "武汉", "api_key": "sk-live-abc123"}
+- B. {"city": "武汉", "api_key": "sk-***"}
+- C. -
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。执行完 plan、search 后遇到 approve 步骤，状态改成 waiting 并 return，Worker 被释放去跑 run-2。
+**正确答案：B**。mask 在导出前把 sk- 开头的密钥替换掉了，数据离开进程前就已经脱敏。
 
 </details>
 
 ### 3. 先作答
 
-为什么要把控制面和数据面分开？
+# 为什么 agent.run 是最后一行？
 
-- A. 为了多用几个微服务
-- B. 两边的变化频率、一致性要求和扩容方式不同；数据面故障时还能改配置、关租户
-- C. 控制面需要 GPU
+- A. 因为它最重要
+- B. 因为根 span 最后结束，SimpleSpanProcessor 按结束顺序导出
+- C. 因为导出器做了排序
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。控制面请求少、要求强一致；数据面量大、要能横向扩。分开后互不拖累。
+**正确答案：B**。和昨天一样，子 span 先结束先导出。Langfuse 服务端会按 parent 重新组装成树。
 
 </details>
 
 ### 4. 先作答
 
-提交接口"写 runs 表成功、发队列消息失败"，任务就丢了。标准做法是？
+用 Langfuse SDK 的 Celery Worker 处理完任务就退出了，Langfuse 里经常缺最后几条数据。最可能的原因？
 
-- A. 先发队列再写库
-- B. Outbox 表或用 PG 当队列（SKIP LOCKED），保证写库和入队在一个事务里
-- C. 失败了让用户再点一次
+- A. Langfuse 服务端丢数据
+- B. 数据在后台批量发送，进程退出前没有调用 flush()
+- C. trace_id 冲突
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。双写不一致是经典问题，用事务内的 Outbox 或直接以数据库为队列解决。
+**正确答案：B**。SDK 底层是 BatchSpanProcessor，短命进程退出前要 flush 或 shutdown。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 企业级 Agent 平台怎么分层？</summary>
+<details><summary>1. Langfuse 和 OpenTelemetry 是什么关系？</summary>
 
-接入层（鉴权、SSE）→ 控制面（配置版本、租户配额、审批）→ 调度（队列、公平调度）→ 执行层（无状态 Worker、状态机、Checkpoint）→ 能力层（模型网关、工具、沙箱）→ 数据层 → 观测。
-
-</details>
-
-<details><summary>2. Run 状态机为什么是核心？</summary>
-
-所有状态变化都经过它校验并写事件日志，非法流转直接拒绝；这样崩溃可恢复、过程可回放、审批和取消有统一入口，并发 Bug 不会把状态改乱。
+新版 Langfuse SDK 建在 OTel 上，服务端提供 OTLP 端点；可以用 Langfuse SDK 埋点，也可以用纯 OTel 埋点只把导出器指向 Langfuse。
 
 </details>
 
-<details><summary>3. 同一个任务怎么防止被重复执行？</summary>
+<details><summary>2. Langfuse 接入要注意什么？</summary>
 
-提交时 (tenant_id, idem_key) 唯一约束防重复提交；领任务用 SKIP LOCKED + 租约；写 Checkpoint 带版本号乐观锁；有副作用的工具再加幂等键。
+user_id / session_id 传播到每个节点；generation 记模型和 usage；导出前用 mask 递归脱敏；短命进程退出前 flush；自托管保证数据不出公司。
 
 </details>
 
 ## 动手任务
 
-1. 给今天的代码加一个 `cancel(run_id)`：pending / waiting 的任务可以直接取消，running 的任务打上取消标记，Worker 在下一步开始前检查并改成 cancelled。打印一次合法取消和一次非法取消（对 succeeded 的任务取消）。
-2. 在 `yoke-agent/docs/system-design/agent-platform.md` 画出（或用表格写出）YokeAgent 的分层架构，每层标出对应的里程碑编号（M27、M28……）。
-3. 写下 3 个你认为面试官最可能追问的问题和你的回答。
-
-交付：带 cancel 的代码和输出、agent-platform.md。
+运行今天的代码，然后：① 给 `LangfuseLikeExporter` 加一条规则：有 `gen_ai.operation.name == "embeddings"` 的映射成 embedding；② 把 `mask` 改成递归处理 dict / list 的版本（参考 theory），并加一个嵌套 dict 里带密钥的用例；③ 如果你愿意，用 Docker Compose 自托管一个 Langfuse（或注册云服务），把方式一的代码改成用你的假模型跑一次，截图调用树；没条件就写清楚做了 ①②。交付：代码 + 输出（+ 截图）。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在练系统设计题"设计一个企业级 Agent 平台"，下面是我的架构分层、数据模型和提交任务的关键流程（粘贴）。请你扮演 AI 平台研发岗的面试官：先只问需求澄清阶段我漏掉的问题；然后针对我的设计连环追问，重点追问状态机、幂等、多租户隔离和模型限额；每次只问一个问题，我回答后告诉我"回答到位 / 不到位"以及缺了什么关键词，不要直接给完整答案。
+我今天学了 Langfuse 接入，理解是"Langfuse 是懂 LLM 的 OTLP 后端"，写了一个模拟它映射规则的导出器（粘贴代码）。请你扮演 YokeAgent 的技术负责人，问我接入方案的取舍：用 Langfuse SDK 还是纯 OTel、自托管还是云服务、哪些字段要脱敏、user / session 怎么传、用户反馈怎么回写、流式调用的 usage 怎么记。一次只问一个问题，等我回答后点评，不要直接替我做决定。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 254 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

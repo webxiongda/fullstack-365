@@ -1,12 +1,11 @@
-一切正常：[gpt-main] 发票 30 天内提交
-  降级=False 路径=[]
-主模型超时：[qwen-backup] 发票 30 天内提交
-  降级=True 路径=['gpt-main:timeout']
-两家都限流，命中缓存：[缓存] 发票 30 天内提交
-  降级=True 路径=['gpt-main:rate_limit', 'qwen-backup:rate_limit', 'cache:hit']
-两家都挂，没有缓存：模型繁忙，先给你相关原文：《报销制度》第 3 条：发票应在开具后 30 天内提交
-  降级=True 路径=['gpt-main:timeout', 'qwen-backup:timeout', 'retrieval_only']
-内容被拦截：CONTENT_BLOCKED / 这个问题暂时无法回答 / 按钮=none
-  降级=False 路径=['gpt-main:content_filter']
-限流提示: 请求太多，请 8 秒后再试
-Key 失效时用户看到: 服务暂时不可用，我们已收到告警
+BM25 排名：
+  d1 2.317  HikariCP 连接池 默认 最大 连接数 是 10
+  d4 1.143  MySQL 最大 连接数 max_connections 默认 151
+  d3 0.347  线程池 核心 线程数 与 最大 线程数 的 区别
+向量排名：[d2, d1, d4]
+RRF 融合：
+  d1 0.03252
+  d4 0.03200
+  d2 0.01639
+  d3 0.01587
+Rerank 后进 Prompt：[d1, d2]

@@ -1,88 +1,63 @@
-# Day 002 · 变量、类型与真假值：和 JS 不一样的坑
+# Day 002 · 基本类型、String 与 equals
 
-> 第 1 周 · Python 速通（对照 TS） ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2026-12-15（周二） ｜ 类型：课程日
+> 第 1 周 · Java 语法速通（对照 TS） ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2026-12-22（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 Python 的类型规则：动态但强类型、真假值、/ 和 //、== 和 is，避开从 JS 带过来的坑
+**今天学完你要能做到**：掌握 8 种基本类型，踩一遍整数除法、溢出、浮点精度的坑
 
-**为什么值得学**：Agent 代码里到处是"有没有结果""列表是不是空"的判断，真假值和 None 判断写错就是线上 bug；面试常用猜输出题考这些
+**为什么值得学**：金额、时间戳、ID 的类型选错是线上事故高发区；面试常考基本类型和精度
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Python 里哪些值是假？和 JS 最大的不同？
-2. == 和 is 的区别？什么时候用 is？
-3. / 和 // 的区别？
+1. Java 的 8 种基本类型？
+2. 金额为什么不能用 double？怎么存？
+3. Integer.MAX_VALUE + 1 等于多少？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-| 名词 | 一句话人话解释 |
-| --- | --- |
-| 动态类型 | 变量没有类型，值才有类型，同一个变量可以先存数字再存字符串（和 JS 一样） |
-| 强类型 | 不同类型不会偷偷互相转换，"1" + 1 直接报错（JS 会拼成 "11"） |
-| 真假值 truthy / falsy | 放进 if 里时被当成 True 还是 False |
-| None | Python 唯一的"空值"，相当于 JS 的 null 和 undefined 合二为一 |
-| is | 判断是不是**同一个对象**，类似 JS 对对象用 === |
-| f-string | f"你好 {name}"，相当于 JS 的模板字符串 |
-| Decimal | 标准库里的精确小数，算钱用 |
-
-**结论**：Python 和 JS 一样是动态类型，但它是**强类型**，不做隐式转换；真假值规则里**空容器是假**，这是和 JS 最不一样的地方。
-
-#### 1. 真假值：记住"空的、零、None 是假"
-
-| 值 | Python | JS |
+| 类型 | 大小 | 常用场景 |
 | --- | --- | --- |
-| `0` `0.0` `""` | 假 | 假 |
-| `None` | 假 | null / undefined 也是假 |
-| `[]` `{}` `set()` | **假** | **真**（这是最大的坑） |
-| `"0"` `" "` `"False"` | 真 | 真 |
+| **int** | 4 字节，约 ±21 亿 | 数量、状态码 |
+| **long** | 8 字节，字面量加 L | ID、时间戳、金额（分） |
+| **double** | 8 字节 | 科学计算，**不能用于金额** |
+| **boolean** | - | 开关 |
+| char | 2 字节，单引号 | 单个字符 |
+| byte / short / float | 1 / 2 / 4 字节 | 很少用 |
 
-- 所以 Python 里判断列表非空直接写 `if steps:`，不用写 `if len(steps) > 0`。
-- 但"空"和"没有"要分开：`if result:` 会把 0、空字符串也当成没有。判断 None 一律写 `if result is None:`。
-- `and` / `or` 返回的是操作数本身，和 JS 的 `&&` / `||` 一样：`count or 10` 在 count 为 0 时得到 10。Python **没有 ??**，要保留 0 就写 `10 if count is None else count`。
-- 三元表达式写法是 `a if 条件 else b`，顺序和 JS 的 `条件 ? a : b` 不一样。
+- 两个 int 相除结果还是 int：`5 / 2 == 2`。
+- int 和 double 混合运算时，int 先提升为 double，结果是 double：`2 * 2.0` 得 `4.0`，打印时带 .0。
+- int 溢出**不报错**，静默变成负数。
+- **先算右边，再赋值**：`long t = 2147483647 + 1;` 右边两个都是 int，先按 int 算并溢出成 -2147483648，再存进 long，赋给 long 救不回来。要写成 `2147483647L + 1`，让右边按 long 算。
+- **char 参与运算会提升为 int**：char 本质是字符编码数字，`'a'` 是 97、`'A'` 是 65，所以 `'a' + 1` 得 98 而不是 "b"；想要字符要强转 `(char) ('a' + 1)`。JS 里 `'a' + 1` 是字符串拼接 "a1"，别混。
+- `var` 只是类型推断，推断完类型固定，和 JS 的 var 无关。
+- `final` 相当于 const：变量不能再赋值；如果它指向数组或对象，里面的内容仍然能改（和 JS 的 const 一样）。
 
-#### 2. 强类型：不会帮你转
+#### 类型转换：小转大自动，大转小要强转
 
-- `"1" + 1` 抛 `TypeError`，要自己转：`"1" + str(1)` 或 `int("1") + 1`。
-- `"1" == 1` 是 `False`，没有 JS 那种 == 的类型转换规则，所以 Python 只有一个 `==`。
-- `"ab" * 3` 得 `"ababab"`，字符串乘整数是重复，这是专门定义的运算，不是转换。
-
-#### 3. 数字：三个和 JS 不一样的地方
-
-| 写法 | Python | 说明 |
+| 写法 | 结果 | 说明 |
 | --- | --- | --- |
-| `7 / 2` | 3.5 | `/` 永远返回 float，`4 / 2` 也是 2.0 |
-| `7 // 2`、`-7 // 2` | 3、-4 | `//` 是**向下取整**，等于 Math.floor(a / b)，不是向 0 截断 |
-| `-7 % 3` | 2 | 余数符号跟除数走；JS 的 -7 % 3 是 -1 |
-| `2 ** 64` | 18446744073709551616 | int 是任意精度，不会溢出，也没有 253 精度问题，不需要 BigInt |
-| `round(2.5)` | 2 | "银行家舍入"：正好 .5 时取偶数，round(3.5) 是 4 |
-| `0.1 + 0.2` | 0.30000000000000004 | 和 JS 一样是 IEEE 754 浮点，钱用 `Decimal("0.1")` 或整数分 |
+| `long x = 5;` | 5 | int 自动变 long，不会丢数据 |
+| `(int) 3.9` | 3 | 直接砍掉小数，不是四舍五入 |
+| `(int) -3.9` | -3 | 向 0 截断 |
+| `(byte) 200` | -56 | 超出 byte 范围，只保留低 8 位 |
+| `-10 % 3` | -1 | 取余的正负跟被除数走 |
+| `7 / -2` | -3 | 整数除法向 0 截断，JS 的 Math.floor 会得到 -4 |
 
-另外：Python 没有 `++` / `--`，写 `i += 1`；`bool` 是 `int` 的子类，`True + True == 2`，所以 `{1: "a", True: "b"}` 只有一个键。
+#### 溢出怎么防
 
-#### 4. == 和 is
+- 可能超过 21 亿的值直接用 long：订单金额（分）、毫秒时间戳、自增 ID。
+- 需要发现溢出时用 `Math.addExact(a, b)`，溢出会抛 `ArithmeticException: integer overflow`，不会悄悄变负数。
+- 金额用 `BigDecimal` 时**一定用字符串构造**：`new BigDecimal("0.1")` 是精确的 0.1，`new BigDecimal(0.1)` 得到的是 0.1000000000000000055…
 
-- `==` 比**值**（会调用对象的 `__eq__`），`[1, 2] == [1, 2]` 是 True。
-- `is` 比**是不是同一个对象**，两个新建的列表 `is` 是 False。
-- `is` 只用在 `None`、`True`/`False` 这类单例上。小整数（-5～256）和短字符串会被缓存，`a is b` 有时"碰巧"为 True，不能依赖。
+和 JS 对比：JS 只有一种 number（64 位浮点），整数超过 253 才丢精度；Java 把整数和小数分成不同类型，换来性能和明确性，代价是你要自己选对类型。
 
-#### 5. 变量与命名
-
-- 变量就是贴在值上的标签，类型跟着值走：`x = 5` 后再 `x = "five"` 合法。类型约束靠第 3 周的类型注解 + mypy，相当于给 JS 加 TS。
-- 命名用 `snake_case`，常量用全大写 `MAX_STEPS = 10`。Python 没有 const，全大写只是约定。
-- 链式比较：`1 < x < 10` 就是数学含义，等价于 `1 < x and x < 10`。JS 里 `1 < x < 10` 永远为 true，是个经典 bug。
-
-#### 在 YokeAgent 里用在哪
-
-工具调用的返回值可能是 0、空列表或 None，含义完全不同："返回 0 条结果"和"工具没返回"要分开处理，所以判断 None 必须用 `is None`。费用统计（token 单价 × 用量）用 Decimal 或整数，不能用 float 累加。
-
-**面试这样答：**Python 是动态强类型：变量没有类型，但不同类型之间不做隐式转换，"1" + 1 直接 TypeError。真假值方面 0、空字符串、None 和所有空容器都是假，这和 JS 里空数组为真不同。判断 None 用 is，比较值用 ==。数字上 / 总是返回浮点，// 向下取整，int 任意精度不会溢出，涉及金额用 Decimal。
+**面试这样答：**Java 有 8 种基本类型：byte、short、int、long、float、double、boolean、char。整数默认 int，两个 int 相除会截断小数，超出范围会静默溢出；金额不能用 double，要用 BigDecimal 或 long 存分。
 
 ## 代码：一行一行敲
 
@@ -91,8 +66,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day02_truthy.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Basics.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -103,241 +78,129 @@ node study-days/day.js 2 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day02_truthy.py
+java Basics.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 2 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 4 | `# 1.` |
-| 8 | `# 2.` |
-| 15 | `# 3.` |
-| 18 | `# 4.` |
-| 21 | `# 5.` |
-| 25 | `# 6.` |
-| 28 | `# 7.` |
-| 31 | `# 8.` |
-| 36 | `# 9.` |
-| 40 | `# 10.` |
+#### 第 1 段 · 原文件第 1～16 行
 
-### 分段参考（共 11 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 第 2 天：变量、类型与真假值——和 JS 不一样的坑
-from decimal import Decimal
+```java
+public class Basics {
+    public static void main(String[] args) {
+        System.out.println(5 / 2);
+        System.out.println(5 / 2.0);
+        int max = Integer.MAX_VALUE;
+        System.out.println(max + 1);
+        long big = 3_000_000_000L;
+        System.out.println(big);
+        System.out.println(0.1 + 0.2);
+        char c = 'A';
+        System.out.println(c + 1);
+        System.out.println((char) (c + 1));
+        var name = "Bear";
+        var age = 28;
+        System.out.println(name + " " + age);
+    }
 ```
 
-#### 第 2 段 · 原文件第 4～6 行
+#### 第 2 段 · 原文件第 17 行
 
-```python
-# 1. 真假值：空容器都是假，这点和 JS 不同（JS 里 [] 和 {} 是真）
-for value in [0, 0.0, "", "0", [], {}, None, [0], " "]:
-    print(f"{value!r:>6} -> {bool(value)}")
-```
-
-#### 第 3 段 · 原文件第 8～13 行
-
-```python
-# 2. 强类型：不会偷偷转换
-try:
-    print("1" + 1)
-except TypeError as e:
-    print("TypeError:", e)
-print("1" + str(1), int("1") + 1, "ab" * 3)
-```
-
-#### 第 4 段 · 原文件第 15～16 行
-
-```python
-# 3. 除法：/ 永远得到 float，// 向下取整（不是向 0 截断）
-print(7 / 2, 7 // 2, -7 // 2, -7 % 3)
-```
-
-#### 第 5 段 · 原文件第 18～19 行
-
-```python
-# 4. 整数不会溢出，大数随便算
-print(2**64, 10**20 + 1)
-```
-
-#### 第 6 段 · 原文件第 21～23 行
-
-```python
-# 5. 浮点误差和 JS 一样，钱用 Decimal 或整数分
-print(0.1 + 0.2, 0.1 + 0.2 == 0.3)
-print(Decimal("0.1") + Decimal("0.2"))
-```
-
-#### 第 7 段 · 原文件第 25～26 行
-
-```python
-# 6. round 是"银行家舍入"：.5 时取偶数
-print(round(2.5), round(3.5), round(0.125, 2))
-```
-
-#### 第 8 段 · 原文件第 28～29 行
-
-```python
-# 7. bool 是 int 的子类
-print(True + True, isinstance(True, int))
-```
-
-#### 第 9 段 · 原文件第 31～34 行
-
-```python
-# 8. == 比值，is 比是不是同一个对象；判断 None 一律用 is
-a = [1, 2]
-b = [1, 2]
-print(a == b, a is b, None is None)
-```
-
-#### 第 10 段 · 原文件第 36～38 行
-
-```python
-# 9. 链式比较：1 < x < 10 就是数学里的意思
-x = 5
-print(1 < x < 10, 1 < x > 3)
-```
-
-#### 第 11 段 · 原文件第 40～42 行
-
-```python
-# 10. 变量只是名字，类型跟着值走
-x = "five"
-print(type(x).__name__)
+```java
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-     0 -> False
-   0.0 -> False
-    '' -> False
-   '0' -> True
-    [] -> False
-    {} -> False
-  None -> False
-   [0] -> True
-   ' ' -> True
-TypeError: can only concatenate str (not "int") to str
-11 2 ababab
-3.5 3 -4 2
-18446744073709551616 100000000000000000001
-0.30000000000000004 False
-0.3
-2 4 0.12
-2 True
-True False True
-True True
-str
+2
+2.5
+-2147483648
+3000000000
+0.30000000000000004
+66
+B
+Bear 28
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-print(7 // -2)
+System.out.println(7 / 2);
 
-- A. -3
-- B. -4
-- C. -3.5
+- A. 3.5
+- B. 3
+- C. 4
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。// 向下取整，-3.5 向下是 -4。JS 的 Math.trunc 才会得到 -3。
+**正确答案：B**。整数除法直接截断小数。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-print(bool("False"), not [])
+```python
+long t = 2147483647 + 1;
+System.out.println(t);
+```
 
-- A. False True
-- B. True True
-- C. True False
+- A. 2147483648
+- B. -2147483648
+- C. 编译错误
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。非空字符串都是真，哪怕内容是 "False"；空列表是假，not [] 为 True。
+**正确答案：B**。右边先按 int 计算并溢出，再赋给 long。要写成 2147483647L + 1。
 
 </details>
 
 ### 3. 看代码，猜输出
 
 ```python
-count = 0
-print(count or 10)
+char c = 'a';
+System.out.println(c + 1);
 ```
 
-- A. 0
-- B. 10
-- C. True
+- A. b
+- B. 98
+- C. a1
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。or 返回第一个真值，0 是假，所以得到 10。要保留 0 应该写 10 if count is None else count。
-
-</details>
-
-### 4. 先作答
-
-print({1: "a", True: "b"})
-
-- A. {1: 'a', True: 'b'}
-- B. {1: 'b'}
-- C. {True: 'b'}
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。True == 1 且哈希相同，被当成同一个键；键保留第一次的 1，值被覆盖成 "b"。
-
-</details>
-
-### 5. 先作答
-
-print(round(2.5), round(3.5))
-
-- A. 3 4
-- B. 2 4
-- C. 2 3
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。round 用银行家舍入，.5 时取最近的偶数。
+**正确答案：B**。char 参与运算会提升为 int，'a' 是 97。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Python 里哪些值是假？和 JS 最大的不同？</summary>
+<details><summary>1. Java 的 8 种基本类型？</summary>
 
-0、0.0、""、None、空容器（[]、{}、set()）是假。JS 里空数组和空对象是真。
-
-</details>
-
-<details><summary>2. == 和 is 的区别？什么时候用 is？</summary>
-
-== 比值，is 比是不是同一个对象；只在判断 None / True / False 这种单例时用 is。
+byte、short、int、long、float、double、boolean、char。
 
 </details>
 
-<details><summary>3. / 和 // 的区别？</summary>
+<details><summary>2. 金额为什么不能用 double？怎么存？</summary>
 
-/ 永远返回 float；// 向下取整（-7 // 2 是 -4），不是向 0 截断。
+浮点有精度误差（0.1+0.2≠0.3）。用 BigDecimal（字符串构造）或 long 存分。
+
+</details>
+
+<details><summary>3. Integer.MAX_VALUE + 1 等于多少？</summary>
+
+-2147483648，静默溢出不报错。
 
 </details>
 
 ## 动手任务
 
-写 `price.py`：给定 token 单价 `"0.000002"` 元、用量 `[1200, 0, 3500]`（0 表示这次调用没用 token，None 表示没统计到，自己再加一个 None）。① 用 Decimal 算总费用；② 统计"没统计到"的次数，要求 0 不能被算进去；③ 打印 `f"共 {n} 次调用，费用 {total} 元"`。写完故意把 `is None` 改成 `not x`，看结果哪里变了。
+写 `Price.java`：商品单价 19.9 元，买 3 件，分别用 double 和 long（分）计算总价并打印，观察差别。再用 `new java.math.BigDecimal("19.9")` 算一遍。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Python 的类型和真假值，我是 JS 背景。请出 5 道"猜输出"题考我，重点是和 JS 行为不同的地方（真假值、//、%、round、==/is、and/or）。一次只出一道，我答完你再告诉我对错并解释原理，答错的题最后汇总成一张对照表。
+我今天学了 Java 基本类型。请出 3 道"猜输出"题考我（涉及溢出、整数除法、类型转换），一次一道，我答完你再揭晓答案并解释。
 ```
 
 ## 完成标准（今天算学会的证据）

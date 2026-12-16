@@ -1,20 +1,21 @@
-# Day 164 · Planner / Executor / Reviewer
+# Day 164 · 条件边、循环与 Reducer
 
-> 第 24 周 · Multi-Agent 模式 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-26（周三） ｜ 类型：课程日
+> 第 24 周 · LangGraph 可控工作流 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-06-02（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 LangGraph 的 Send 写出 Planner / Executor / Reviewer：规划拆子任务、并行执行、Reviewer 按清单审核，只把没过的打回重做
+**今天学完你要能做到**：能用条件边根据状态选择下一步，用"边指回前面的节点"实现循环，并用业务条件、步数计数和 recursion_limit 三层保证循环一定会结束
 
-**为什么值得学**：这是 Coding Agent 和 YokeDev 的标准分工（架构师 / 开发 / Code Review）；并行执行 + 定向返工能同时提升速度和质量，面试问"多 Agent 怎么分工"时最好讲
+**为什么值得学**：Agent 的本质就是"想 → 做 → 看结果 → 决定继续还是结束"的循环；面试官一定会问"LangGraph 里怎么防止 Agent 死循环"，第 17 周的步数上限今天要搬进图里
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. Planner / Executor / Reviewer 怎么协作？
-2. Send 是什么？
+1. LangGraph 怎么防止 Agent 死循环？
+2. 条件边和 Command 怎么选？
+3. 业务重试和技术重试有什么区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,54 +23,61 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Planner / Executor / Reviewer | 三个角色：一个拆任务，几个干活，一个审核并给修改意见 |
-| Send | LangGraph 的扇出工具：`Send("节点名", 输入)`，一次返回多个就会并行跑多个实例 |
-| Map-Reduce | 先把任务分发给多个执行者（map），再把结果合并（reduce） |
-| 检查清单 checklist | Reviewer 审核用的固定条目，比如"接口文档必须写错误码" |
-| 定向返工 | 只把没通过的子任务带着意见退回，已通过的不重做 |
+| 条件边 | `add_conditional_edges(源节点, 路由函数, 映射)`：根据状态决定下一步 |
+| 路由函数 | 只读状态、返回一个标签（或节点名）的函数，不修改状态 |
+| path_map 映射 | 标签到节点名的对照表，例如 retry 对应 write |
+| 循环 | 边指回前面的节点，比如 check 失败后回到 write |
+| recursion_limit | 一次运行最多执行多少个超级步，超过就抛 GraphRecursionError |
+| Command | 节点直接返回"更新 + 跳转目标"，不用单独写路由函数 |
 
-**结论**：Planner 把目标拆成互不依赖的子任务，用 **Send 并行派给多个 Executor**；所有 Executor 完成后 Reviewer 逐个审核，**只把没通过的带着意见打回**，最多几轮。Reviewer 的价值来自**独立**：新的上下文、明确的检查清单，最好再换一个模型。
+**结论**：条件边 = 一个只读的路由函数 + 一张"标签 → 节点"的映射；循环就是条件边里有一项指回前面的节点。防死循环要三层：**业务条件**（检查通过就结束）、**状态里的计数**（attempt 达到上限就放弃）、**recursion_limit**（框架兜底）。前端类比：路由函数像 React Router 的路由守卫，只决定去哪个页面，不改数据。
 
-**1. 三个角色的分工**
-
-| 角色 | 输入 | 输出 | 模型选择 |
-| --- | --- | --- | --- |
-| Planner | 用户目标 | 子任务列表（可以带依赖，第 156 天） | 强模型，调用次数少 |
-| Executor | 一个子任务 + 可能的修改意见 | 这个子任务的产出 | 可以用便宜模型，并行多个 |
-| Reviewer | 全部产出 + 检查清单 | 每个子任务 ok 或修改意见 | 和 Executor 不同的模型或提示词 |
-
-**2. Send 的用法（langgraph 1.3.2）**
+**1. 条件边的写法**
 
 ```
-def fan_out(s: State) -> list[Send]:
-    return [Send("executor", {"subtask": t, "comment": ""}) for t in s["subtasks"]]
-
-g.add_conditional_edges("planner", fan_out, ["executor"])
-g.add_edge("executor", "reviewer")      # 同一步里所有 executor 都完成后，reviewer 才执行
+g.add_conditional_edges(
+    "check",                                  # 从哪个节点出发
+    make_route(max_attempts),                 # 路由函数：读状态，返回标签
+    {"retry": "write", "give_up": "give_up", "done": END},   # 标签 → 节点
+)
 ```
 
-- Send 的第二个参数是**这个分支自己的输入**，可以和全局 State 结构不同。executor 函数收到的就是这个 dict。
-- 多个 executor 在同一个超步（super-step）里并行执行，都写 `results`，所以 `results` 必须有 reducer（今天用 dict 合并）。没有 reducer 会报 `InvalidUpdateError`，第 165 天专门讲。
-- **并行分支的完成顺序不固定**。今天代码在打印前把同一批结果排序；真实项目里不要依赖分支完成顺序写逻辑。
+- 路由函数返回值标成 `Literal["retry", "give_up", "done"]`，既方便类型检查，也让 LangGraph 画图时知道所有可能的去向。
+- path_map 也可以直接传节点名列表（第 162 天的写法），这时路由函数要返回节点名。
+- 路由函数返回一个列表时，会同时触发多个节点（并行分支，明天讲合并）。
+- **路由函数只做判断，不要在里面改状态或调模型**。需要计算的东西放进节点，把结果写进状态，路由函数只读。
 
-**3. Reviewer 怎么审**：用检查清单而不是"你觉得怎么样"。今天的清单只有一条"接口文档必须有错误码说明"，真实的 YokeDev 清单会包括：测试是否通过、是否改了不该改的文件、是否有硬编码的密钥、diff 是否超过 300 行。能用工具检查的（跑测试、ruff、grep 密钥）交给工具，模型只审剩下的语义问题。
+**2. 循环：写 → 检查 → 不通过就重写**
 
-**4. 定向返工**：`after_review` 只为没通过的子任务生成 `Send`，并把修改意见放进 `comment`。今天的运行结果：第 1 轮 3 个子任务并行执行，Reviewer 只打回"写接口文档"，第 2 轮只执行 1 个，然后全部通过。返工轮数要有上限（代码里 `round > 3` 就停）。
+今天的代码模拟"让模型写 SQL，执行检查，不通过就带着错误重写"：假模型前两次写错，第三次写对。最多 3 次时第三次成功；最多 2 次时走到 give_up。这是 Agent 里最常见的"自我修正"循环，第 23 周的 Reflection 也是这个结构。
 
-**5. Reviewer 和 Evaluator 的区别**：Reviewer 是**过程中**的同行评审，对象是每个子任务，结论是"改哪里"；Evaluator 在**最后**判断整个目标是否达成（第 158 天）。两者可以叠加：Reviewer 都通过后，再由 Evaluator 做一次端到端验收。
+**3. 三层防死循环**
 
-**6. 常见坑**
+| 层 | 做法 | 作用 |
+| --- | --- | --- |
+| 业务条件 | 检查通过就去 END | 正常结束 |
+| 状态计数 | 状态里放 attempt / steps，达到上限走 give_up 节点 | 优雅结束：能记录原因、返回部分结果 |
+| recursion_limit | `invoke(..., {"recursion_limit": 25})` | 兜底：路由写错时也能停下来 |
 
-- Reviewer 和 Executor 用同一段上下文，Reviewer 会顺着 Executor 的思路走，审不出问题。
-- Reviewer 意见太笼统（"质量不高"），Executor 不知道改什么。
-- 打回时重做全部子任务，浪费钱还可能把好的改坏。
-- 子任务之间其实有依赖却并行执行，产出对不上。先用第 156 天的 DAG 检查。
+- **recursion_limit 统计的是超级步数**，不是循环次数。今天代码里故意把路由写成"永远 retry"，设置 6 之后抛出 `GraphRecursionError`。
+- **注意默认值**：以 1.3.2 源码为准，默认值是 **10007**（可用环境变量 LANGGRAPH_DEFAULT_RECURSION_LIMIT 改），很多旧教程写的 25 已经不对了。默认这么大，等于没有保护，**生产环境一定要自己设**，按"正常最大步数 × 2"左右估算。
+- GraphRecursionError 属于"兜底触发"，说明路由逻辑有 bug，要告警，不能当成正常结束。正常的上限应该走状态计数那一层。
 
-**前端类比**：就是你们团队的**开发流程**：技术负责人拆需求，几个人并行开发，Code Review 只打回有问题的 PR，通过的直接合。`Promise.all` 并行跑，失败的单独重试。
+**4. 另一种写法：Command**
 
-**在 YokeDev 里**：Planner 产出修改计划，Executor 在各自的 git worktree 里改代码（第 35 周），Reviewer 跑测试 + 看 diff 给意见，全部通过后合并，再由 Evaluator 跑完整测试集验收。
+```
+def triage(s: State) -> Command[Literal["write", "__end__"]]:
+    return Command(update={"log": ["triage"]}, goto="write" if s["attempt"] == 0 else END)
+```
 
-**面试这样答：**我把复杂任务分成三个角色：Planner 拆成互不依赖的子任务，用 LangGraph 的 Send 并行派给多个 Executor，结果用 reducer 合并；Reviewer 拿检查清单逐个审，能用工具检查的交给工具，只把没通过的子任务带着具体意见打回，最多 3 轮。Reviewer 用独立的上下文和不同的模型，避免顺着 Executor 的思路走。它和最后的 Evaluator 分工不同，一个管过程质量，一个管目标是否达成。
+- 节点自己决定去哪，同时更新状态。返回值注解里写清所有可能的目标，图才能画出来。
+- 怎么选：**判断逻辑简单、想让结构一眼看清，用条件边**；跳转和更新紧密相关（比如多 Agent 之间转交任务，第 25 周的 Handoff），用 Command。
+
+**5. 和节点级重试的区别**
+
+今天的"重写"循环是**业务重试**：每次带着新信息（错误原因）重新思考。网络超时这类**技术重试**不需要画进图里，1.3.2 的 `add_node(..., retry_policy=RetryPolicy(max_attempts=3))` 可以给单个节点配退避重试（参数有 initial_interval、backoff_factor、max_attempts、jitter、retry_on），对应第 34 周和第 18 周学的指数退避。
+
+**面试这样答：**LangGraph 用条件边做分支：一个只读的路由函数根据状态返回标签，再通过映射找到下一个节点；边指回前面的节点就是循环，Agent 的"思考、行动、观察"就是这样画出来的。防死循环我做三层：业务条件满足就结束；状态里记步数或重试次数，到上限走专门的放弃节点，记录原因；最后用 recursion_limit 兜底，它统计超级步数。1.3.2 的默认值是 10007，基本等于没有限制，所以必须显式设置，触发了要告警。节点内部的网络重试用 RetryPolicy，不画进图里。
 
 ## 代码：一行一行敲
 
@@ -79,7 +87,7 @@ g.add_edge("executor", "reviewer")      # 同一步里所有 executor 都完成�
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day164_planner_executor_reviewer.py` | **你的练习文件**，从空行开始自己敲 |
+| `day136_conditional.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -90,239 +98,263 @@ node study-days/day.js 164 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with langgraph==1.3.2 python day164_planner_executor_reviewer.py
+uv run --no-project --python 3.12 --with langgraph==1.3.2 python day136_conditional.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 8 | `def merge()` |
-| 12 | `class State` |
-| 20 | `def fake_executor_llm()` |
-| 26 | `def planner()` |
-| 30 | `def fan_out()` |
-| 35 | `def executor()` |
-| 39 | `def reviewer()` |
-| 47 | `def after_review()` |
+| 11 | `class State` |
+| 18 | `def write()` |
+| 23 | `def check()` |
+| 28 | `def make_route()` |
+| 29 | `def route()` |
+| 36 | `def give_up()` |
+| 40 | `def build()` |
+| 66 | `def triage()` |
 
-### 分段参考（共 12 段，建议每段敲完保存一次）
+### 分段参考（共 13 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# Planner / Executor / Reviewer：规划拆子任务 → Send 并行派给多个 Executor → Reviewer 逐个审，不过的带意见打回重做
-from typing import Annotated, TypedDict
+# 条件边与循环：写 SQL -> 检查 -> 不通过就带着错误重写，最多 3 次（以 langgraph==1.3.2 为准）
+from typing import Literal, TypedDict
 ```
 
-#### 第 2 段 · 原文件第 4～5 行
+#### 第 2 段 · 原文件第 4～6 行
 
 ```python
+from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
+from langgraph.types import Command
 ```
 
-#### 第 3 段 · 原文件第 8～9 行
+#### 第 3 段 · 原文件第 8 行
 
 ```python
-def merge(a: dict, b: dict) -> dict:
-    return {**a, **b}   # 并行分支各写各的 key，reducer 合并，不会互相覆盖
+DRAFTS = ["SELEC * FROM runs", "SELECT * FROM run", "SELECT * FROM runs"]  # 假模型：第 3 次才写对
 ```
 
-#### 第 4 段 · 原文件第 12～17 行
+#### 第 4 段 · 原文件第 11～15 行
 
 ```python
 class State(TypedDict):
-    goal: str
-    subtasks: list[str]
-    results: Annotated[dict[str, str], merge]
-    reviews: Annotated[dict[str, str], merge]   # 子任务 -> "ok" 或修改意见
-    round: int
+    attempt: int
+    sql: str
+    error: str
+    log: list[str]
 ```
 
-#### 第 5 段 · 原文件第 20～23 行
+#### 第 5 段 · 原文件第 18～20 行
 
 ```python
-def fake_executor_llm(subtask: str, comment: str) -> str:
-    if subtask == "写接口文档" and not comment:
-        return "文档：POST /runs"                      # 第一次漏了错误码
-    return f"{subtask}：完成" + ("（已补充 401/429 错误码）" if comment else "")
+def write(s: State) -> dict:
+    sql = DRAFTS[min(s["attempt"], len(DRAFTS) - 1)]
+    return {"sql": sql, "attempt": s["attempt"] + 1, "log": s["log"] + [f"write#{s['attempt'] + 1}"]}
 ```
 
-#### 第 6 段 · 原文件第 26～27 行
+#### 第 6 段 · 原文件第 23～25 行
 
 ```python
-def planner(s: State) -> dict:
-    return {"subtasks": ["写数据表", "写接口文档", "写单元测试"], "round": 1}
+def check(s: State) -> dict:
+    err = "" if s["sql"] == "SELECT * FROM runs" else f"语法或表名错误: {s['sql']}"
+    return {"error": err, "log": s["log"] + ["check:" + ("ok" if not err else "fail")]}
 ```
 
-#### 第 7 段 · 原文件第 30～32 行
+#### 第 7 段 · 原文件第 28～33 行
 
 ```python
-def fan_out(s: State) -> list[Send]:
-    # Send(节点名, 这个分支自己的输入)：每个子任务一个 Executor 实例，同一步并行执行
-    return [Send("executor", {"subtask": t, "comment": ""}) for t in s["subtasks"]]
+def make_route(max_attempts: int):
+    def route(s: State) -> Literal["retry", "give_up", "done"]:  # 路由函数：只读状态，返回一个标签
+        if not s["error"]:
+            return "done"
+        return "retry" if s["attempt"] < max_attempts else "give_up"
+    return route
 ```
 
-#### 第 8 段 · 原文件第 35～36 行
+#### 第 8 段 · 原文件第 36～37 行
 
 ```python
-def executor(job: dict) -> dict:
-    return {"results": {job["subtask"]: fake_executor_llm(job["subtask"], job["comment"])}}
+def give_up(s: State) -> dict:
+    return {"log": s["log"] + ["give_up"]}
 ```
 
-#### 第 9 段 · 原文件第 39～44 行
+#### 第 9 段 · 原文件第 40～51 行
 
 ```python
-def reviewer(s: State) -> dict:
-    reviews = {}
-    for t, r in s["results"].items():
-        # Reviewer 用的是检查清单，不是"再生成一遍"
-        reviews[t] = "缺少错误码说明" if t == "写接口文档" and "错误码" not in r else "ok"
-    return {"reviews": reviews, "round": s["round"] + 1}
+def build(max_attempts: int = 3, buggy: bool = False):
+    g = StateGraph(State)
+    g.add_node("write", write)
+    g.add_node("check", check)
+    g.add_node("give_up", give_up)
+    g.add_edge(START, "write")
+    g.add_edge("write", "check")
+    # path_map：标签 -> 节点；retry 指回 write 就形成了循环
+    g.add_conditional_edges("check", (lambda s: "retry") if buggy else make_route(max_attempts),
+                            {"retry": "write", "give_up": "give_up", "done": END})
+    g.add_edge("give_up", END)
+    return g.compile()
 ```
 
-#### 第 10 段 · 原文件第 47～51 行
+#### 第 10 段 · 原文件第 54～56 行
 
 ```python
-def after_review(s: State):
-    todo = [t for t in s["subtasks"] if s["reviews"][t] != "ok"]
-    if not todo or s["round"] > 3:
-        return END
-    return [Send("executor", {"subtask": t, "comment": s["reviews"][t]}) for t in todo]   # 只重做没过的
+init = {"attempt": 0, "sql": "", "error": "", "log": []}
+print("最多 3 次:", build(3).invoke(init)["log"])
+print("最多 2 次:", build(2).invoke(init)["log"])
 ```
 
-#### 第 11 段 · 原文件第 54～62 行
+#### 第 11 段 · 原文件第 58～62 行
+
+```python
+# 兜底：路由写错（永远 retry）时，recursion_limit 限制总步数（超级步），防止死循环烧 token
+try:
+    build(buggy=True).invoke(init, {"recursion_limit": 6})
+except GraphRecursionError:
+    print("recursion_limit=6 -> GraphRecursionError")
+```
+
+#### 第 12 段 · 原文件第 65～67 行
+
+```python
+# 另一种写法：节点直接 return Command(goto=...)，更新状态和跳转一起做
+def triage(s: State) -> Command[Literal["write", "__end__"]]:
+    return Command(update={"log": ["triage"]}, goto="write" if s["attempt"] == 0 else END)
+```
+
+#### 第 13 段 · 原文件第 70～75 行
 
 ```python
 g = StateGraph(State)
-g.add_node("planner", planner)
-g.add_node("executor", executor)
-g.add_node("reviewer", reviewer)
-g.add_edge(START, "planner")
-g.add_conditional_edges("planner", fan_out, ["executor"])
-g.add_edge("executor", "reviewer")
-g.add_conditional_edges("reviewer", after_review, ["executor", END])
-app = g.compile()
-```
-
-#### 第 12 段 · 原文件第 64～77 行
-
-```python
-batch: list[str] = []   # 并行分支完成顺序不固定，先攒起来排序再打印
-for chunk in app.stream({"goal": "做一个 Run 查询接口", "subtasks": [], "results": {}, "reviews": {}, "round": 0},
-                        stream_mode="updates"):
-    for node, upd in chunk.items():
-        if node == "executor":
-            batch += upd["results"].values()
-            continue
-        if batch:
-            print(f"executor x{len(batch)}:", sorted(batch))
-            batch = []
-        if node == "reviewer":
-            print("reviewer:", {k: upd["reviews"][k] for k in sorted(upd["reviews"])})
-        else:
-            print(node, upd)
+g.add_node("triage", triage)
+g.add_node("write", write)
+g.add_edge(START, "triage")
+g.add_edge("write", END)
+print("Command 跳转:", g.compile().invoke(init)["log"])
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-planner {'subtasks': ['写数据表', '写接口文档', '写单元测试'], 'round': 1}
-executor x3: ['写单元测试：完成', '写数据表：完成', '文档：POST /runs']
-reviewer: {'写单元测试': 'ok', '写接口文档': '缺少错误码说明', '写数据表': 'ok'}
-executor x1: ['写接口文档：完成（已补充 401/429 错误码）']
-reviewer: {'写单元测试': 'ok', '写接口文档': 'ok', '写数据表': 'ok'}
+最多 3 次: ['write#1', 'check:fail', 'write#2', 'check:fail', 'write#3', 'check:ok']
+最多 2 次: ['write#1', 'check:fail', 'write#2', 'check:fail', 'give_up']
+recursion_limit=6 -> GraphRecursionError
+Command 跳转: ['triage', 'write#1']
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，executor 一共执行了几次？
+```python
+# 今天的代码：DRAFTS 第 3 次才写对
+print(build(2).invoke(init)["log"])
+```
 
-- A. 3 次
-- B. 4 次
-- C. 6 次
+- A. ['write#1', 'check:fail', 'write#2', 'check:fail', 'write#3', 'check:ok']
+- B. ['write#1', 'check:fail', 'write#2', 'check:fail', 'give_up']
+- C. ['write#1', 'check:fail', 'give_up']
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 1 轮 3 个子任务并行执行，Reviewer 只打回"写接口文档"，第 2 轮只执行 1 次，共 4 次。
+**正确答案：B**。第 2 次失败时 attempt=2，不小于上限 2，路由返回 give_up。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# 第 1 轮打印的是
-executor x3: [...]   # 为什么代码要先 sorted 再打印？
-```
+在 langgraph 1.3.2 里不传 recursion_limit，默认值是？
 
-- A. 让输出好看
-- B. 并行分支的完成顺序不固定，排序后输出才确定
-- C. LangGraph 要求排序
+- A. 25
+- B. 10007
+- C. 没有上限
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。同一个超步里的多个 Send 分支并行执行，谁先完成不确定。
+**正确答案：B**。以 1.3.2 源码为准默认 10007，旧教程里的 25 已经过时，所以生产环境必须显式设置。
 
 </details>
 
 ### 3. 先作答
 
-如果 State 里的 results 去掉 Annotated[..., merge]，改成普通的 dict[str, str]，会怎样？
+recursion_limit 统计的是什么？
 
-- A. 后完成的覆盖先完成的，只剩一个结果
-- B. 运行时报 InvalidUpdateError：同一步收到多个值
-- C. 没有影响
+- A. 条件边被调用的次数
+- B. 超级步（每一轮执行）的数量
+- C. 模型调用次数
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。LangGraph 不允许同一个超步里多个节点写同一个没有 reducer 的 key，会直接报错，而不是悄悄覆盖。
+**正确答案：B**。每个超级步算一次，超过上限抛 GraphRecursionError。
 
 </details>
 
 ### 4. 先作答
 
-Reviewer 最好用什么上下文？
+路由函数里可以做哪件事？
 
-- A. 和 Executor 共享完整对话
-- B. 独立的上下文 + 检查清单，最好换一个模型
-- C. 不需要上下文，只看文件名
+- A. 调用模型判断意图
+- B. 读取状态里的 error 和 attempt，返回 "retry" 或 "done"
+- C. 把 attempt 加 1 写回状态
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。共享上下文会让 Reviewer 顺着 Executor 的思路走，审不出问题。
+**正确答案：B**。路由函数只读状态做判断；需要计算或修改状态的事放在节点里。
+
+</details>
+
+### 5. 看代码，猜输出
+
+```python
+# triage 节点返回 Command(update={"log": ["triage"]}, goto="write")
+# 最终 log 是？
+```
+
+- A. ['triage']
+- B. ['triage', 'write#1']
+- C. ['write#1']
+
+<details><summary>答案与解析</summary>
+
+**正确答案：B**。Command 先写入 log 再跳到 write，write 在原 log 后追加 write#1。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Planner / Executor / Reviewer 怎么协作？</summary>
+<details><summary>1. LangGraph 怎么防止 Agent 死循环？</summary>
 
-Planner 拆子任务 → Send 并行派给多个 Executor，结果用 reducer 合并 → Reviewer 按清单逐个审 → 只把没过的带意见打回，有轮数上限。
+三层：业务条件满足就结束；状态里记步数，到上限走放弃节点；recursion_limit 兜底（统计超级步，1.3.2 默认 10007，必须显式设置）。
 
 </details>
 
-<details><summary>2. Send 是什么？</summary>
+<details><summary>2. 条件边和 Command 怎么选？</summary>
 
-LangGraph 的扇出：条件边返回多个 Send(节点名, 分支输入)，同一步并行跑多个节点实例；它们写同一个 key 时必须有 reducer。
+判断简单、想让结构清晰用条件边（路由函数只读状态）；跳转和状态更新紧密相关，比如 Agent 之间转交，用 Command。
+
+</details>
+
+<details><summary>3. 业务重试和技术重试有什么区别？</summary>
+
+业务重试带着新信息重新思考，画成图里的循环；网络超时这类技术重试用节点的 RetryPolicy，不画进图。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 加第 4 个子任务"写迁移脚本"，让 Reviewer 的清单要求它"必须包含 downgrade"，假 Executor 第一次漏掉；② 确认第 2 轮只重做没通过的 2 个子任务；③ 把返工上限改成 2 轮，并构造一个永远不通过的子任务，确认会停下并打印"超过返工上限：xxx"。交付：代码 + 运行输出。
+给今天的 SQL 循环加两个功能：① `check` 失败时把错误原因写进状态，`write` 读取上一次的错误（打印出来证明它"看到"了）；② 再加一个 `human` 节点：重试用完后不直接放弃，而是先去 human，human 里如果 `approved=True` 就结束，否则 give_up。画出（或打印 Mermaid）新的图结构，并分别跑 approved 为 True 和 False 两种情况。交付：代码 + 输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天用 LangGraph 的 Send 写了 Planner / Executor / Reviewer：并行执行子任务，Reviewer 只把没过的打回。代码如下（粘贴）。请你当 YokeDev 这种 AI 研发 Agent 项目的面试官，追问：Reviewer 为什么要独立、检查清单里放什么、并行写共享状态会出什么问题、Reviewer 和最终验收有什么区别。一次只问一个，听完我的回答再点评，不要直接给答案。
+我在学 LangGraph 的条件边和循环（路由函数、path_map、Command、recursion_limit、RetryPolicy）。请你给我一个场景："一个写代码的 Agent，写完跑测试，失败就带着报错重写，最多 5 次，超过要人工介入"，让我口述怎么画图、状态里放哪些字段、三层防死循环怎么设计。你通过追问检查我的设计有没有漏洞（比如测试一直超时怎么办、recursion_limit 设多少），每次只问一个问题，不要直接给出设计。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 164 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

@@ -1,20 +1,21 @@
-# Day 221 · 执行过程可视化（React）
+# Day 221 · SQLAlchemy 2.0 异步 ORM
 
-> 第 32 周 · 实时通信与前端 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-22（周四） ｜ 类型：课程日
+> 第 32 周 · PostgreSQL 与 ORM ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-29（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 React 把 Agent 事件流渲染成可展开的执行时间线：纯函数 reducer 折叠事件、按帧批量更新、React.memo 只重渲染变化的步骤、虚拟滚动扛住 1000+ 事件
+**今天学完你要能做到**：用 SQLAlchemy 2.0 异步 ORM 定义模型、增删改查、预加载关系，避开异步下的懒加载坑
 
-**为什么值得学**：这是前端经验最能发挥的地方，面试时"1000 个事件页面不卡"比"我会 React"有说服力得多；M32 的验收标准里"能展开每一步""1000 个事件不卡"都要靠今天的三板斧
+**为什么值得学**：YokeAgent 的数据访问全部走 SQLAlchemy；async 版本的懒加载报错是最常见的线上 bug 之一，也是面试区分"用过"和"会用"的问题
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 1000 个事件的执行页面怎么做到不卡？
-2. 为什么 React 18 的自动批处理不够？
+1. 异步 SQLAlchemy 访问关系属性报 MissingGreenlet 怎么办？
+2. Engine 和 Session 的生命周期？
+3. 什么是 N+1，怎么解决？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,32 +23,61 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| reducer | 纯函数 `(state, event) => newState`，事件流折叠成页面状态。和 Redux、useReducer 是同一个东西 |
-| 不可变更新 | 改哪一步就只新建哪一步的对象，其余对象的引用保持不变，React.memo 靠引用比较就能跳过 |
-| 按帧批量（rAF batching） | 事件先进队列，每次 requestAnimationFrame（约 16ms）才 dispatch 一次，把几十个事件合成一次渲染 |
-| 虚拟滚动 | 只渲染可视区域加上下几行（overscan），其余用一个撑高度的空容器代替 |
-| 范式化状态 | `order` 存步骤 id 顺序，`steps` 按 id 存详情，像数据库的主键表 |
+| ORM | 用类和对象操作数据库，不手写每条 SQL，相当于 Prisma / TypeORM |
+| Engine | 连接池 + 数据库方言，整个进程一个 |
+| Session | 一次工作单元：记录你改了哪些对象，commit 时统一写入 |
+| Mapped / mapped_column | 2.0 的类型化字段声明，类型注解就是列类型 |
+| relationship | 声明表之间的关系，比如 run.steps |
+| N+1 查询 | 查 1 次列表，再为每一行各查 1 次关联数据，一共 N+1 次 |
 
-**结论**：Agent 一次 Run 能产生上千个事件（每个 `llm.delta` 只有几个字），直接"来一个 setState 一次"会让页面卡死。解决办法是三层：**reducer 不可变更新**（只改变化的那一步）→ **按帧批量 dispatch**（渲染次数从 1001 次降到 126 次）→ **虚拟滚动**（1001 行只渲染 28 行）。今天的 `.mjs` 把这三个函数的逻辑单独跑出来验证，下面是它们在 React 里的样子。
+**先说结论**：SQLAlchemy 2.0 的写法是"**select() 构造语句，session 执行**"，和 Drizzle 的风格很像。异步模式下**关系属性不能懒加载**，要用 `selectinload` 显式预加载，最好把关系设成 `lazy="raise_on_sql"`，忘了预加载就立刻报错，而不是在线上偶发。
 
-**1. 状态形状：范式化**
+#### 和 Node 的 ORM 对照
+
+| 事情 | Prisma | SQLAlchemy 2.0 |
+| --- | --- | --- |
+| 定义模型 | schema.prisma | class Run(Base) + Mapped[...] |
+| 查询 | prisma.run.findMany({ where }) | await session.scalars(select(Run).where(...)) |
+| 带关联 | include: { steps: true } | .options(selectinload(Run.steps)) |
+| 迁移 | prisma migrate | Alembic（明天） |
+
+#### Session 在做什么
+
+- **工作单元**：`session.add(run)` 只是登记；`run.status = "succeeded"` 只是标记"脏了"；`commit()` 时才统一生成 INSERT / UPDATE 并提交事务。
+- **身份映射**：同一个 Session 里按主键查两次，拿到的是同一个 Python 对象。
+- **expire_on_commit=False**：默认 commit 后所有对象过期，再读属性会重新查库；异步里这次"重新查库"会报错，所以异步项目一般关掉它。
+
+#### 异步的坑：懒加载
+
+同步 SQLAlchemy 里访问 `run.steps`，会偷偷发一条 SQL 把 steps 查出来（懒加载）。异步里不行：属性访问不是 await，没法在这里做异步 IO，于是抛 `MissingGreenlet`。这个报错信息很难懂，很多人在这里卡很久。三种解决办法：
+
+| 办法 | 写法 | 适合 |
+| --- | --- | --- |
+| selectinload | .options(selectinload(Run.steps)) | 一对多，额外一条 WHERE run_id IN (...) 查询 |
+| joinedload | .options(joinedload(Step.run)) | 多对一，用 JOIN 一次查出 |
+| awaitable_attrs | await run.awaitable_attrs.steps | 偶尔临时取一下，模型要继承 AsyncAttrs |
+
+今天的代码把关系设成 `lazy="raise_on_sql"`，忘记预加载时报的是清楚的 `'Run.steps' is not available due to lazy='raise_on_sql'`。这同时也防住了 N+1：列表页查 20 个 run 再逐个访问 steps，同步模式下会悄悄发 21 条 SQL。
+
+#### 安装和接入 FastAPI
+
+SQLAlchemy 2.1 的异步扩展依赖 greenlet，要装 `sqlalchemy[asyncio]`，只装 sqlalchemy 会在 import 时报 "requires that the Python 'greenlet' library is installed"。连 PG 用 asyncpg 驱动：
 
 ```
-type Step = { name: string; status: 'running' | 'succeeded' | 'failed'; output: string }
-type RunState = { lastSeq: number; status: string; order: string[]; steps: Record<string, Step> }
+engine = create_async_engine("postgresql+asyncpg://yoke:密码从环境变量读@localhost/yoke",
+                             pool_size=10, max_overflow=5, pool_pre_ping=True)
+SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+
+async def get_session() -> AsyncIterator[AsyncSession]:
+    async with SessionLocal() as session:   # 一个请求一个 Session
+        yield session
+
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
 ```
 
-为什么不用数组 `steps: Step[]`？因为 delta 要按 step_id 找到那一步，数组每次都要 `findIndex`，而且改一项要复制整个数组。范式化后改 s100 只新建 `steps` 对象和 s100 本身，s1～s99 的引用不变：今天输出的 `s1 引用不变: true`、`s100: false` 就是这个意思。
+规则：Engine 在 lifespan 里建、整个进程一个；Session 用 yield 依赖、每个请求一个，**不要跨请求、跨协程共享 Session**，它不是并发安全的。
 
-**2. reducer 的三条规矩**
-
-- **第一行去重**：`if (ev.seq ` 也有同样问题，正式版把"哪些步骤展开了"存成父组件的一个 `Set`。
-- **自动跟随到底部**：只有用户本来就在底部时才自动滚，用户往上翻看时不要抢滚动条。
-- **大输出**：工具结果很大时先显示摘要，展开时再请求详情接口，Markdown 渲染做节流。
-
-**5. 怎么证明"不卡"**：Chrome Performance 录 10 秒，看有没有超过 50ms 的长任务（Long Task）、帧率是否稳定；React DevTools Profiler 看一次 flush 里重渲染了几个 StepItem（应该只有 1～2 个）。
-
-**面试这样答：**Agent 一次运行有上千个事件，我分三层处理：事件进 reducer 做不可变更新，状态范式化成 order 加按 id 存的 steps，改一步只换这一步的引用，StepItem 用 memo 跳过其余步骤；SSE 消息先进队列，每个动画帧 dispatch 一次，1000 个事件的渲染次数降到一百多次；列表用虚拟滚动，只渲染可视区加 overscan，展开后用 measureElement 量真实高度。reducer 是纯函数，还能拿事件日志回放任意时刻的页面，方便排查问题。
+**面试这样答：**SQLAlchemy 2.0 用 select() 构造语句、Session 执行，Session 是工作单元，记录对象变更，commit 时统一写入。异步模式下关系属性不能懒加载，否则抛 MissingGreenlet，我会用 selectinload 或 joinedload 显式预加载，并把关系设成 lazy="raise_on_sql"，这样忘了预加载会立刻报错，也顺带防住了 N+1。工程上 Engine 进程级单例，在 lifespan 里创建；Session 每个请求一个，通过 yield 依赖注入，expire_on_commit 设为 False。
 
 ## 代码：一行一行敲
 
@@ -56,8 +86,8 @@ type RunState = { lastSeq: number; status: string; order: string[]; steps: Recor
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.mjs` | 完整参考代码，运行输出就是课程真实输出 |
-| `day221_run_view_reducer.mjs` | **你的练习文件**，从空行开始自己敲 |
+| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
+| `day39_async_orm.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -68,128 +98,146 @@ node study-days/day.js 221 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-node day221_run_view_reducer.mjs
+uv run --no-project --python 3.12 --with sqlalchemy[asyncio]==2.1.10 --with aiosqlite==0.22.1 python day39_async_orm.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 4 | `const initial` |
-| 6 | `export function reducer` |
-| 26 | `const events` |
-| 37 | `const before` |
-| 43 | `const a` |
-| 47 | `const frames` |
-| 51 | `function visibleRange` |
+| 10 | `class Base` |
+| 14 | `class Run` |
+| 27 | `class Step` |
+| 36 | `def main()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 12 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```javascript
-// 执行过程可视化的"大脑"：纯函数 reducer 把事件折叠成页面状态 + 按帧批量更新 + 虚拟滚动窗口
-// 这三个函数原样搬进 React：useReducer(reducer)、rAF 批量 dispatch、useVirtualizer 的计算原理
+```python
+"""SQLAlchemy 2.0 异步 ORM：模型、一对多、预加载、聚合"""
+import asyncio
 ```
 
-#### 第 2 段 · 原文件第 4 行
+#### 第 2 段 · 原文件第 4～7 行
 
-```javascript
-const initial = { lastSeq: 0, status: 'running', order: [], steps: {} };
+```python
+from sqlalchemy import ForeignKey, String, func, select
+from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, selectinload
 ```
 
-#### 第 3 段 · 原文件第 6～21 行
+#### 第 3 段 · 原文件第 10～11 行
 
-```javascript
-export function reducer(state, ev) {
-  if (ev.seq <= state.lastSeq) return state;                 // 重复 / 补发的旧事件：直接返回原对象
-  const next = { ...state, lastSeq: ev.seq };
-  const step = state.steps[ev.step_id];
-  switch (ev.type) {
-    case 'step.started':
-      return { ...next, order: [...state.order, ev.step_id],
-        steps: { ...state.steps, [ev.step_id]: { name: ev.name, status: 'running', output: '' } } };
-    case 'llm.delta':                                         // 只替换变了的那一步，其余步骤引用不变
-      return { ...next, steps: { ...state.steps, [ev.step_id]: { ...step, output: step.output + ev.text } } };
-    case 'step.finished':
-      return { ...next, steps: { ...state.steps, [ev.step_id]: { ...step, status: ev.status } } };
-    case 'run.finished':
-      return { ...next, status: ev.status };
-    default:
-      return next;                                            // 不认识的类型：只推进 seq，不崩
+```python
+class Base(DeclarativeBase):
+    pass
 ```
 
-#### 第 4 段 · 原文件第 22～23 行
+#### 第 4 段 · 原文件第 14～24 行
 
-```javascript
-  }
-}
+```python
+class Run(Base):
+    __tablename__ = "runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    # 一个 Run 有多个 Step，按 seq 排序；删除 Run 时一起删除 Step
+    # raise_on_sql：禁止偷偷懒加载，忘了预加载直接报错，避免 N+1 和异步下的 MissingGreenlet
+    steps: Mapped[list["Step"]] = relationship(
+        back_populates="run", order_by="Step.seq",
+        cascade="all, delete-orphan", lazy="raise_on_sql",
+    )
 ```
 
-#### 第 5 段 · 原文件第 25～34 行
+#### 第 5 段 · 原文件第 27～33 行
 
-```javascript
-// 造 1000 个事件：100 个步骤，每步 started + 8 个 delta + finished
-const events = [];
-for (let s = 1; s <= 100; s++) {
-  const id = `s${s}`;
-  events.push({ type: 'step.started', step_id: id, name: s % 3 ? '调用工具' : '思考' });
-  for (let k = 0; k < 8; k++) events.push({ type: 'llm.delta', step_id: id, text: `${k}` });
-  events.push({ type: 'step.finished', step_id: id, status: s === 42 ? 'failed' : 'succeeded' });
-}
-events.push({ type: 'run.finished', status: 'failed' });
-events.forEach((e, i) => { e.seq = i + 1; });
+```python
+class Step(Base):
+    __tablename__ = "steps"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("runs.id"), index=True)
+    seq: Mapped[int]
+    action: Mapped[str] = mapped_column(String(50))
+    run: Mapped[Run] = relationship(back_populates="steps")
 ```
 
 #### 第 6 段 · 原文件第 36～41 行
 
-```javascript
-let state = initial;
-const before = state;
-for (const e of events) state = reducer(state, e);
-console.log('事件数', events.length, '步骤数', state.order.length, 'Run 状态', state.status);
-console.log('s42', JSON.stringify(state.steps.s42));
-console.log('重复事件返回同一个对象:', reducer(state, events[500]) === state, '初始状态未被修改:', before.order.length === 0);
+```python
+async def main() -> None:
+    # 换成 PostgreSQL 只改这一行：postgresql+asyncpg://user:pwd@host/db
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)  # 生产环境交给 Alembic
+    Session = async_sessionmaker(engine, expire_on_commit=False)
 ```
 
-#### 第 7 段 · 原文件第 43～44 行
+#### 第 7 段 · 原文件第 43～48 行
 
-```javascript
-const a = reducer(state, { seq: 2000, type: 'llm.delta', step_id: 's100', text: '!' });
-console.log('只改 s100，s1 引用不变（React.memo 可跳过）:', a.steps.s1 === state.steps.s1, a.steps.s100 === state.steps.s100);
+```python
+    async with Session() as session:
+        session.add_all([
+            Run(task="写周报", steps=[Step(seq=2, action="write"), Step(seq=1, action="search")]),
+            Run(task="查数据", steps=[Step(seq=1, action="sql")]),
+        ])
+        await session.commit()
 ```
 
-#### 第 8 段 · 原文件第 46～48 行
+#### 第 8 段 · 原文件第 50～55 行
 
-```javascript
-// 按帧批量：事件每 2ms 到一个，每 16ms 一帧才 dispatch 一次
-const frames = new Set(events.map((_, i) => Math.floor((i * 2) / 16)));
-console.log('逐个 setState 渲染次数', events.length, '按帧批量渲染次数', frames.size);
+```python
+    async with Session() as session:
+        run = await session.scalar(select(Run).where(Run.id == 1))
+        try:
+            print(run.steps)  # 没有预加载就访问关系属性
+        except InvalidRequestError as e:
+            print("懒加载被拦截:", str(e).split(" due")[0])
 ```
 
-#### 第 9 段 · 原文件第 50～57 行
+#### 第 9 段 · 原文件第 57～59 行
 
-```javascript
-// 虚拟滚动：只渲染可视区 + 上下各 overscan 行
-function visibleRange(count, rowHeight, viewport, scrollTop, overscan = 5) {
-  const start = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
-  const end = Math.min(count - 1, Math.ceil((scrollTop + viewport) / rowHeight) + overscan);
-  return { start, end, rendered: end - start + 1, totalHeight: count * rowHeight };
-}
-console.log('滚到中间', JSON.stringify(visibleRange(1001, 36, 600, 18000)));
-console.log('滚到底部', JSON.stringify(visibleRange(1001, 36, 600, 1001 * 36 - 600)));
+```python
+        stmt = select(Run).options(selectinload(Run.steps)).where(Run.id == 1)
+        run = await session.scalar(stmt)
+        print("预加载:", run.task, [(s.seq, s.action) for s in run.steps])
+```
+
+#### 第 10 段 · 原文件第 61～67 行
+
+```python
+        stmt = (
+            select(Run.task, func.count(Step.id))
+            .join(Run.steps)
+            .group_by(Run.id)
+            .order_by(Run.id)
+        )
+        print("每个 run 的步数:", (await session.execute(stmt)).all())
+```
+
+#### 第 11 段 · 原文件第 69～72 行
+
+```python
+        run.status = "succeeded"  # 改对象属性，commit 时自动生成 UPDATE
+        await session.commit()
+        print("更新后:", await session.scalar(select(Run.status).where(Run.id == 1)))
+    await engine.dispose()
+```
+
+#### 第 12 段 · 原文件第 75 行
+
+```python
+asyncio.run(main())
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-事件数 1001 步骤数 100 Run 状态 failed
-s42 {"name":"思考","status":"failed","output":"01234567"}
-重复事件返回同一个对象: true 初始状态未被修改: true
-只改 s100，s1 引用不变（React.memo 可跳过）: true false
-逐个 setState 渲染次数 1001 按帧批量渲染次数 126
-滚到中间 {"start":495,"end":522,"rendered":28,"totalHeight":36036}
-滚到底部 {"start":979,"end":1000,"rendered":22,"totalHeight":36036}
+懒加载被拦截: 'Run.steps' is not available
+预加载: 写周报 [(1, 'search'), (2, 'write')]
+每个 run 的步数: [('写周报', 2), ('查数据', 1)]
+更新后: succeeded
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -197,94 +245,98 @@ s42 {"name":"思考","status":"failed","output":"01234567"}
 ### 1. 看代码，猜输出
 
 ```python
-# 今天代码里这一行打印什么？
-const a = reducer(state, { seq: 2000, type: "llm.delta", step_id: "s100", text: "!" });
-console.log(a.steps.s1 === state.steps.s1, a.steps.s100 === state.steps.s100);
+异步 Session 里：
+run = await session.scalar(select(Run))
+print(run.steps)  # 默认 lazy="select"，没预加载
+会怎样？
 ```
 
-- A. true true
-- B. true false
-- C. false false
-- D. false true
+- A. 正常打印 steps
+- B. 报错 MissingGreenlet
+- C. 返回空列表
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。只新建了 s100 的对象，s1 的引用原样保留，所以 React.memo 能跳过 s1。
+**正确答案：B**。属性访问不能 await，懒加载没法做异步 IO。我实际运行时报的是 MissingGreenlet（被包在 StatementError 里），所以今天的代码改成了 lazy="raise_on_sql"。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 事件每 2ms 到一个，共 1001 个，每 16ms 一帧 dispatch 一次，今天代码算出的渲染次数是？
+```python
+只装了 sqlalchemy==2.1.10，没有 [asyncio]，
+import sqlalchemy.ext.asyncio 会怎样？
+```
 
-- A. 1001
-- B. 126
-- C. 63
-- D. 16
+- A. 正常
+- B. ImportError：需要 greenlet
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。floor(i*2/16) 的不同取值共 126 个，即总时长约 2000ms / 16ms。
+**正确答案：B**。我实际运行报 ImportError，提示安装 sqlalchemy[asyncio]。deps 里要写 sqlalchemy[asyncio]==2.1.10。
 
 </details>
 
 ### 3. 先作答
 
-reducer 收到 seq 小于等于 lastSeq 的事件时，为什么要 return state（原对象），而不是 { ...state }？
+查 20 个 run，再循环访问每个 run.steps（同步模式、默认懒加载），一共发几条 SQL？
 
-- A. 写起来短
-- B. 返回原对象引用不变，React 会跳过渲染；展开一个新对象会触发无意义的重渲染
-- C. 展开运算符会报错
-- D. 为了让 seq 变大
+- A. 1 条
+- B. 2 条
+- C. 21 条
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。useReducer 用 Object.is 比较新旧 state。
+**正确答案：C**。这就是 N+1：1 条查列表 + 20 条查关联。用 selectinload 后变成 2 条。
 
 </details>
 
 ### 4. 先作答
 
-虚拟滚动的步骤行里，用 StepItem 自己的 useState 记录"是否展开"，会出什么问题？
+一个 AsyncSession 能不能在 asyncio.gather 的多个协程里同时用？
 
-- A. 没问题
-- B. 行滚出可视区被卸载后 state 丢失，滚回来又折叠了
-- C. 展开会更快
-- D. 会导致 SSE 断开
+- A. 可以，它是线程安全的
+- B. 不可以，每个并发任务用自己的 Session
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。展开状态要提到父组件（比如存一个 Set），或者放进 reducer 状态里。
+**正确答案：B**。Session 不是并发安全的，同时用会出现状态错乱，要每个任务各开一个。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 1000 个事件的执行页面怎么做到不卡？</summary>
+<details><summary>1. 异步 SQLAlchemy 访问关系属性报 MissingGreenlet 怎么办？</summary>
 
-reducer 不可变更新 + 范式化状态，memo 只重渲染变化的步骤；SSE 消息按帧批量 dispatch；列表虚拟滚动只渲染可视区。
+用 selectinload / joinedload 预加载，或 await obj.awaitable_attrs.xxx；建议关系设 lazy="raise_on_sql"。
 
 </details>
 
-<details><summary>2. 为什么 React 18 的自动批处理不够？</summary>
+<details><summary>2. Engine 和 Session 的生命周期？</summary>
 
-它只合并同一个任务里的更新，SSE 每条消息是独立的任务，要自己用队列 + requestAnimationFrame 按帧合并。
+Engine 进程级单例，lifespan 里创建和 dispose；Session 每个请求一个，用 yield 依赖注入，不跨协程共享。
+
+</details>
+
+<details><summary>3. 什么是 N+1，怎么解决？</summary>
+
+查 1 次列表后为每行再查 1 次关联，共 N+1 次；用 selectinload 或 joinedload 预加载。
 
 </details>
 
 ## 动手任务
 
-在今天的 `.mjs` 里加两个功能并打印验证：① reducer 支持 `tool.called`，把 tool 和 args 存到对应步骤的 `input` 字段；② 写一个 `expanded: Set` 放在 state 外，模拟"滚出可视区再滚回来，展开状态还在"。如果有现成的 React 项目，再把 `useRunEvents` 和 `RunTimeline` 搭起来，用假事件生成器每 2ms 推一个事件，Profiler 截图看重渲染次数。
+把 M31 的 Agent 模型改成 SQLAlchemy 2.0：① 定义 `Agent` 和 `Task`（一对多），关系设 `lazy="raise_on_sql"`；② 写 `SqlAgentRepository`，实现和内存版同一个 Protocol；③ 先用 `sqlite+aiosqlite` 跑通 M31 的全部测试。交付：代码 + 测试全绿截图。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在用 React 做 Agent 执行过程的实时时间线（下面粘贴 reducer、useRunEvents 和 RunTimeline）。请你扮演资深前端面试官，从性能（渲染次数、长任务、内存）、正确性（去重、乱序、卸载清理）、体验（自动滚动、展开状态、大输出）三个方面各问我 2 个问题，每次一个，我答完你只点评和给提示，不要直接改我的代码。
+我在学 SQLAlchemy 2.0 异步 ORM，以前用过 Prisma。下面是我写的模型和 repository（粘贴）。请你逐条问我：Session 的生命周期放在哪、有没有 N+1、关系加载策略对不对、并发下 Session 有没有被共享。我回答后你再告诉我有没有风险，不要直接改代码。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 221 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

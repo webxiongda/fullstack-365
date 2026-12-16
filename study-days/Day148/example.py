@@ -1,69 +1,58 @@
-# 短期记忆：按 session 隔离的消息列表 + token 预算裁剪 + 被裁掉的部分滚动成摘要
-from dataclasses import dataclass, field
+# 评测集怎么建：从切片生成候选题 → 人工标注 gold → 自动体检（缺字段、gold 不存在、重复、分布）→ 稳定切分 dev / test
+import hashlib, json
+from collections import Counter
+from dataclasses import asdict, dataclass
 
-
-def count_tokens(text: str) -> int:
-    return len(text)  # 假 tokenizer：一个字符算 1 个 token，真实项目用 tiktoken
-
-
-def fake_summarize(old_summary: str, msgs: list[dict]) -> str:
-    # 假模型：只保留每条用户消息的前 6 个字，模拟"压缩"
-    facts = [m["content"][:6] for m in msgs if m["role"] == "user"]
-    return "；".join(filter(None, [old_summary, *facts]))
-
+CHUNKS = {"c1": "VIP 用户 30 天内可退款", "c2": "普通用户 7 天内可无理由退款", "c3": "退款原路退回，5 个工作日到账",
+          "c4": "电子发票付款后 24 小时开出", "c5": "密码输错 5 次锁定 15 分钟"}
 
 @dataclass
-class Session:
-    system: str
-    messages: list[dict] = field(default_factory=list)
-    summary: str = ""
+class Case:
+    id: str
+    question: str
+    answer: str                # 标准答案（给忠实度 / 正确性打分用）
+    gold: list[str]            # 应该命中的片段 id（给 recall / MRR 用）
+    kind: str                  # 单跳 / 多跳 / 口语改写 / 无答案
+    source: str = "人工"        # 人工 / 线上日志 / LLM 生成后人工审
 
+def fake_llm_generate(chunk_id: str, text: str) -> dict:
+    # 假模型：真实项目里让 LLM 针对每个切片出一道题，再由人审核；这里按脚本返回
+    return {"question": f"{text.split('，')[0]}是真的吗？", "answer": text, "gold": [chunk_id]}
 
-class SessionMemory:
-    def __init__(self, budget: int) -> None:
-        self.budget = budget
-        self.sessions: dict[str, Session] = {}
+cases = [
+    Case("q1", "VIP 多久内能退款？", "30 天内", ["c1"], "单跳"),
+    Case("q2", "我是普通会员，买错了还能退吗", "7 天内可无理由退款", ["c2"], "口语改写", "线上日志"),
+    Case("q3", "VIP 退款后多久到账？", "30 天内可退，5 个工作日到账", ["c1", "c3"], "多跳"),
+    Case("q4", "公司年会在哪里举办？", "不知道", [], "无答案"),
+    Case("q5", "发票多久开出？", "24 小时内", ["c4"], "单跳"),
+    Case("q6", "发票多久开出？", "24 小时内", ["c4"], "单跳"),            # 故意重复
+    Case("q7", "账号被锁怎么办？", "15 分钟后自动解锁", ["c9"], "单跳"),    # 故意写错 gold
+]
+gen = fake_llm_generate("c5", CHUNKS["c5"])
+cases.append(Case("q8", gen["question"], gen["answer"], gen["gold"], "单跳", "LLM 生成后人工审"))
 
-    def append(self, sid: str, msg: dict) -> None:
-        self.sessions.setdefault(sid, Session(system="你是 YokeAgent 助手")).messages.append(msg)
+def lint(cases: list[Case]) -> list[str]:
+    problems, seen = [], {}
+    for c in cases:
+        if any(g not in CHUNKS for g in c.gold):
+            problems.append(f"{c.id}: gold 片段不存在 {c.gold}")
+        if c.kind != "无答案" and not c.gold:
+            problems.append(f"{c.id}: 有答案的题必须标 gold")
+        key = c.question.strip().rstrip("？?")
+        if key in seen:
+            problems.append(f"{c.id}: 和 {seen[key]} 重复")
+        seen.setdefault(key, c.id)
+    return problems
 
-    def context(self, sid: str) -> list[dict]:
-        s = self.sessions[sid]
-        # 从最新往前装，装不下就停；tool 结果必须和发起它的 assistant 消息一起保留或一起丢
-        kept: list[dict] = []
-        used = count_tokens(s.system) + count_tokens(s.summary)
-        i = len(s.messages) - 1
-        while i >= 0:
-            group = [s.messages[i]]
-            if s.messages[i]["role"] == "tool":
-                i -= 1
-                group.insert(0, s.messages[i])  # 把 assistant(tool_calls) 拉进同一组
-            cost = sum(count_tokens(m["content"]) for m in group)
-            if used + cost > self.budget:
-                break
-            kept = group + kept
-            used += cost
-            i -= 1
-        evicted = s.messages[: i + 1]
-        if evicted:  # 被挤出去的消息并进摘要，原文从窗口里移除
-            s.summary = fake_summarize(s.summary, evicted)
-            s.messages = s.messages[i + 1 :]
-        head = [{"role": "system", "content": s.system}]
-        if s.summary:
-            head.append({"role": "system", "content": f"之前对话摘要：{s.summary}"})
-        return head + kept
+def split(case_id: str) -> str:
+    # 用稳定哈希切分，换机器、换顺序结果都一样；不要用 random 或内置 hash()
+    return "test" if int(hashlib.sha1(case_id.encode()).hexdigest(), 16) % 10 < 3 else "dev"
 
-
-mem = SessionMemory(budget=60)
-mem.append("s1", {"role": "user", "content": "我叫熊，在做 YokeAgent 平台"})
-mem.append("s1", {"role": "assistant", "content": "好的，记住了"})
-mem.append("s1", {"role": "user", "content": "查一下北京天气"})
-mem.append("s1", {"role": "assistant", "content": "[tool_call get_weather]"})
-mem.append("s1", {"role": "tool", "content": "晴 3 度"})
-mem.append("s1", {"role": "user", "content": "那明天呢"})
-mem.append("s2", {"role": "user", "content": "另一个会话"})
-
-for m in mem.context("s1"):
-    print(f"{m['role']:>9} | {m['content']}")
-print("s1 窗口剩余消息数:", len(mem.sessions["s1"].messages))
-print("s2 看不到 s1:", [m["content"] for m in mem.context("s2")])
+print("LLM 生成的题:", gen["question"], "（照抄原文，要人工改写成用户口吻）")
+for p in lint(cases):
+    print("体检:", p)
+clean = [c for c in cases if c.id not in {"q6", "q7"}]
+print("题型分布:", dict(sorted(Counter(c.kind for c in clean).items())))
+print("来源分布:", dict(sorted(Counter(c.source for c in clean).items())))
+print("切分:", {c.id: split(c.id) for c in clean})
+print("一行 JSONL:", json.dumps(asdict(clean[2]), ensure_ascii=False))

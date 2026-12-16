@@ -1,17 +1,8 @@
---- a/retry.py
-+++ b/retry.py
-@@ -3,5 +3,5 @@
-         try:
-             return fn()
--        except Exception:
--            pass
--    return None
-+        except TimeoutError as e:
-+            last = e
-+    raise last
---- 原样应用 ---
-True
---- 文件顶部多了 2 行（行号偏移）---
-True
---- 别人先改了同一段（冲突）---
-冲突 @ 第 6 行：期望 '            pass'，实际 '            log()'
+子图 retrieve | rewrite -> {'question': '如何做断点续跑'}
+子图 retrieve | search -> {'docs': ['doc:如何做断点续跑#1', 'doc:如何做断点续跑#2']}
+父图 | retrieve -> {'question': '如何做断点续跑', 'docs': ['doc:如何做断点续跑#1', 'doc:如何做断点续跑#2'], 'answer': ''}
+父图 | answer -> {'answer': '如何做断点续跑：见 2 篇文档'}
+子图 review | lint -> {'issues': ['缺少引用来源']}
+父图 | review -> {'answer': '如何做断点续跑：见 2 篇文档（来源：doc:如何做断点续跑#1、doc:如何做断点续跑#2）'}
+最终答案: 如何做断点续跑：见 2 篇文档（来源：doc:如何做断点续跑#1、doc:如何做断点续跑#2）
+父图节点: ['answer', 'retrieve', 'review']

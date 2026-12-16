@@ -150,3 +150,48 @@
 - 抽查生成后的文件夹：Day001、Day017（pydantic 依赖）、Day103（.mjs）、Day365 用 `study-days/day.js N check` 全部通过。
 - 反例验证：手动改坏 Day001 的 `expected.txt` 后，结构测试和 `--check` 都按预期失败；恢复后重新通过。
 - 全局规则自测：`python3 -m unittest discover -s ~/.agents/tests -v` 46 个中 45 个通过；唯一失败是 `test_06_effective_agents_use_max`（检查本机 OpenCode 全局 agent 配置，与本仓库改动无关）。
+
+## 第十轮：365 天路线重构为「Java 全栈 × AI 应用研发」（2026-12-17）
+
+依据：用户给出的 12 个月规划——Q1 Java 业务极速站稳、Q2 Java + AI 深度落地、Q3 Python 双栈 + AI 工程壁垒、Q4 大厂冲刺；结合 140 万用户 C 端业务、Taro 多端与 JSBridge 优势，目标腾讯等大厂资深全栈 / AI 应用研发。
+路线：4 个季度阶段、52 周、365 天；旧路线备份为 git tag `v2-agent-route`，Java 旧路线为 `v1-java-route`。
+
+| # | 步骤 | 验证方式 | 状态 |
+|---|---|---|---|
+| 1 | 备份当前路线：`git tag v2-agent-route` | `git tag -l` 有 v1/v2 | ✅ |
+| 2 | 新建 `scripts/route-v3.js`：4 阶段、52 周主题与源语料映射、52 个项目里程碑（三场战役） | 节点加载 plan/project；阶段覆盖 52 周、里程碑 52 个 | ✅ |
+| 3 | 新建 `scripts/route-v3-new-days.js`：21 天新课程（Q1 业务闭环 5 天、Java Agent 工程化 5 天、Hot 100 算法 10 天、JSBridge × AI 1 天） | 21 段新代码在 JDK 21 / Node 24 实际运行，输出一致 | ✅ |
+| 4 | 新建 `scripts/build-route-v3.js`：从 v1（Java 全栈）和 v2（Python / LLM / Agent）两套已验证语料重组 365 天；项目日 / 复盘日 / 年度日自动生成 | `node tests/validate-days.js` 全过：259 段代码实际运行一致 | ✅ |
+| 5 | 更新计划页与路线文案：`visuals.js`、`interview.js`、`method.js`、`app.js`（新 ROUTE 归档旧进度）、`index.html`、`README.md` | `node --test tests/data.test.js`；浏览器首页 / 计划 / 面试 / 项目 | ✅ |
+| 6 | 更新测试：路线断言（Java + Python + Agent 都在计划）、面试类型含 Java、study-days / practice 测试适配多语言（py / java / mjs） | `npm test` 全过 | ✅ |
+| 7 | 重建本地文件夹与索引：`node scripts/build-study-days.js --force-practice`、`node scripts/build-index.js` | `--check` 通过；365 个 Day 文件夹、无代码日清理旧文件 | ✅ |
+| 8 | 内容审计：HTML 结构、AI 腔、讲解篇幅、知识流程图 ≥2 节 | `node tests/audit-content.js` + `node --test tests/flow.test.js` | ✅ |
+| 9 | 浏览器自测：365 天按需加载、首页、计划、项目、面试、算法、复习、窄屏 | ego-browser 1280 / 390 宽度，无横向溢出 | ✅ |
+| 10 | 部署 ECS + 外网核对 | `npm run deploy`（45 个文件、168 个分片）→ 外网核对通过；curl 首页标题为新路线 | ✅ |
+
+## 第十轮：365 天路线重构为「Java 全栈 × AI 应用研发」（2026-12-17）
+
+依据：用户给出的 12 个月规划——Q1 Java 业务极速站稳、Q2 Java + AI 深度落地、Q3 Python 双栈 + AI 工程壁垒、Q4 大厂冲刺；结合 140 万用户 C 端业务、Taro 多端与 JSBridge 优势，目标腾讯等大厂资深全栈 / AI 应用研发。
+路线：4 个季度阶段、52 周、365 天；旧路线备份为 git tag `v2-agent-route`，Java 旧路线为 `v1-java-route`。
+
+| # | 步骤 | 验证方式 | 状态 |
+|---|---|---|---|
+| 1 | 备份当前路线：`git tag v2-agent-route` | `git tag -l` 有 v1/v2 | ✅ |
+| 2 | 新建 `scripts/route-v3.js`：4 阶段、52 周主题与源语料映射、52 个项目里程碑（三场战役） | 节点加载 plan/project；阶段覆盖 52 周、里程碑 52 个 | ✅ |
+| 3 | 新建 `scripts/route-v3-new-days.js`：21 天新课程（Q1 业务闭环 5 天、Java Agent 工程化 5 天、Hot 100 算法 10 天、JSBridge × AI 1 天） | 21 段新代码在 JDK 21 / Node 24 实际运行，输出一致 | ✅ |
+| 4 | 新建 `scripts/build-route-v3.js`：从 v1（Java 全栈）和 v2（Python / LLM / Agent）两套已验证语料重组 365 天；项目日 / 复盘日 / 年度日自动生成 | `node tests/validate-days.js` 全过：259 段代码实际运行一致 | ✅ |
+| 5 | 更新计划页与路线文案：`visuals.js`、`interview.js`、`method.js`、`app.js`（新 ROUTE 归档旧进度）、`index.html`、`README.md` | `node --test tests/data.test.js`；浏览器首页 / 计划 / 面试 / 项目 | ✅ |
+| 6 | 更新测试：路线断言（Java + Python + Agent 都在计划）、面试类型含 Java、study-days / practice 测试适配多语言（py / java / mjs） | `npm test` 全过 | ✅ |
+| 7 | 重建本地文件夹与索引：`node scripts/build-study-days.js --force-practice`、`node scripts/build-index.js` | `--check` 通过；365 个 Day 文件夹、无代码日清理旧文件 | ✅ |
+| 8 | 内容审计：HTML 结构、AI 腔、讲解篇幅、知识流程图 ≥2 节 | `node tests/audit-content.js` + `node --test tests/flow.test.js` | ✅ |
+| 9 | 浏览器自测：365 天按需加载、首页、计划、项目、面试、算法、复习、窄屏 | ego-browser 1280 / 390 宽度，无横向溢出 | ✅ |
+| 10 | 部署 ECS + 外网核对 | `npm run deploy`（45 个文件、168 个分片）→ 外网核对通过；curl 首页标题为新路线 | ✅ |
+
+
+自测记录（2026-12-17）：
+- `npm run validate`：校验第 1～365 天，代码已验证 259 段（本次实际运行 259 段），✅ 全部通过；唯一提醒是第 82 天（分布锁课）无代码。
+- `npm run check`：82 个测试全过；内容审计 HTML 结构问题 0，AI 腔用词 0，讲解平均 1534 字、最短 420 字（无少于 300 字的天）。
+- `node scripts/build-study-days.js --check`：365 个 Day 文件夹与课程数据一致；`--force-practice` 重建后无代码日不再残留旧练习文件。
+- 浏览器（ego-browser，Profile 1 独立 task space）：首页、Day1 / Day85 / Day264 / Day295、计划页（4 个阶段）、项目页（52 个里程碑）、面试页（Java 全栈）、算法页全部加载；1280 与 390 宽度均无横向溢出。
+- 部署：`npm run deploy` 成功，外网 `http://47.93.15.207:8090/` 首页 200，标题为「Fullstack 365 · Java 全栈 × AI 应用研发」，发布包与线上首页一致（部署脚本自动核对）。
+- 全局规则自测：`python3 -m unittest discover -s ~/.agents/tests -v` 共 46 项，3 项失败（test_agent_setup 的 config/agents 数量断言，1 skipped），均是本机 OpenCode 全局配置检查，与本仓库改动无关；其余 42 项通过。

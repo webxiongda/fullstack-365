@@ -1,22 +1,24 @@
 // 模拟面试：面试类型、轮次、提示词模板
 window.INTERVIEW = (() => {
   const TYPES = [
-    { id: 'project', name: '项目深挖', icon: '🔍', desc: '围绕 YokeAgent / YokeDev 连环追问：架构、难点、数据、取舍',
-      focus: '候选人的项目经历。从整体架构问起，抓住一个点连续追问 3 层以上（为什么这样做、还有什么方案、量大 10 倍怎么办、出过什么问题）。' },
-    { id: 'agent', name: 'Agent 架构', icon: '🧠', desc: 'Agent Loop、工具系统、MCP、LangGraph、多 Agent、持久化执行',
-      focus: 'AI Agent 工程：Agent Loop 与停止条件、Tool Calling 与工具权限、MCP、LangGraph 状态图与 Checkpoint、Human-in-the-loop、Memory、多 Agent 协作、断点续跑与幂等、沙箱、Trace 与评测。每个问题都追问到实现细节和失败场景。' },
+    { id: 'project', name: '项目深挖', icon: '🔍', desc: '围绕 140 万用户业务 / YokeAgent 连环追问：架构、难点、数据、取舍',
+      focus: '候选人的项目经历。从 140 万用户 C 端业务和 YokeAgent 的整体架构问起，抓住一个点连续追问 3 层以上（为什么这样做、还有什么方案、量大 10 倍怎么办、出过什么问题）。要求候选人给出延迟、成本、准确率或业务转化数据。' },
+    { id: 'java', name: 'Java 全栈', icon: '☕', desc: 'Java 基础、Spring、MySQL、Redis、并发、MQ、线上排障',
+      focus: 'Java 后端：集合与并发、JVM 内存与 GC、Spring IoC/AOP/事务、MySQL 索引与 MVCC、Redis 缓存与锁、MQ 幂等与可靠投递、微服务限流熔断、线上故障排查。每个问题都追问底层原理和 140 万用户场景。' },
+    { id: 'agent', name: 'Agent 架构', icon: '🧠', desc: 'Agent Loop、工具权限、MCP、LangGraph、持久化执行、多 Agent',
+      focus: 'AI Agent 工程：Agent Loop 与停止条件、Tool Calling 与工具权限、MCP、LangGraph 状态图与 Checkpoint、Human-in-the-loop、Memory、多 Agent 协作、断点续跑与幂等、沙箱、Trace 与评测。每个问题都追问实现细节和失败场景。' },
     { id: 'ai', name: 'LLM 与 RAG', icon: '🤖', desc: '大模型原理、Prompt、结构化输出、RAG、评测、成本',
-      focus: 'LLM 应用：Token 与上下文窗口、采样与幻觉、结构化输出、Function Calling、Embedding、混合检索与 Rerank、RAG 评测、模型路由与降级、Token 成本。' },
-    { id: 'python', name: 'Python 后端', icon: '🐍', desc: 'Python 语言、asyncio、FastAPI、并发',
-      focus: 'Python 后端：数据模型与魔术方法、生成器与装饰器、GIL、asyncio 事件循环与取消、FastAPI 依赖注入与生命周期、Pydantic、任务队列。每个问题都要追问底层原理和实际场景。' },
-    { id: 'data', name: '数据库与中间件', icon: '🗄', desc: 'PostgreSQL、Redis、消息队列、分布式',
-      focus: 'PostgreSQL 索引、事务与 MVCC、pgvector、Redis 缓存与分布式锁、消息队列可靠投递、分布式一致性。结合 Agent 平台的业务场景提问。' },
+      focus: 'LLM 应用：Token 与上下文窗口、采样与幻觉、结构化输出、Function Calling、Embedding、混合检索与 Rerank、RAG 评测、模型路由与降级、Token 成本。结合 140 万用户 C 端的延迟和成本约束提问。' },
+    { id: 'python', name: 'Python 后端', icon: '🐍', desc: 'Python 语言、asyncio、FastAPI、Pydantic、Sidecar',
+      focus: 'Python 后端：数据模型与魔术方法、生成器与装饰器、GIL、asyncio 事件循环与取消、FastAPI 依赖注入与生命周期、Pydantic、任务队列。重点问 Python AI Sidecar 与 Java 网关的分工。' },
+    { id: 'data', name: '数据库与中间件', icon: '🗄', desc: 'MySQL / PostgreSQL、Redis、消息队列、分布式',
+      focus: 'MySQL 索引、事务与 MVCC、Redis 缓存与分布式锁、消息队列可靠投递、分布式一致性、pgvector。结合 140 万用户业务和 YokeAgent 的场景提问。' },
     { id: 'design', name: '系统设计', icon: '🏗', desc: '给一个场景，现场设计系统',
-      focus: '系统设计。给出一个具体场景（如企业级 Agent 平台、1000 并发任务的 Agent 系统、可暂停恢复的 Agent、多租户 RAG、统一模型网关、多 Agent 调度），让候选人按需求澄清、容量估算、架构、数据模型、扩展性的顺序回答，并不断加约束追问。' },
-    { id: 'frontend', name: '前端深度', icon: '⚛', desc: 'React 原理、AI 应用前端、性能优化、工程化',
-      focus: '前端深度：React 原理、流式渲染与 AI 交互、浏览器原理、性能优化、工程化。候选人是 7 年以上前端，按资深标准问。' },
-    { id: 'behavior', name: '行为面 / HR', icon: '🤝', desc: '职业规划、为什么转 Agent、冲突、失败经历',
-      focus: '行为面试：职业规划、为什么从前端 / 全栈转 AI Agent 开发、团队协作与冲突、失败经历、最有成就感的事。用 STAR 标准评估。' },
+      focus: '系统设计。给出一个具体场景（百万级 C 端网关、短链/发券/防超卖、跨端容器 + JSBridge、企业级 AI 网关、百万级智能客服 Agent），让候选人按需求澄清、容量估算、架构、数据模型、扩展性的顺序回答，并不断加约束追问。' },
+    { id: 'frontend', name: '前端深度', icon: '⚛', desc: 'React 原理、多端合一、JSBridge、Generative UI、性能',
+      focus: '前端深度：React 原理、Taro 多端合一、JSBridge 容器通信、Generative UI 流式渲染、浏览器原理、性能优化、工程化。候选人是 8 年以上前端，按资深标准问。' },
+    { id: 'behavior', name: '行为面 / HR', icon: '🤝', desc: '职业规划、为什么转 Java 全栈 + AI、冲突、失败经历',
+      focus: '行为面试：职业规划、为什么从纯前端转 Java 全栈 + AI 应用研发、如何平衡业务交付与学习、团队协作与冲突、失败经历、最有成就感的事。用 STAR 标准评估。' },
   ];
 
   const ROUNDS = [
@@ -25,14 +27,14 @@ window.INTERVIEW = (() => {
     { id: 'r3', name: '三面（综合）', desc: '偏架构、技术决策和潜力' },
   ];
 
-  const COMPANIES = ['小米', '金山办公', '金山云', '东风汽车', '武汉 AI 创业公司', '不限'];
+  const COMPANIES = ['腾讯', '阿里', '字节跳动', '美团', '小红书', '哈啰', '头部 AI 公司', '不限'];
 
   function system({ type, round, company, project, level }) {
     const t = TYPES.find(x => x.id === type) || TYPES[0];
     const r = ROUNDS.find(x => x.id === round) || ROUNDS[0];
-    return `你是${company === '不限' ? '一家做 AI Agent 产品的公司' : company}的资深技术面试官，正在进行「${t.name}」方向的${r.name}。
-岗位：AI Agent 开发工程师 / AI Agent 平台研发工程师（社招，高级）。
-候选人背景：7 年以上前端 / 全栈（React / TypeScript / Vue3），正在用 Python 补后端，并深挖 LLM 应用和 Agent 工程，当前学习进度约为：${level}。
+    return `你是${company === '不限' ? '一家大厂的' : company + '的'}资深技术面试官，正在进行「${t.name}」方向的${r.name}。
+岗位：资深全栈 / AI 应用研发工程师（社招，高级）。
+候选人背景：8 年以上前端 / 全栈（React / TypeScript / Taro / Vue3），目前在 140 万用户 C 端核心业务做多端合一与 JSBridge，同时转型 Java 全栈并做 AI 应用落地，当前学习进度约为：${level}。
 ${project ? `候选人的主线项目：${project}\n` : ''}
 面试重点：${t.focus}
 本轮特点：${r.desc}

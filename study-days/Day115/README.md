@@ -1,20 +1,21 @@
-# Day 115 · 手写 Agent Loop（上）：最小循环
+# Day 115 · MCP 协议：Host / Client / Server
 
-> 第 17 周 · Agent 入门 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-04-07（周三） ｜ 类型：课程日
+> 第 17 周 · Agent 与 MCP（Java 视角） ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-04-14（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：不用任何框架，手写一个能处理多轮、并行工具调用的最小 Agent Loop，消息格式和 OpenAI 接口一致
+**今天学完你要能做到**：能写出 MCP 的 initialize / tools/list / tools/call 三类 JSON-RPC 消息，讲清 MCP 和 Function Calling 的关系
 
-**为什么值得学**："手写一个 Agent 主循环"是 Agent 岗的高频手撕题；M17 的 Runtime 就是在今天这 20 行循环上加停止条件和持久化
+**为什么值得学**：MCP 是 2025 年起 AI 应用岗的高频新题："MCP 解决什么问题、和 Function Calling 什么关系、协议长什么样"
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 最小 Agent Loop 怎么写？
-2. 回填工具结果有哪几条硬规则？
+1. MCP 解决什么问题？
+2. MCP Server 提供哪三类能力？
+3. 协议错误和工具错误怎么区分？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,58 +23,40 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| messages | 对话历史列表，每条有 role：system / user / assistant / tool。模型没有记忆，每次都要把整个列表发过去 |
-| tools 参数 | 调用模型时附带的工具说明书列表（名字、描述、参数 JSON Schema） |
-| tool_calls | assistant 消息里的字段，一个数组，每项包含 id、工具名、arguments |
-| arguments | 工具参数，注意是 **JSON 字符串**，不是对象，要自己 json.loads |
-| tool 消息 | role 为 tool 的消息，带 tool_call_id，告诉模型"这是哪一次调用的结果" |
-| 并行工具调用 | 模型在一轮里返回多个 tool_calls，程序全部执行完再一起回填 |
-| finish_reason | 模型这一轮为什么停：stop 是正常回答完，tool_calls 是要调工具，length 是被 max_tokens 截断 |
+| JSON-RPC 2.0 | 用 JSON 描述"调哪个方法、传什么参数"的远程调用格式 |
+| -32700 | Parse error：收到的不是合法 JSON |
+| -32601 | Method not found：方法名不存在 |
+| -32602 | Invalid params：方法存在但参数不对，含工具名不存在 |
 
-**结论**：最小 Agent Loop 只有一句话：**调模型 → 有 tool_calls 就逐个执行并回填 tool 消息 → 再调模型，直到这一轮没有 tool_calls**。难点不在循环本身，在于消息格式的几条硬规则。
+**结论**：MCP（Model Context Protocol）是 Anthropic 在 2024 年底发布的开放协议，把"AI 应用怎么接入外部工具和数据"标准化。工具方写一个 MCP Server，所有支持 MCP 的客户端（Claude Desktop、Cursor、Kiro 等）都能直接用，不用每个应用各接一遍。类比前端熟悉的 **LSP**：一个 TypeScript 语言服务，VS Code 和 Vim 都能用。
 
-**1. 主循环骨架**
+**三个角色**：**Host** 是 AI 应用本身（比如 IDE）；**Client** 是 Host 里和某个 Server 一对一的连接；**Server** 对外提供能力。
 
-```
-while True:
-    reply = llm.chat(messages, tools)
-    messages.append(reply)                      # ① 先追加 assistant 消息
-    if not reply.tool_calls:
-        return reply.content                    # ② 没有工具调用 = 最终回答
-    for call in reply.tool_calls:               # ③ 一轮可能有多个调用
-        result = TOOLS[call.name](**json.loads(call.arguments))
-        messages.append({"role": "tool", "tool_call_id": call.id, "content": str(result)})
-```
+| Server 能力 | 是什么 | 谁决定用 |
+| --- | --- | --- |
+| tools | 可执行的函数，可能有副作用 | 模型决定调用 |
+| resources | 只读数据（文件、表结构） | 应用决定读取 |
+| prompts | 预设的提示词模板 | 用户选择 |
 
-**2. 消息格式的四条硬规则（违反了真实 API 会直接报 400）**
+**消息格式是 JSON-RPC 2.0**，只有三种消息：
 
-- **顺序**：带 tool_calls 的 assistant 消息必须先进列表，紧跟着它的才是 tool 消息。
-- **一一对应**：assistant 里有几个 tool_call id，后面就要有几条 tool 消息，id 一个都不能少。工具执行失败也要回一条（内容写错误信息），不能跳过。
-- **content 是字符串**：工具返回 dict 时要 json.dumps，中文加 `ensure_ascii=False`，否则变成一串 \u 转义，既难读又多花 token。
-- **arguments 要解析**：它是模型生成的字符串，可能不是合法 JSON，第 117 天专门处理。
+- **请求**：`{ jsonrpc, id, method, params }`，必须回复；
+- **响应**：`{ jsonrpc, id, result }` 或 `{ jsonrpc, id, error: { code, message } }`，id 和请求对应；
+- **通知**：没有 id，对方**不回复**，比如 `notifications/initialized`。
 
-**3. 看懂代码最后一行输出 [2, 4, 7]**：这是每次调用模型时 messages 的长度。第 1 次只有 system + user；第 2 次多了 assistant + 1 条 tool；第 3 次又多了 assistant + 2 条 tool（并行调用）。说明两件事：
+**一次完整会话**：`initialize`（双方协商协议版本、声明能力 capabilities）→ 客户端发 `notifications/initialized` → `tools/list` 拿到工具名、描述和参数 `inputSchema` → `tools/call` 带 `name` 和 `arguments` 调用，结果放在 `result.content` 数组里。
 
-- 大模型 API 是**无状态**的，历史每轮全量重发，像前端每次请求都带上完整的 Redux state。
-- 总 token 消耗随步数近似**平方增长**：第 n 步要发前面所有内容。这就是为什么后面要做预算和裁剪，也是为什么 Prompt 缓存（第 11 周学过）对 Agent 特别省钱：前缀不变的部分可以命中缓存。
+**错误分两层**（面试加分点）：方法不存在、参数不对是**协议错误**，走 JSON-RPC 的 error（-32601、-32602）；工具执行失败（城市不存在、接口超时）是**业务结果**，正常返回 result，用 `isError: true` 标记，这样模型能看到错误并自己纠正。
 
-**4. 并行工具调用怎么执行**：模型一轮返回多个调用，说明它认为这些调用互不依赖。今天的代码顺序执行；工程上可以用 `asyncio.gather` 并发执行，但回填顺序要和 tool_calls 的顺序保持一致，方便日志和回放。**有副作用的写操作**不要并发，避免互相影响。
+**工具名不存在算哪类**：也返回 -32602。方法 `tools/call` 本身是存在的（不存在才是 -32601），错的是参数 `params.name`，MCP 规范的示例也是这样返回。**-32700** 是 Parse error：收到的内容根本不是合法 JSON，连是哪个方法都解析不出来。
 
-**5. 真实 SDK 的写法（参考，YokeAgent 的模型网关已经封装过一层）**
+**传输层**：本地用 **stdio**（Host 启动 Server 子进程，每行一条 JSON）；远程用 **Streamable HTTP**（2025-03-26 版起替代旧的 HTTP + SSE 方案）。
 
-```
-resp = client.chat.completions.create(model=MODEL, messages=messages, tools=SCHEMAS)
-msg = resp.choices[0].message
-messages.append(msg.model_dump(exclude_none=True))     # SDK 返回的是对象，存之前转 dict
-if resp.choices[0].finish_reason == "length":           # 被截断：tool_calls 可能不完整，不能执行
-    ...
-```
+**和 Function Calling 的关系**：Function Calling 是"模型 ↔ 你的应用"之间表达"我要调工具"的格式；MCP 是"你的应用 ↔ 工具提供方"之间发现和调用工具的协议。Host 把 tools/list 拿到的工具转成 Function Calling 的 tools 参数发给模型，模型返回 tool_calls，Host 再转成 tools/call 发给 Server。两者配合，不是替代。
 
-**6. 今天故意没做的事**：循环是 `while True`，没有步数上限、预算和超时，模型不停就永远不停；工具名不存在会 KeyError 崩掉。这些是明天和后天的内容。
+**版本说明**：本课按 2025-06-18 版规范的生命周期演示。MCP 还在快速迭代，后续版本对握手流程和元数据字段有调整，具体字段、错误码**以 modelcontextprotocol.io 官方规范为准**。示例里的 -32002"未初始化"是自定义错误码，仅作示意。
 
-**在 YokeAgent 里**：这段循环就是 `AgentRunner.run()` 的核心。模型调用走第 11 周的模型网关，工具从第 18 周的 Tool Registry 里取，每轮的 assistant 和 tool 消息会写进 steps 表，前端靠 tool_call_id 把"调用"和"结果"画在同一张卡片上。
-
-**面试这样答：**Agent 主循环是：带着 messages 和 tools 调模型，把 assistant 消息追加进历史；如果有 tool_calls，就逐个解析 arguments、执行工具，用 tool_call_id 把结果作为 tool 消息回填，再调模型；没有 tool_calls 就返回最终回答。要注意 assistant 消息必须先于 tool 消息、每个调用 id 都要有结果、内容是字符串。因为 API 无状态，历史每轮全量重发，token 随步数近似平方增长，所以生产环境一定要加步数、预算、超时和上下文裁剪。
+**面试这样答：**MCP 是把 AI 应用接入工具和数据标准化的开放协议，分 Host、Client、Server 三个角色，Server 提供 tools、resources、prompts 三类能力。消息用 JSON-RPC 2.0，先 initialize 协商版本和能力，再 tools/list 发现工具、tools/call 调用；协议错误走 JSON-RPC error，工具执行失败用 isError 返回给模型。传输有 stdio 和 Streamable HTTP。它和 Function Calling 是配合关系：Function Calling 管模型怎么表达调用，MCP 管应用怎么发现和调用外部工具。
 
 ## 代码：一行一行敲
 
@@ -82,8 +65,8 @@ if resp.choices[0].finish_reason == "length":           # 被截断：tool_calls
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day115_agent_loop.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.mjs` | 完整参考代码，运行输出就是课程真实输出 |
+| `mcp.mjs` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -94,198 +77,208 @@ node study-days/day.js 115 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day115_agent_loop.py
+node mcp.mjs
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 5 | `def tc()` |
-| 8 | `class FakeLLM` |
-| 10 | `def __init__()` |
-| 12 | `def chat()` |
-| 18 | `def get_order()` |
-| 20 | `def track()` |
-| 25 | `def run()` |
+| 3 | `const tools` |
+| 13 | `function handle` |
+| 44 | `function send` |
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 5 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～10 行
 
-```python
-# 手写 Agent Loop（上）：最小循环 = 调模型 → 有 tool_calls 就执行 → 结果回填 → 再调模型
-import json
-from typing import Callable
+```javascript
+// 纯 Node 模拟 MCP：客户端和服务端之间传的都是 JSON-RPC 2.0 消息
+// 字段以 MCP 官方规范（modelcontextprotocol.io）为准，这里按 2025-06-18 版的生命周期演示
+const tools = {
+  get_weather: {
+    description: '查询城市气温',
+    inputSchema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+    run: ({ city }) => ({ 深圳: '28°C', 北京: '12°C' })[city],
+  },
+}
+let initialized = false
 ```
 
-#### 第 2 段 · 原文件第 5～6 行
+#### 第 2 段 · 原文件第 12～27 行
 
-```python
-def tc(i: int, name: str, **args) -> dict:
-    return {"id": f"call_{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+```javascript
+// 服务端：按 method 分发；没有 id 的是通知（notification），不回复
+function handle(msg) {
+  const ok = result => ({ jsonrpc: '2.0', id: msg.id, result })
+  const err = (code, message) => ({ jsonrpc: '2.0', id: msg.id, error: { code, message } })
+  switch (msg.method) {
+    case 'initialize':
+      return ok({
+        protocolVersion: '2025-06-18', // 版本协商：服务端回一个自己支持的版本
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: 'weather-server', version: '1.0.0' },
+      })
+    case 'notifications/initialized':
+      initialized = true
+      return null
+    case 'tools/list':
+      return ok({ tools: Object.entries(tools).map(([name, t]) => ({ name, description: t.description, inputSchema: t.inputSchema })) })
 ```
 
-#### 第 3 段 · 原文件第 8～15 行
+#### 第 3 段 · 原文件第 28～40 行
 
-```python
-class FakeLLM:
-    """脚本化假模型：第 n 次调用返回 script[n]，并记录每次收到了几条消息"""
-    def __init__(self, script: list[dict]):
-        self.script, self.seen = script, []
-    def chat(self, messages: list[dict], tools: list[dict]) -> dict:
-        self.seen.append(len(messages))
-        r = self.script[len(self.seen) - 1]
-        return {"role": "assistant", "content": r.get("content"), "tool_calls": r.get("tool_calls", [])}
+```javascript
+    case 'tools/call': {
+      if (!initialized) return err(-32002, '还没完成初始化') // 示意：-32000～-32099 是实现自定义的错误码段
+      const t = tools[msg.params.name]
+      if (!t) return err(-32602, `未知工具: ${msg.params.name}`) // 协议层错误
+      const text = t.run(msg.params.arguments ?? {})
+      // 工具执行失败不算协议错误：正常返回 result，用 isError 告诉模型
+      if (!text) return ok({ content: [{ type: 'text', text: '没有这个城市的数据' }], isError: true })
+      return ok({ content: [{ type: 'text', text }], isError: false })
+    }
+    default:
+      return err(-32601, `Method not found: ${msg.method}`)
+  }
+}
 ```
 
-#### 第 4 段 · 原文件第 17～23 行
+#### 第 4 段 · 原文件第 42～49 行
 
-```python
-# 工具实现 + 给模型看的说明书（JSON Schema），明天开始自动生成
-def get_order(order_id: str) -> dict:
-    return {"order_id": order_id, "status": "已发货", "carrier": "顺丰"}
-def track(carrier: str, order_id: str) -> dict:
-    return {"location": "武汉转运中心", "eta": "明天"}
-TOOLS: dict[str, Callable] = {"get_order": get_order, "track": track}
-SCHEMAS = [{"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in TOOLS]
+```javascript
+// 客户端：按顺序发消息，打印往返的 JSON（真实传输是 stdio 每行一条，或 Streamable HTTP）
+let id = 0
+function send(method, params, notify = false) {
+  const msg = notify ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', id: ++id, method, params }
+  console.log('→', JSON.stringify(msg))
+  const res = handle(msg)
+  console.log('←', res ? JSON.stringify(res) : '(通知，无响应)')
+}
 ```
 
-#### 第 5 段 · 原文件第 25～36 行
+#### 第 5 段 · 原文件第 51～57 行
 
-```python
-def run(llm: FakeLLM, user: str) -> list[dict]:
-    messages = [{"role": "system", "content": "你是电商客服 Agent"}, {"role": "user", "content": user}]
-    while True:  # 今天先不设上限，明天补上步数、预算和超时
-        reply = llm.chat(messages, SCHEMAS)
-        messages.append(reply)  # 先追加 assistant 消息，再追加对应的 tool 消息，顺序不能反
-        if not reply["tool_calls"]:
-            return messages
-        for call in reply["tool_calls"]:  # 一轮可能有多个调用（并行工具调用）
-            fn = TOOLS[call["function"]["name"]]
-            result = fn(**json.loads(call["function"]["arguments"]))
-            messages.append({"role": "tool", "tool_call_id": call["id"],  # 用 id 对上是哪一次调用
-                             "content": json.dumps(result, ensure_ascii=False)})
-```
-
-#### 第 6 段 · 原文件第 38～48 行
-
-```python
-llm = FakeLLM([
-    {"tool_calls": [tc(1, "get_order", order_id="A1001")]},
-    {"tool_calls": [tc(2, "track", carrier="顺丰", order_id="A1001"), tc(3, "get_order", order_id="A1002")]},
-    {"content": "A1001 已到武汉转运中心，预计明天送达；A1002 也已发货。"},
-])
-history = run(llm, "我的 A1001 和 A1002 到哪了？")
-for m in history:
-    calls = [f'{c["function"]["name"]}#{c["id"]}' for c in m.get("tool_calls") or []]
-    body = m.get("content") if not calls else "调用 " + ", ".join(calls)
-    print(f'{m["role"]:9} {m.get("tool_call_id", ""):7} {body}')
-print("模型调用次数:", len(llm.seen), "| 每次输入的消息条数:", llm.seen)
+```javascript
+send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'demo-client', version: '0.1' } })
+send('notifications/initialized', undefined, true)
+send('tools/list', {})
+send('tools/call', { name: 'get_weather', arguments: { city: '深圳' } })
+send('tools/call', { name: 'get_weather', arguments: { city: '火星' } })
+send('tools/call', { name: 'delete_db', arguments: {} })
+send('resources/foo', {})
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-system            你是电商客服 Agent
-user              我的 A1001 和 A1002 到哪了？
-assistant         调用 get_order#call_1
-tool      call_1  {"order_id": "A1001", "status": "已发货", "carrier": "顺丰"}
-assistant         调用 track#call_2, get_order#call_3
-tool      call_2  {"location": "武汉转运中心", "eta": "明天"}
-tool      call_3  {"order_id": "A1002", "status": "已发货", "carrier": "顺丰"}
-assistant         A1001 已到武汉转运中心，预计明天送达；A1002 也已发货。
-模型调用次数: 3 | 每次输入的消息条数: [2, 4, 7]
+→ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo-client","version":"0.1"}}}
+← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"weather-server","version":"1.0.0"}}}
+→ {"jsonrpc":"2.0","method":"notifications/initialized"}
+← (通知，无响应)
+→ {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+← {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_weather","description":"查询城市气温","inputSchema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}}
+→ {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_weather","arguments":{"city":"深圳"}}}
+← {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"28°C"}],"isError":false}}
+→ {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_weather","arguments":{"city":"火星"}}}
+← {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"没有这个城市的数据"}],"isError":true}}
+→ {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"delete_db","arguments":{}}}
+← {"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"未知工具: delete_db"}}
+→ {"jsonrpc":"2.0","id":6,"method":"resources/foo","params":{}}
+← {"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Method not found: resources/foo"}}
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-print(llm.seen)
-```
+发送 notifications/initialized 后，为什么打印"(通知，无响应)"？
 
-- A. [2, 3, 4]
-- B. [2, 4, 7]
-- C. [2, 4, 6]
+- A. 服务端出错了
+- B. 它没有 id，是通知，JSON-RPC 规定通知不回复
+- C. 网络丢包了
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 2 次调用前多了 assistant + 1 条 tool；第 3 次前又多了 assistant + 2 条 tool（并行调用），所以是 2、4、7。
+**正确答案：B**。没有 id 的消息是 notification，接收方不回复。
 
 </details>
 
 ### 2. 先作答
 
-assistant 消息里有 2 个 tool_calls，其中一个工具执行抛异常了，正确做法？
+tools/call 查"火星"天气，服务端返回什么？
 
-- A. 只回填成功的那条 tool 消息
-- B. 两条都回填，失败的那条 content 写错误信息
-- C. 整个 run 直接报错退出
+- A. JSON-RPC error，code -32602
+- B. result 里 isError: true，content 写明原因
+- C. 直接断开连接
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。每个 tool_call id 都必须有对应的 tool 消息，否则真实 API 会报 400；错误信息本身也是模型修正的依据。
+**正确答案：B**。工具执行失败属于业务结果，用 isError 告诉模型，而不是协议错误。
 
 </details>
 
 ### 3. 先作答
 
-call["function"]["arguments"] 的类型是？
+MCP 和 Function Calling 的关系？
 
-- A. dict
-- B. str（JSON 字符串）
-- C. list
+- A. MCP 取代了 Function Calling
+- B. Function Calling 管模型怎么表达调用，MCP 管应用怎么发现和调用外部工具，两者配合
+- C. 两者是同一个东西的不同名字
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。arguments 是模型生成的 JSON 字符串，要 json.loads，而且可能不合法，要做容错。
+**正确答案：B**。Host 把 MCP 工具转成 Function Calling 的 tools 给模型，再把 tool_calls 转成 tools/call。
 
 </details>
 
 ### 4. 先作答
 
-为什么 Agent 跑 10 步的 token 消耗远大于"单步消耗 × 10"？
+调用不存在的方法 resources/foo，返回的错误码是？
 
-- A. 模型每步都变慢
-- B. API 无状态，每步都要重发前面全部历史
-- C. 工具结果会被重复执行
+- A. -32601
+- B. -32700
+- C. 404
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 n 步要发前 n-1 步的所有消息，总量近似平方增长，所以要做预算和裁剪。
+**正确答案：A**。JSON-RPC 规定 -32601 是 Method not found；-32700 是 JSON 解析错误。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 最小 Agent Loop 怎么写？</summary>
+<details><summary>1. MCP 解决什么问题？</summary>
 
-调模型 → 追加 assistant 消息 → 有 tool_calls 就执行并按 tool_call_id 回填 tool 消息 → 再调模型；没有 tool_calls 时返回回答。
+把 AI 应用接入工具和数据标准化：工具写一次 MCP Server，所有支持 MCP 的客户端都能用。
 
 </details>
 
-<details><summary>2. 回填工具结果有哪几条硬规则？</summary>
+<details><summary>2. MCP Server 提供哪三类能力？</summary>
 
-assistant 消息在前；每个 tool_call id 都有一条 tool 消息（失败也要回）；content 是字符串；arguments 要解析且可能不合法。
+tools（模型调用，可有副作用）、resources（只读数据）、prompts（提示词模板）。
+
+</details>
+
+<details><summary>3. 协议错误和工具错误怎么区分？</summary>
+
+方法不存在、参数非法走 JSON-RPC error；工具执行失败正常返回 result，isError 为 true，让模型能看到并纠正。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 把工具改成 `async def`，同一轮的多个 tool_calls 用 `asyncio.gather` 并发执行，回填顺序保持和 tool_calls 一致；② 给每条 tool 消息额外记一个 `step` 序号，最后打印成一张"第几步 / 调了什么 / 结果"的表；③ 回答：如果 track 依赖 get_order 的结果，模型还会把它们放在同一轮吗？交付：代码、输出和一句话回答。
+在 `mcp.mjs` 里：① 加一个工具 `add`，inputSchema 要求两个 number 参数 a、b；② 在 tools/call 里校验必填参数，缺参数时返回 -32602；③ 加一个 `ping` 方法，返回空对象 result `{}`（规范里用来探活）。交付：代码 + 每种情况的往返 JSON。完成后去 modelcontextprotocol.io 对照一下 tools/call 的结果字段。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天不用框架手写了一个最小 Agent Loop（粘贴代码）。请你扮演面试官做一道"手撕 Agent 主循环"：先让我口述主循环的每一步，再追问消息顺序、tool_call_id、并行调用、token 增长这 4 个点。我说错时只告诉我哪里错、为什么，不要直接给出正确代码。
+我今天学了 MCP 协议。请你扮演面试官，依次考我：MCP 的三个角色、三类能力、JSON-RPC 三种消息、initialize 握手做了什么、和 Function Calling 的关系、stdio 和 Streamable HTTP 怎么选。一次只问一个，我答完你指出不准确的地方再追问，不要直接给标准答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 115 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

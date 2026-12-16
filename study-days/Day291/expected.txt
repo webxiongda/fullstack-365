@@ -1,7 +1,10 @@
-Q1 5 个 run 逐条查明细: 6 条 SQL；改成 JOIN: 1 条
-Q2 WHERE tenant_id=? AND status=? -> SEARCH runs USING COVERING INDEX idx_runs (tenant_id=? AND status=?)
-   WHERE status=?（跳过最左列）  -> SCAN runs
-   WHERE tenant_id=? ORDER BY created_at -> SEARCH runs USING COVERING INDEX idx_runs (tenant_id=?) | USE TEMP B-TREE FOR ORDER BY
-Q3 先删缓存再写库: 库=v2 缓存=v1 <- 旧值被回填，长期不一致
-   先写库再删缓存: 库=v2 缓存=v2 <- 这种交错下一致
-   先写库再删缓存: 库=v2 缓存=v1 <- 读比"写库+删缓存"还慢才会出现，概率低，靠延迟双删或 TTL 兜底
+完整历史 7 条，约 148 Token
+预算 100 Token → 发送 4 条，约 94 Token：
+  [system] 你是系统设计面试教练，回答先给结论再给细节。
+  [system] 前情摘要：用户在准备系统设计面试，已讨论短链和 Feed
+  [user] IM 消息怎么保证不丢不重？
+  [assistant] 客户端 msgId 去重，服务端会话内 seq 递增，缺口按 seq 补拉。
+路由① free  "你好" → cheap-model（便宜模型，示意价 ¥0.001 / 千 Token）
+路由② pro   "设计一个秒杀系统" → strong-model（强模型，示意价 ¥0.02 / 千 Token）
+路由③ free  "写段代码" → mid-model（免费用户的难题，降一档）
+路由④ pro   上传长文档 → long-ctx-model（长上下文）

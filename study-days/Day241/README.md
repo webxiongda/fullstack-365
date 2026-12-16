@@ -1,20 +1,21 @@
-# Day 241 · 文件编辑：diff / patch 策略
+# Day 241 · 子图与模块化
 
-> 第 35 周 · Coding Agent 原理 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-08-11（周三） ｜ 类型：课程日
+> 第 35 周 · LangGraph 生产化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-18（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能比较整文件重写、search/replace、unified diff 三种编辑策略，用 difflib 生成补丁，并写出一个会找偏移、遇到冲突就报出行号的 apply 函数
+**今天学完你要能做到**：能把检索、审查等流程做成子图挂进父图，分清"共享 key 直接挂"和"状态不同在函数里转换"两种方式，并避开 reducer 重复合并的坑
 
-**为什么值得学**："Agent 改文件"最容易出事：改错位置、覆盖别人的改动、补丁打不上。M35 的验收标准就有"patch 失败时能给出冲突位置"
+**为什么值得学**：图一大就需要拆模块和分工，子图是 LangGraph 的"组件化"；后面多 Agent（第 24 周）每个 Agent 就是一个子图
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. Agent 改文件的三种策略怎么选？
-2. 补丁打不上时怎么处理？
+1. LangGraph 子图有哪两种接法？
+2. 子图和 reducer 有什么坑？
+3. 子图里的持久化和中断怎么处理？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,60 +23,63 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| unified diff | git diff 输出的那种格式：`---` / `+++` 文件头、`@@ -3,5 +3,5 @@` 块头、空格开头是上下文、`-` 删除、`+` 新增 |
-| hunk | diff 里的一个改动块，从一个 `@@` 到下一个 `@@` |
-| 上下文行 context | 改动前后没变的几行，用来确认"改的确实是这里" |
-| 偏移 offset | 文件在别处多了或少了几行，导致 hunk 的位置和记录的行号对不上，但内容仍然能匹配 |
-| 冲突 conflict | 上下文或要删除的行和文件当前内容对不上，补丁不能安全地打上 |
+| 子图 subgraph | 一张编译好的图，被当成另一张图的一个节点来用 |
+| 共享 key | 父图和子图的 State 有同名字段，子图可以直接读写，不用转换 |
+| 状态转换 | 子图 State 和父图完全不同时，在父图节点函数里手动"父 → 子"传参、"子 → 父"取结果 |
+| 命名空间 ns | 流式事件里标明这个事件来自哪一层子图，形如 `("retrieve:任务id",)` |
+| Command.PARENT | 子图节点里返回 `Command(graph=Command.PARENT, goto=...)`，直接跳到父图的某个节点 |
+| input / output schema | `StateGraph(State, input_schema=..., output_schema=...)`，限定一张图对外收什么、吐什么 |
 
-**结论**：Agent 改文件有三种方式，**越小越好、越可校验越好**。小改动优先 search/replace（旧片段唯一匹配才替换），跨多处的改动用 unified diff（带上下文校验），新文件或几乎全改才整文件写。无论哪种，**打不上就报清楚冲突在哪，绝不硬改**，然后让模型重新读文件再生成。
+**结论**：子图就是"图里套图"。和父图**共享字段**时，把编译好的子图直接 `add_node("retrieve", retrieve_graph)`；**字段不同**时，写一个普通节点函数，在里面 `sub.invoke(转换后的输入)` 再把结果映射回父状态。前者省事，后者边界清楚。以 langgraph==1.3.2 为准。
 
-**1. 三种编辑策略对比**
+**1. 两种挂法对比**
 
-| 策略 | 模型输出 | 优点 | 风险 |
-| --- | --- | --- | --- |
-| 整文件重写 | 文件完整新内容 | 格式最简单，不会"打不上" | 大文件 token 贵、慢；模型可能悄悄丢掉没看到的代码；会覆盖并发改动 |
-| search/replace | 旧片段 + 新片段 | 小、准，匹配不唯一就拒绝 | 模型抄旧片段时空格、缩进不一致就匹配不上 |
-| unified diff | 标准 diff | 一次改多处；能用 git apply 校验；人能直接审查 | 模型写的行号常常不准，需要按上下文找位置 |
+|  | 直接挂编译好的子图 | 节点函数里调用子图 |
+| --- | --- | --- |
+| 写法 | `pg.add_node("retrieve", retrieve_graph)` | `def review(s): out = review_graph.invoke({...}); return {...}` |
+| 状态要求 | 子图 State 和父图至少有公共 key | 完全不要求，自己转换 |
+| 流式里能看到子图节点吗 | 能（`subgraphs=True`） | 能，同样会冒泡上来 |
+| 适合 | 团队内部拆分、同一份状态的流程 | 复用别人写的图、隔离内部细节 |
 
-开源工具的选择也是这几种（以各项目当前文档为准）：Aider 支持 search/replace 块、整文件、udiff 多种格式并按模型选择；Claude Code 的 Edit 工具是精确字符串替换，要求唯一；Codex CLI 用自定义的 apply_patch 补丁格式。
+今天代码的输出里，检索子图的 rewrite、search 和审查子图的 lint 都出现在流里，前缀是 `子图 retrieve` / `子图 review`，说明两种挂法的内部事件都能被父图看到。
 
-**2. 用 difflib 生成补丁**
+**2. 坑：共享的 reducer 字段会被重复合并**
 
-```
-difflib.unified_diff(old_lines, new_lines, "a/retry.py", "b/retry.py", n=2, lineterm="")
-```
-
-`n=2` 表示每个 hunk 前后各带 2 行上下文（git 默认 3 行）。今天的输出里块头是 `@@ -3,5 +3,5 @@`：旧文件从第 3 行开始共 5 行，新文件也是第 3 行开始 5 行。`lineterm=""` 是因为我们的行没有换行符。
-
-**3. apply 的三步**
-
-- **拆 hunk**：每个 hunk 得到起始行、旧块（上下文 + 删除行）、新块（上下文 + 新增行）。
-- **找位置**：先在记录的行号找旧块；对不上就在前后 `fuzz=3` 行里找，离原位置近的优先。前面的 hunk 改变了行数，要用 `shift` 修正后面 hunk 的位置。今天"文件顶部多了 2 行"的情况就是靠偏移找到的。
-- **找不到就报冲突**：指出第几行期望什么、实际是什么。今天的输出是 `冲突 @ 第 6 行：期望 ' pass'，实际 ' log()'`，模型看到这个就知道"有人改过这里，先重新读"。
-
-**4. 真实项目用 git apply**：自己写 apply 是为了理解原理，生产直接用 git：
+`docs` 在父子图里都是 `Annotated[list, operator.add]`。子图跑完会把**它的完整 docs** 作为更新交回父图，父图再用 add 合并一次。输入里 docs 是空列表时看不出问题；如果父图里已经有 `["old"]`，实际跑出来是：
 
 ```
-git apply --check patch.diff        # 只检查不修改，失败时输出 error: patch failed: calc.py:1
-git apply patch.diff                # 真正应用
-git apply --3way patch.diff         # 打不上时尝试三方合并，留下冲突标记
+['old', 'old', 'doc:q#1', 'doc:q#2']    ← old 被加了两次（1.3.2 实测）
 ```
 
-第 244 天 M35 的 `apply_patch` 就是先 `--check` 再应用，从 stderr 里解析出 `文件:行号` 回给模型。
+解决办法：① 子图用自己的字段名（比如 `new_docs`），父图节点再合并；② 给子图设 `output_schema`，只往外吐需要的字段；③ 改成第二种挂法，在函数里只返回增量。
 
-**5. 让编辑更稳的细节**
+**3. 持久化和中断**
 
-- **改前先读**：工具层记录"这个文件最后一次被 Agent 读取时的内容哈希"，edit 时如果文件已变（别的步骤或人改过），直接拒绝并要求重读。这能防止"基于过期内容改文件"。
-- **改后立刻校验**：Python 文件改完跑一次 `py_compile` 或 ruff，语法错了马上回滚这次 edit，而不是等到跑测试。
-- **空白字符**：模型最常见的匹配失败是缩进和行尾空格。可以先精确匹配，失败后再尝试"忽略行尾空白"的宽松匹配，但宽松匹配命中多处时仍然拒绝。
-- **每次编辑都留 diff**：所有改动都能列出来审查，也能整体撤回（第 243 天的 worktree）。
+- checkpointer 只需要传给**父图**的 compile，子图自动沿用，子图内部的每一步也会被记下来。
+- 子图里也能调 `interrupt()`，暂停会冒泡到最外层，恢复时同样用父图的 thread_id 和 `Command(resume=...)`。
+- 查看子图内部状态：`app.get_state(cfg, subgraphs=True)`，在 `tasks` 里能拿到子图的快照。
 
-**前端类比**：search/replace 就像你在 VS Code 里"查找替换"时要求只有 1 个匹配；unified diff 就是 GitHub PR 里看到的那个视图；fuzz 找偏移有点像 `git rebase` 时 git 自动把你的改动挪到新位置。
+**4. 子图跳回父图**
 
-**在 YokeAgent 里**：YokeDev 默认给模型 `edit`（search/replace）和 `apply_patch` 两个编辑工具，新文件用 `write_file`。每次编辑记一个 Step，带改动前后的 diff，前端 Run 详情页直接渲染成 diff 视图（第 32 周的时间线组件）。
+```
+def router(state) -> Command:
+    # 子图里的节点：决定把任务交给父图的 coder 节点（多 Agent handoff 的基础）
+    return Command(graph=Command.PARENT, goto="coder", update={"handoff": "需要写代码"})
+```
 
-**面试这样答：**Agent 改文件我用三种策略：小改动用 search/replace，旧片段必须唯一匹配；跨多处的改动用 unified diff，先 git apply --check 校验；新文件才整文件写，因为整文件重写贵，还可能丢掉模型没看到的代码。补丁先在原行号找，找不到就在附近按上下文找偏移，还对不上就报冲突的文件和行号，绝不硬改，让模型重新读文件再生成。另外我会记录文件最后被读取时的哈希，内容变了就拒绝编辑，改完立刻做语法检查。
+这就是第 24 周 Handoff 的底层机制，先有个印象。
+
+**5. 什么时候该拆子图**
+
+- 一张图超过 10 个节点，或者有一段流程会在多个地方复用（检索、审查、总结）。
+- 不同的人负责不同的部分，各自写单测：子图可以单独 `invoke`，不用拉起整张图。
+- 不要为了拆而拆：只有 3 个节点的流程拆成子图，只会多一层状态映射和调试成本。
+
+**前端类比**：共享 key 直接挂像子组件直接用父组件的 Context；节点函数里调用像通过 props 传进去、通过回调拿结果，边界更清楚。ns 命名空间像 React DevTools 里的组件路径。
+
+**在 YokeAgent 里**：检索（改写 + 多路召回 + rerank）做成 retrieve 子图，被问答 Agent 和研发 Agent 共用；审查子图负责检查引用来源和敏感词；第 24 周的多 Agent 里，每个 Agent 都是一个子图。
+
+**面试这样答：**LangGraph 的子图就是把编译好的图当成节点。父子图有共享字段时直接 add_node 挂上去，子图能直接读写这些字段；状态不同时在节点函数里调用子图，自己做输入输出转换，边界更清楚。checkpointer 只给父图配，子图自动沿用，子图里的 interrupt 也会冒泡到外层。我踩过一个坑：共享的列表字段带了 add reducer，子图会把完整列表交回父图再合并一次，导致重复，所以子图要么用独立字段、要么限定 output_schema。
 
 ## 代码：一行一行敲
 
@@ -85,7 +89,7 @@ git apply --3way patch.diff         # 打不上时尝试三方合并，留下冲
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day241_patch.py` | **你的练习文件**，从空行开始自己敲 |
+| `day143_subgraph.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -96,204 +100,251 @@ node study-days/day.js 241 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day241_patch.py
+uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langgraph-checkpoint-sqlite==3.2.0 python day143_subgraph.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 15 | `def apply_patch()` |
+| 8 | `class Parent` |
+| 15 | `def rewrite()` |
+| 19 | `def search()` |
+| 32 | `class Review` |
+| 37 | `def lint()` |
+| 48 | `def answer()` |
+| 52 | `def review()` |
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 14 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 用 difflib 生成 unified diff，再手写一个 apply：上下文对不上就报冲突位置，行号偏移时自动找附近位置
-import difflib
-import re
+# 子图：检索子图共享父图的 key，直接当节点挂上去；审查子图状态不同，在节点函数里做输入输出转换
+import operator
+from typing import Annotated, TypedDict
 ```
 
-#### 第 2 段 · 原文件第 5～9 行
+#### 第 2 段 · 原文件第 5 行
 
 ```python
-OLD = ["def retry(fn, times=3):", "    for i in range(times):", "        try:",
-       "            return fn()", "        except Exception:", "            pass", "    return None"]
-NEW = ["def retry(fn, times=3):", "    for i in range(times):", "        try:",
-       "            return fn()", "        except TimeoutError as e:", "            last = e",
-       "    raise last"]
+from langgraph.graph import END, START, StateGraph
 ```
 
-#### 第 3 段 · 原文件第 11～12 行
+#### 第 3 段 · 原文件第 8～11 行
 
 ```python
-patch = list(difflib.unified_diff(OLD, NEW, "a/retry.py", "b/retry.py", n=2, lineterm=""))
-print("\n".join(patch))
+class Parent(TypedDict):
+    question: str
+    docs: Annotated[list[str], operator.add]
+    answer: str
 ```
 
-#### 第 4 段 · 原文件第 15～30 行
+#### 第 4 段 · 原文件第 14～16 行
 
 ```python
-def apply_patch(lines: list[str], patch: list[str], fuzz: int = 3) -> list[str]:
-    out, i, hunks = list(lines), 0, []
-    while i < len(patch):                           # 1. 把补丁拆成 hunk：(起始行, 旧块, 新块)
-        m = re.match(r"@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@", patch[i])
-        i += 1
-        if not m:
-            continue
-        old, new = [], []
-        while i < len(patch) and not patch[i].startswith("@@"):
-            tag, text = patch[i][0], patch[i][1:]
-            if tag in " -":
-                old.append(text)
-            if tag in " +":
-                new.append(text)
-            i += 1
-        hunks.append((int(m.group(1)) - 1, old, new))
+# ---- 子图 1：检索（和父图共享 question / docs）----
+def rewrite(s: Parent) -> dict:
+    return {"question": s["question"].replace("咋", "如何")}  # 假模型：查询改写
 ```
 
-#### 第 5 段 · 原文件第 31～43 行
+#### 第 5 段 · 原文件第 19～20 行
 
 ```python
-    shift = 0
-    for start, old, new in hunks:                   # 2. 逐个 hunk 找位置：先原位，再前后 fuzz 行
-        want = start + shift
-        for pos in sorted(range(want - fuzz, want + fuzz + 1), key=lambda p: (abs(p - want), p)):
-            if 0 <= pos and out[pos:pos + len(old)] == old:
-                out[pos:pos + len(old)] = new
-                shift += len(new) - len(old)
-                break
-        else:                                       # 3. 找不到：报冲突，给出期望和实际，不要硬改
-            got = out[want:want + len(old)]
-            bad = next(k for k in range(len(old)) if k >= len(got) or got[k] != old[k])
-            raise ValueError(f"冲突 @ 第 {want + bad + 1} 行：期望 {old[bad]!r}，实际 {got[bad] if bad < len(got) else 'EOF'!r}")
-    return out
+def search(s: Parent) -> dict:
+    return {"docs": [f"doc:{s['question']}#1", f"doc:{s['question']}#2"]}
 ```
 
-#### 第 6 段 · 原文件第 46～56 行
+#### 第 6 段 · 原文件第 23～28 行
 
 ```python
-print("--- 原样应用 ---")
-print(apply_patch(OLD, patch) == NEW)
-print("--- 文件顶部多了 2 行（行号偏移）---")
-shifted = ["import time", ""] + OLD
-print(apply_patch(shifted, patch)[2:] == NEW)
-print("--- 别人先改了同一段（冲突）---")
-edited = OLD[:4] + ["        except Exception:", "            log()"] + OLD[6:]
-try:
-    apply_patch(edited, patch)
-except ValueError as e:
-    print(e)
+rg = StateGraph(Parent)
+rg.add_node("rewrite", rewrite)
+rg.add_node("search", search)
+rg.add_edge(START, "rewrite")
+rg.add_edge("rewrite", "search")
+retrieve_graph = rg.compile()
+```
+
+#### 第 7 段 · 原文件第 31～34 行
+
+```python
+# ---- 子图 2：审查（自己的状态，和父图没有公共 key）----
+class Review(TypedDict):
+    draft: str
+    issues: list[str]
+```
+
+#### 第 8 段 · 原文件第 37～38 行
+
+```python
+def lint(s: Review) -> dict:
+    return {"issues": [] if "来源" in s["draft"] else ["缺少引用来源"]}
+```
+
+#### 第 9 段 · 原文件第 41～44 行
+
+```python
+vg = StateGraph(Review)
+vg.add_node("lint", lint)
+vg.add_edge(START, "lint")
+review_graph = vg.compile()
+```
+
+#### 第 10 段 · 原文件第 47～49 行
+
+```python
+# ---- 父图 ----
+def answer(s: Parent) -> dict:
+    return {"answer": f"{s['question']}：见 {len(s['docs'])} 篇文档"}
+```
+
+#### 第 11 段 · 原文件第 52～55 行
+
+```python
+def review(s: Parent) -> dict:
+    out = review_graph.invoke({"draft": s["answer"], "issues": []})  # 父状态 → 子状态
+    fixed = s["answer"] + "（来源：" + "、".join(s["docs"]) + "）" if out["issues"] else s["answer"]
+    return {"answer": fixed}  # 子状态 → 父状态
+```
+
+#### 第 12 段 · 原文件第 58～66 行
+
+```python
+pg = StateGraph(Parent)
+pg.add_node("retrieve", retrieve_graph)  # 编译好的子图直接当节点
+pg.add_node("answer", answer)
+pg.add_node("review", review)
+pg.add_edge(START, "retrieve")
+pg.add_edge("retrieve", "answer")
+pg.add_edge("answer", "review")
+pg.add_edge("review", END)
+app = pg.compile()
+```
+
+#### 第 13 段 · 原文件第 68～70 行
+
+```python
+for ns, update in app.stream({"question": "咋做断点续跑", "docs": [], "answer": ""}, stream_mode="updates", subgraphs=True):
+    where = "父图" if not ns else "子图 " + ns[0].split(":")[0]  # ns 里带随机 task id，只取节点名
+    print(where, "|", list(update)[0], "->", list(update.values())[0])
+```
+
+#### 第 14 段 · 原文件第 72～74 行
+
+```python
+final = app.invoke({"question": "咋做断点续跑", "docs": [], "answer": ""})
+print("最终答案:", final["answer"])
+print("父图节点:", sorted(n for n in app.get_graph().nodes if not n.startswith("__")))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
---- a/retry.py
-+++ b/retry.py
-@@ -3,5 +3,5 @@
-         try:
-             return fn()
--        except Exception:
--            pass
--    return None
-+        except TimeoutError as e:
-+            last = e
-+    raise last
---- 原样应用 ---
-True
---- 文件顶部多了 2 行（行号偏移）---
-True
---- 别人先改了同一段（冲突）---
-冲突 @ 第 6 行：期望 '            pass'，实际 '            log()'
+子图 retrieve | rewrite -> {'question': '如何做断点续跑'}
+子图 retrieve | search -> {'docs': ['doc:如何做断点续跑#1', 'doc:如何做断点续跑#2']}
+父图 | retrieve -> {'question': '如何做断点续跑', 'docs': ['doc:如何做断点续跑#1', 'doc:如何做断点续跑#2'], 'answer': ''}
+父图 | answer -> {'answer': '如何做断点续跑：见 2 篇文档'}
+子图 review | lint -> {'issues': ['缺少引用来源']}
+父图 | review -> {'answer': '如何做断点续跑：见 2 篇文档（来源：doc:如何做断点续跑#1、doc:如何做断点续跑#2）'}
+最终答案: 如何做断点续跑：见 2 篇文档（来源：doc:如何做断点续跑#1、doc:如何做断点续跑#2）
+父图节点: ['answer', 'retrieve', 'review']
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，补丁的块头是？
+```python
+# 今天代码，父图 docs 初始为 ["old"]，检索子图追加 2 篇
+app.invoke({"question": "q", "docs": ["old"], "answer": ""})["docs"]
+```
 
-- A. @@ -1,7 +1,7 @@
-- B. @@ -3,5 +3,5 @@
-- C. @@ -5,3 +5,3 @@
+- A. ['old', 'doc:q#1', 'doc:q#2']
+- B. ['old', 'old', 'doc:q#1', 'doc:q#2']
+- C. ['doc:q#1', 'doc:q#2']
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。改动在第 5～7 行，n=2 再往前带 2 行上下文，所以从第 3 行开始共 5 行。
+**正确答案：B**。子图把自己的完整 docs（含 old）交回父图，父图的 operator.add 再合并一次，old 出现两次。
 
 </details>
 
 ### 2. 先作答
 
-# 文件顶部多了 2 行，apply_patch 为什么还能成功？
+父图和子图的 State 没有任何公共字段，应该怎么接入？
 
-- A. difflib 自动更新了行号
-- B. 原位置对不上后，在前后 fuzz=3 行内按上下文找到了偏移 2 行的位置
-- C. 它直接把整个文件替换了
+- A. 直接 add_node 挂编译好的子图
+- B. 在父图节点函数里调用 sub.invoke，自己做输入输出转换
+- C. 子图不能接入，只能合并成一张图
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。旧块内容没变，只是位置往下挪了 2 行，在 fuzz 范围内能找到。
+**正确答案：B**。没有公共 key 时，直接挂上去子图读不到任何输入，要在函数里转换。
 
 </details>
 
 ### 3. 先作答
 
-# 别人先把 pass 改成 log()，再打同一个补丁会怎样？
+给有子图的应用加持久化，checkpointer 要传给谁？
 
-- A. 覆盖成补丁里的新内容
-- B. 报冲突：第 6 行期望 pass 实际 log()
-- C. 静默跳过这个 hunk
+- A. 只传给父图的 compile，子图自动沿用
+- B. 父图和每个子图都要各传一个
+- C. 只传给子图
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。要删除的行和当前文件不一致，补丁不能安全应用，报出行号让模型重新读。
+**正确答案：A**。父图编译时传 checkpointer，子图执行时会沿用父图的，子图内部状态也会被记录。
 
 </details>
 
 ### 4. 先作答
 
-一个 3000 行的文件只改 2 处，最不推荐哪种编辑方式？
+流式输出里子图事件的 ns 形如 ("retrieve:一串id",)，为什么今天代码只取冒号前面？
 
-- A. search/replace
-- B. unified diff
-- C. 整文件重写
+- A. 冒号后面是随机的 task id，打印出来每次都不一样
+- B. 冒号后面是密钥
+- C. 冒号后面是父图名字
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。整文件重写要输出 3000 行，又贵又慢，还可能丢掉模型没注意到的代码。
+**正确答案：A**。task id 每次运行都不同，打印它会让输出不确定，只取节点名即可。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 改文件的三种策略怎么选？</summary>
+<details><summary>1. LangGraph 子图有哪两种接法？</summary>
 
-小改动用 search/replace（唯一匹配才改）；跨多处用 unified diff（git apply --check 校验）；新文件或几乎全改才整文件写。
+有共享字段时把编译好的子图直接 add_node；状态不同时在节点函数里调用 sub.invoke，自己做父 → 子、子 → 父的转换。
 
 </details>
 
-<details><summary>2. 补丁打不上时怎么处理？</summary>
+<details><summary>2. 子图和 reducer 有什么坑？</summary>
 
-先按上下文在附近找偏移；仍对不上就报冲突文件和行号、期望和实际内容，不硬改，让模型重新读文件再生成。
+共享的 add 列表字段，子图会把完整列表交回父图再合并一次，造成重复；用独立字段、output_schema 或只返回增量解决。
+
+</details>
+
+<details><summary>3. 子图里的持久化和中断怎么处理？</summary>
+
+checkpointer 只给父图配，子图自动沿用；子图里的 interrupt 冒泡到外层，用父图的 thread_id 恢复；get_state(subgraphs=True) 看子图内部状态。
 
 </details>
 
 ## 动手任务
 
-给今天的 `apply_patch` 加两个能力：① 支持一个补丁里有多个 hunk（构造一个同时改第 1 行和第 7 行的 NEW，用 n=1 生成补丁验证 shift 生效）；② 写一个 `edit(text, old, new)` 的 search/replace 版本：先精确匹配，0 次时再试"忽略每行行尾空格"的宽松匹配，宽松匹配命中多处仍然拒绝。交付：代码 + 3 组输出（成功、宽松匹配成功、多处匹配被拒）。
+在今天代码基础上：① 复现 docs 重复的问题（初始 docs 传 `["old"]`），再用"子图写 `new_docs`、父图节点合并"的方式修掉，打印修复后的 docs；② 给 review 子图加一个 `fix` 节点和条件边：有 issues 时进 fix 补来源，没有就结束，把补来源的逻辑从父图挪进子图；③ 单独 `invoke` 一次 review 子图，证明它能脱离父图单测。交付：代码 + 输出截图。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Coding Agent 的文件编辑策略：整文件重写、search/replace、unified diff，并手写了带偏移查找和冲突报告的 apply（粘贴代码）。请你扮演面试官追问：三种策略各适合什么情况、模型生成的 diff 行号不准怎么办、Agent 改文件时人也在改同一个文件怎么办、怎么保证改动可以撤回。一次一个问题，等我回答后再追问，不要直接给答案。
+我今天学了 LangGraph 子图：共享 key 直接挂、状态不同在函数里转换，还发现了 reducer 字段重复合并的坑（代码在下面）。请你像架构评审一样问我：YokeAgent 里哪些流程适合拆成子图、哪些不该拆、子图之间怎么约定接口。每次只问一个问题，让我先回答，你再指出考虑不周的地方，不要直接给出设计方案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 241 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

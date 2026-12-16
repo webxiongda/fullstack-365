@@ -1,105 +1,77 @@
-# Day 289 · asyncio 与并发闭卷
+# Day 289 · 文件存储与 CDN
 
-> 第 42 周 · Python 八股二轮 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-28（周二） ｜ 类型：课程日
+> 第 42 周 · 系统设计（下） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-10-05（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：闭卷答清 asyncio 与并发的 10 道高频题（GIL、线程 / 进程 / 协程选型、事件循环、协程与 Task、gather 与 TaskGroup、取消、超时、Semaphore、阻塞调用、contextvars），并能用代码说明 3 个最容易答错的点
+**今天学完你要能做到**：能设计文件上传下载系统，讲清客户端直传对象存储、分片上传、断点续传、秒传和 CDN 加速
 
-**为什么值得学**：Agent 平台的 Worker、并行工具调用、流式输出全是 asyncio；面试官最爱问"gather 里一个失败了会怎样""async 里调了同步库会怎样"，答错就说明没在生产里写过
+**为什么值得学**：知识库要上传几百 MB 的 PDF，"大文件上传怎么做"前后端都会问；CDN 缓存和防盗链是高级前端也必须懂的
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. gather 和 TaskGroup 的区别？
-2. async 函数里调用同步阻塞代码会怎样？
-3. 取消为什么不能吞 CancelledError？
+1. 大文件上传的完整方案？
+2. 秒传的原理？
+3. CDN 缓存怎么设计？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-**今天怎么用**：先闭卷，每题 30 秒录音，再对照；错的写进错题本，标上第 4 周或第 28 周。运行代码前先写下 3 道题的预测。
+| 名词 | 一句话人话解释 |
+| --- | --- |
+| STS 临时凭证 | 云厂商发的短期上传密钥，几分钟后自动失效，可以放心给前端直传 |
+| 魔数 | 文件开头几个固定字节，标明真实类型，比如 PNG 开头是 89 50 4E 47 |
+| MQ | 消息队列：生产者丢消息，消费者异步处理，像一个持久化的任务队列 |
+| Referer 防盗链 | 看请求头 Referer 是哪个网站发起的，不是自家页面就拒绝 |
+| 冷热分层 | 常访问的文件放标准存储，久不访问的自动转低频或归档，省钱 |
 
-**今天代码演示了什么**：Q1 调用协程函数但不 await，函数体根本没执行，只得到一个 coroutine 对象；Q2 async 函数里用 `time.sleep`，三块工作连在一起，心跳插不进来，换成 `await asyncio.sleep(0)` 后交替执行；Q3 gather 里一个任务抛异常，异常传给调用方，但另一个任务**没有被取消**，照样跑完；TaskGroup 会取消其余任务并抛出 ExceptionGroup。
+**结论**：文件**不经过业务服务器**，客户端拿临时凭证**直传对象存储**（OSS / S3）；大文件**切片**上传，服务端记住哪些片传过了实现**断点续传**；整文件哈希相同就**秒传**；下载走 **CDN**。
 
-#### 高频题
+**① 需求澄清**：功能：上传文档（最大 1 GB）、图片；断点续传；同一文件不重复存；下载和在线预览；私有文件只有有权限的人能下载。非功能：上传不占业务服务器带宽；下载就近、快。
 
-**Q1. GIL 是什么？对多线程有什么影响？**
+**② 容量估算**：日活 100 万，5% 的人每天上传 2 个文件、平均 10 MB → 10 万个文件 / 天、约 1 TB / 天，一年约 365 TB，必须用对象存储。读写比 10:1 → 下载约 10 TB / 天，平均约 0.9 Gbps，晚高峰再乘 3，靠 CDN 承接，回源流量只占一小部分。
 
-**30 秒答：**GIL 是 CPython 的全局解释器锁，同一时刻只有一个线程执行 Python 字节码。所以 CPU 密集的代码多线程不会变快；IO 密集的场景线程在等待 IO 时会释放 GIL，多线程仍然有效。CPU 密集用多进程，或者用释放 GIL 的 C 扩展（numpy）。3.13 起有实验性的无 GIL 构建（free-threaded），3.14 起是官方支持的可选构建，但不是默认。
+**③ 核心架构**：
 
-- 追问：有 GIL 为什么还需要线程锁？→ GIL 只保证单条字节码原子，`count += 1` 是多条字节码，线程切换会丢更新。
-- 追问：对照 Node？→ Node 的 JS 也是单线程，CPU 密集要用 worker_threads，思路一样。
+1. 客户端算文件哈希 → 调业务服务 `prepare`：秒传判断、返回 uploadId 和每个分片的**预签名 URL**（或 STS 临时凭证）。
+2. 客户端用预签名 URL **并发直传分片**到 OSS（分片上传 multipart upload）。
+3. 全部传完调 `complete`，OSS 合并，业务服务记录文件元数据，发 MQ 触发后续解析、切片、向量化。
+4. 下载：私有文件由业务服务鉴权后生成**带过期时间的签名 URL**，经 CDN 访问；公开静态资源直接走 CDN。
 
-**Q2. 线程、进程、协程怎么选？**
+**④ 数据模型**：
 
-**30 秒答：**IO 密集且并发量大（成百上千个 HTTP 请求、模型调用）用协程，一个线程跑成千上万个，切换成本低；要调用只有同步接口的库用线程池；CPU 密集（解析大文件、算 embedding）用进程池。Agent Worker 是典型的 IO 密集，用 asyncio。
+```
+file(id, sha256 UNIQUE, size, oss_key, ref_count, status)   -- 物理文件，按哈希只存一份
+user_file(id, user_id, tenant_id, file_id, name, folder_id)  -- 用户看到的文件，指向物理文件
+upload_task(upload_id, sha256, chunk_size, total, done_parts, expire_at)
+```
 
-- 追问：协程的缺点？→ 一处阻塞全部卡住，整条调用链都要是异步的（传染性）。
-- 追问：多进程之间怎么传数据？→ 参数和结果要 pickle 序列化，大对象开销大，可以用共享内存或者只传文件路径。
+秒传的本质是**引用计数**：第二个人上传同样的文件，只新增一条 user_file，ref_count + 1；删除时减一，归零才真正删物理文件。
 
-**Q3. asyncio 的事件循环和 JS 的 Event Loop 有什么异同？**
+**⑤ 关键流程**：
 
-**30 秒答：**相同：单线程，遇到 IO 挂起，由循环在就绪时恢复；await 相当于 JS 的 await。不同：JS 的循环是运行时自带、一直在跑的，Promise 创建就开始执行；Python 要 asyncio.run 显式启动循环，协程对象不被 await 或包成 Task 就不会执行（今天代码 Q1）。另外 JS 有微任务队列的优先级，asyncio 只有一个就绪队列加定时器堆。
+| 环节 | 做法 | 坑 |
+| --- | --- | --- |
+| 算哈希 | 前端 Web Worker 里分块增量计算，不卡主线程 | 1 GB 全量算要几十秒，可先用"抽样哈希"（头、尾、中间各取一段）快速判断，再补全量 |
+| 分片 | `file.slice` 切成 5～10 MB，并发 3～6 个 | 并发太高会被浏览器同域名连接数限制，还会挤占其他请求 |
+| 断点续传 | 重新 prepare，服务端返回缺失分片列表，只传缺的 | uploadId 要设过期时间，定期清理未完成的分片，否则一直占存储 |
+| 合并校验 | 合并后重算哈希，和客户端上报的一致才算成功 | 示例中断在第 3 片，续传只补 [3, 4]，合并后校验通过 |
 
-- 追问：asyncio.sleep(0) 有什么用？→ 主动让出一次控制权，让其他就绪任务先跑，类似 JS 里 await 一个已完成的 Promise。
-- 追问：同步代码里能调 asyncio.run 吗？→ 能，但已经在事件循环里时不能再调，会报 RuntimeError。
+**CDN 要点**：文件名带内容哈希（比如 `app.3f9a.js`），就可以设置很长的 `Cache-Control: max-age`，更新时换文件名，不用刷新 CDN；不带哈希的文件更新后要主动刷新，大促前可以预热。防盗链用 Referer 白名单或 URL 签名 + 过期时间。
 
-**Q4. 协程、Task、Future 有什么区别？**
+**⑥ 扩展与瓶颈**：
 
-**30 秒答：**协程是 async def 函数调用返回的对象，本身不运行；Task 是把协程交给事件循环调度的包装，create_task 之后就开始并发执行；Future 是更底层的"未来的结果"，Task 是 Future 的子类。`await coro` 是顺序执行，`create_task` 才是并发。
+- **秒传安全**：只凭哈希就能"秒传"，攻击者拿到别人文件的哈希就能把文件挂到自己名下。防护：秒传时服务端随机要求客户端上传几段指定位置的字节，证明他真的有这个文件。
+- **文件安全**：校验文件头的魔数而不只看扩展名；限制大小；异步病毒扫描；用户上传的 HTML / SVG 放独立域名，防 XSS。
+- **成本**：按访问频率做冷热分层（标准 → 低频 → 归档），生命周期规则自动迁移。
 
-- 追问：create_task 之后不保存返回值会怎样？→ 事件循环只持有 Task 的弱引用，可能被垃圾回收，任务中途消失；要存进一个集合，完成后再移除，或者用 TaskGroup。
-- 追问：对照 JS？→ JS 的 Promise 一创建就执行，相当于 Python 自动 create_task。
+**⑦ 面试追问**：为什么不让文件经过 Java 服务？（1 GB 文件会长时间占用服务器带宽和线程，扩容也贵；直传让 OSS 承担流量，服务端只发凭证。）预签名 URL 泄露了怎么办？（有效期设短，比如 15 分钟，只允许指定 key 和方法。）
 
-**Q5. gather 和 TaskGroup 有什么区别？**
-
-**30 秒答：**gather 默认在第一个异常时把异常抛给调用方，但其余任务不会被取消，继续在后台跑（今天代码 Q3）；传 return_exceptions=True 则把异常当结果返回。TaskGroup（3.11+）是结构化并发：任一任务失败，其余任务全部取消，等它们都结束后抛出 ExceptionGroup，用 except* 处理。需要"一个失败全部停"用 TaskGroup，需要"尽量多拿结果"用 gather + return_exceptions。
-
-- 追问：并行调 3 个工具，一个失败了 Agent 该怎么办？→ 通常用 return_exceptions=True，把失败的工具结果作为错误信息交给模型决定下一步，不要整个 Run 失败。
-- 追问：对照 JS？→ gather 像 Promise.all（但 JS 也不会取消其余的），return_exceptions 像 Promise.allSettled。
-
-**Q6. asyncio 的取消是怎么工作的？**
-
-**30 秒答：**task.cancel() 会在任务下一个 await 点抛出 CancelledError，是协作式的：任务正在跑同步代码时取消不了。CancelledError 继承自 BaseException，捕获后做完清理必须重新 raise，吞掉它会让取消失效、TaskGroup 和超时都出问题。需要保护某段操作不被取消用 asyncio.shield。
-
-- 追问：取消时怎么保证资源释放？→ 用 try/finally 或 async with，关闭连接、释放租约、写"已取消"状态。
-- 追问：用户在前端点"停止"，后端怎么传递？→ 取消信号沿调用链传播：Run 的 Task 被 cancel，正在 await 的模型请求也被取消，httpx 会关闭连接（第 28 周）。
-
-**Q7. 超时怎么做？wait_for 和 asyncio.timeout 有什么区别？**
-
-**30 秒答：**3.11 起推荐 `async with asyncio.timeout(10):`，可以包住一段代码，超时后取消里面的任务并抛 TimeoutError；wait_for 包一个协程，效果类似。关键是给每一层都设超时：单次模型调用、单个工具、整个 Run 的截止时间，内层的超时要比外层短。
-
-- 追问：超时之后重试要注意什么？→ 指数退避加抖动，限制总次数；有副作用的操作要带幂等键。
-- 追问：httpx 的超时和 asyncio 超时用哪个？→ 两个都要：httpx 的 connect / read 超时控制单次请求，asyncio.timeout 控制整段业务逻辑。
-
-**Q8. 怎么限制并发数？**
-
-**30 秒答：**用 asyncio.Semaphore：`async with sem:` 包住真正的请求，同时最多 N 个；或者用固定数量的 Worker 从 asyncio.Queue 取任务。Semaphore 限制的是"同时进行的数量"，不是"每秒多少个"，后者要用令牌桶。
-
-- 追问：Semaphore 和令牌桶的区别？→ 前者控制并发，后者控制速率；模型 API 的 RPM 限额要用令牌桶，连接数上限用 Semaphore，通常两个一起用。
-- 追问：对照 JS？→ 像 p-limit。
-
-**Q9. 在 async 函数里调用了同步阻塞的代码会怎样？怎么处理？**
-
-**30 秒答：**整个事件循环被卡住，所有其他协程都停下来等（今天代码 Q2）。常见的有 time.sleep、requests、同步数据库驱动、大 JSON 解析。处理：换异步库（httpx、asyncpg）；没有异步版本的用 `await asyncio.to_thread(fn)` 放进线程池；CPU 密集的用 run_in_executor 配进程池。
-
-- 追问：怎么发现哪里阻塞了？→ 开 asyncio 的 debug 模式，超过 100ms 的回调会打印警告；线上看事件循环延迟指标。
-- 追问：FastAPI 里写 def 和 async def 有什么区别？→ def 路由会被放进线程池执行，async def 直接在事件循环里跑，所以 async def 里不能有阻塞调用（第 290 天）。
-
-**Q10. 异步代码里怎么传递 trace_id 这类请求级上下文？**
-
-**30 秒答：**用 contextvars.ContextVar。每个 Task 创建时会拷贝当前上下文，所以在请求入口 set 的值，在这个请求派生出的所有协程里都能 get 到，不同请求之间互不影响。全局变量和 threading.local 在协程里都不行，因为一个线程上跑着很多请求。
-
-- 追问：对照 Node？→ AsyncLocalStorage。
-- 追问：OpenTelemetry 怎么传 Span？→ 也是基于 contextvars，所以跨 create_task 能自动带上父 Span；跨进程、跨队列要手动注入 traceparent。
-
-**前端类比**：gather 是不会取消其余任务的 Promise.all，TaskGroup 像 AbortController 连着一组 fetch，一个失败全部 abort；time.sleep 就像在浏览器主线程里写了一个死循环。
-
-**面试这样答：**（以"Agent 并行调用多个工具怎么写"为例）工具调用是 IO 密集，我用 asyncio。每个工具调用包成 Task 并发执行，外面用 Semaphore 限制同时调用数，每个调用用 asyncio.timeout 设超时。并行工具一个失败不应该让整个 Run 失败，所以用 gather 加 return_exceptions，把错误当成结果交给模型；如果是"必须全部成功"的场景就用 TaskGroup，一个失败自动取消其余的。要注意 gather 默认不会取消其余任务，CancelledError 捕获后必须重新抛出，工具里不能有同步阻塞调用，没有异步版本的库用 to_thread。trace_id 用 contextvars 传。
+**面试这样答：**"文件上传我用客户端直传对象存储：前端在 Web Worker 里算文件哈希，先调 prepare 接口，哈希已存在就秒传，只加一条用户文件记录和引用计数；不存在就返回 uploadId 和各分片的预签名 URL，前端切 5～10 MB 一片并发直传 OSS。断网后重新 prepare，服务端返回缺失的分片，只补传缺的。全部完成后合并并校验哈希，再发 MQ 做解析。下载时鉴权生成带过期时间的签名 URL，走 CDN，静态资源用内容哈希命名、长缓存。"
 
 ## 代码：一行一行敲
 
@@ -108,8 +80,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day289_async_closed_book.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `ChunkUpload.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -120,245 +92,209 @@ node study-days/day.js 289 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day289_async_closed_book.py
+java ChunkUpload.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 8 | `def send_email()` |
-| 12 | `def heartbeat()` |
-| 18 | `def blocking_job()` |
-| 24 | `def polite_job()` |
-| 30 | `def fail_fast()` |
-| 35 | `def slow_job()` |
-| 44 | `def main()` |
-
-### 分段参考（共 12 段，建议每段敲完保存一次）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
-```python
-# 闭卷自测：asyncio 最容易答错的 3 个点，先自己写下答案再运行对照
-import asyncio
-import time
+```java
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 5 行
+#### 第 2 段 · 原文件第 5～9 行
 
-```python
-events: list[str] = []
+```java
+// 大文件上传：整文件哈希做秒传 → 切片上传 → 服务端记录已传分片实现断点续传 → 合并后校验哈希
+public class ChunkUpload {
+    static final int CHUNK = 8;                                    // 演示用 8 字节一片，生产上 5～10 MB
+    static final Map<String, String> fileStore = new HashMap<>();  // 哈希 → 对象存储路径（已存在的文件）
+    static final Map<String, TreeMap<Integer, byte[]>> parts = new HashMap<>(); // 上传中的分片
 ```
 
-#### 第 3 段 · 原文件第 8～9 行
+#### 第 3 段 · 原文件第 11～16 行
 
-```python
-async def send_email(to: str) -> None:
-    events.append(f"发邮件给 {to}")
+```java
+    static String sha256(byte[] data) throws Exception {
+        byte[] d = MessageDigest.getInstance("SHA-256").digest(data);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 6; i++) sb.append(String.format("%02x", d[i])); // 演示只取前 12 位，生产用完整 64 位
+        return sb.toString();
+    }
 ```
 
-#### 第 4 段 · 原文件第 12～15 行
+#### 第 4 段 · 原文件第 18～25 行
 
-```python
-async def heartbeat() -> None:
-    for i in range(3):
-        events.append(f"心跳{i}")
-        await asyncio.sleep(0)           # 让出控制权，给别的协程机会
+```java
+    // 第一步：客户端先报哈希，服务端回答"秒传"或"还缺哪些分片"
+    static List<Integer> prepare(String hash, int total) {
+        if (fileStore.containsKey(hash)) return List.of();         // 秒传：别人传过同样的文件
+        Set<Integer> done = parts.computeIfAbsent(hash, k -> new TreeMap<>()).keySet();
+        List<Integer> missing = new ArrayList<>();
+        for (int i = 0; i < total; i++) if (!done.contains(i)) missing.add(i);
+        return missing;
+    }
 ```
 
-#### 第 5 段 · 原文件第 18～21 行
+#### 第 5 段 · 原文件第 27 行
 
-```python
-async def blocking_job() -> None:
-    for i in range(3):
-        time.sleep(0.01)                 # 同步阻塞：整个事件循环停住，心跳插不进来
-        events.append(f"块{i}")
+```java
+    static void uploadPart(String hash, int idx, byte[] data) { parts.get(hash).put(idx, data); }
 ```
 
-#### 第 6 段 · 原文件第 24～27 行
+#### 第 6 段 · 原文件第 29～35 行
 
-```python
-async def polite_job() -> None:
-    for i in range(3):
-        events.append(f"块{i}")
-        await asyncio.sleep(0)           # 有 await 才是让出点
+```java
+    static boolean merge(String hash) throws Exception {
+        var buf = new java.io.ByteArrayOutputStream();
+        for (byte[] p : parts.get(hash).values()) buf.write(p);       // TreeMap 保证按分片序号拼接
+        boolean ok = sha256(buf.toByteArray()).equals(hash);         // 合并后重新算哈希，防止分片损坏
+        if (ok) { fileStore.put(hash, "oss://kb/" + hash); parts.remove(hash); }
+        return ok;
+    }
 ```
 
-#### 第 7 段 · 原文件第 30～32 行
+#### 第 7 段 · 原文件第 37～41 行
 
-```python
-async def fail_fast() -> None:
-    await asyncio.sleep(0.01)
-    raise ValueError("工具调用失败")
+```java
+    public static void main(String[] args) throws Exception {
+        byte[] file = "Fullstack365-system-design-notes-v1".getBytes(StandardCharsets.UTF_8);
+        int total = (file.length + CHUNK - 1) / CHUNK;               // 向上取整
+        String hash = sha256(file);
+        System.out.println("文件 " + file.length + " 字节，切成 " + total + " 片，哈希 " + hash);
 ```
 
-#### 第 8 段 · 原文件第 35～41 行
+#### 第 8 段 · 原文件第 43～52 行
 
-```python
-async def slow_job() -> None:
-    try:
-        await asyncio.sleep(0.05)
-        events.append("慢任务照样跑完了")
-    except asyncio.CancelledError:
-        events.append("慢任务被取消")
-        raise
+```java
+        List<Integer> todo = prepare(hash, total);
+        System.out.println("第一次 prepare，需要上传：" + todo);
+        for (int i : todo) {
+            if (i == 3) { System.out.println("上传第 3 片时断网了"); break; }
+            uploadPart(hash, i, Arrays.copyOfRange(file, i * CHUNK, Math.min(file.length, (i + 1) * CHUNK)));
+        }
+        todo = prepare(hash, total);                                   // 恢复网络后重新问一次
+        System.out.println("断点续传，只需补传：" + todo);
+        for (int i : todo) uploadPart(hash, i, Arrays.copyOfRange(file, i * CHUNK, Math.min(file.length, (i + 1) * CHUNK)));
+        System.out.println("合并校验：" + (merge(hash) ? "通过，存到 " + fileStore.get(hash) : "失败"));
 ```
 
-#### 第 9 段 · 原文件第 44～48 行
+#### 第 9 段 · 原文件第 54～59 行
 
-```python
-async def main() -> None:
-    # Q1 调用协程函数但不 await
-    coro = send_email("a@yoke.dev")
-    print("Q1 send_email(...) 不 await，邮件发了吗？", events or "没发，只得到一个", type(coro).__name__, "对象")
-    coro.close()                         # 演示用：关掉它，避免 never awaited 警告
-```
-
-#### 第 10 段 · 原文件第 50～56 行
-
-```python
-    # Q2 async 函数里用 time.sleep
-    events.clear()
-    await asyncio.gather(heartbeat(), blocking_job())
-    print("Q2 time.sleep 版本顺序:", events)
-    events.clear()
-    await asyncio.gather(heartbeat(), polite_job())
-    print("   await 让出版本顺序:", events)
-```
-
-#### 第 11 段 · 原文件第 58～73 行
-
-```python
-    # Q3 gather 里一个任务抛异常，另一个会怎样？
-    events.clear()
-    try:
-        await asyncio.gather(fail_fast(), slow_job())
-    except ValueError as e:
-        print("Q3 gather 抛出:", e)
-    await asyncio.sleep(0.1)
-    print("   gather 抛异常之后:", events, "（兄弟任务没有被取消）")
-    events.clear()
-    try:
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(fail_fast())
-            tg.create_task(slow_job())
-    except* ValueError as eg:
-        print("   TaskGroup 抛出:", type(eg).__name__, [str(e) for e in eg.exceptions])
-    print("   TaskGroup 之后:", events, "（其余任务自动取消）")
-```
-
-#### 第 12 段 · 原文件第 76 行
-
-```python
-asyncio.run(main())
+```java
+        // 另一个用户上传同一份文件：哈希相同，直接秒传
+        System.out.println("同文件再传：" + (prepare(hash, total).isEmpty() ? "秒传，0 字节上传" : "需要上传"));
+        byte[] other = "Fullstack365-system-design-notes-v2".getBytes(StandardCharsets.UTF_8);
+        System.out.println("改了 1 个字的文件：哈希 " + sha256(other) + "，需要上传 " + prepare(sha256(other), total));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-Q1 send_email(...) 不 await，邮件发了吗？ 没发，只得到一个 coroutine 对象
-Q2 time.sleep 版本顺序: ['心跳0', '块0', '块1', '块2', '心跳1', '心跳2']
-   await 让出版本顺序: ['心跳0', '块0', '心跳1', '块1', '心跳2', '块2']
-Q3 gather 抛出: 工具调用失败
-   gather 抛异常之后: ['慢任务照样跑完了'] （兄弟任务没有被取消）
-   TaskGroup 抛出: ExceptionGroup ['工具调用失败']
-   TaskGroup 之后: ['慢任务被取消'] （其余任务自动取消）
+文件 35 字节，切成 5 片，哈希 930e6bae5c93
+第一次 prepare，需要上传：[0, 1, 2, 3, 4]
+上传第 3 片时断网了
+断点续传，只需补传：[3, 4]
+合并校验：通过，存到 oss://kb/930e6bae5c93
+同文件再传：秒传，0 字节上传
+改了 1 个字的文件：哈希 1484abcb6574，需要上传 [0, 1, 2, 3, 4]
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-# 运行今天的代码，send_email("a@yoke.dev") 不 await，events 里有"发邮件"吗？
+用户上传 1 GB 文件，为什么推荐直传 OSS 而不是先传到 Java 服务？
 
-- A. 有，协程创建时就执行了
-- B. 没有，只得到一个 coroutine 对象
-- C. 会抛出 RuntimeError
+- A. OSS 会自动压缩
+- B. 直传不需要鉴权
+- C. Java 不能处理二进制
+- D. 避免长时间占用业务服务器带宽和线程，OSS 承担流量更便宜、更好扩展
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。协程函数调用不执行函数体，要 await 或 create_task。这点和 JS 的 Promise 不同。
+**正确答案：D**。服务端只负责签发短期凭证和记录元数据。
 
 </details>
 
 ### 2. 先作答
 
-# 今天代码里 gather(fail_fast(), slow_job()) 抛异常后，slow_job 怎样了？
+示例代码中，上传到第 3 片时断网，恢复后需要补传哪些分片？
 
-- A. 被自动取消
-- B. 照样跑完了
-- C. 抛出 CancelledError 给调用方
+- A. [3, 4]
+- B. [3]
+- C. []
+- D. [0, 1, 2, 3, 4]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。gather 不会取消其余任务；TaskGroup 才会，输出"慢任务被取消"。
+**正确答案：A**。服务端记录已完成 0、1、2，续传只需要 3 和 4。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-async def handler():
-    try:
-        await asyncio.sleep(10)
-    except asyncio.CancelledError:
-        log("cancelled")
-# 这段代码的问题？
-```
+静态资源用 app.3f9a.js 这种带哈希的文件名，主要好处是？
 
-- A. 没有问题
-- B. 捕获后没有重新 raise，取消被吞掉，超时和 TaskGroup 都会失效
-- C. CancelledError 不能被捕获
+- A. 文件更小
+- B. 可以设很长的缓存时间，更新时换文件名，不用刷新 CDN
+- C. 防止被下载
+- D. 提高压缩率
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。清理完必须 raise，让取消继续传播。
+**正确答案：B**。内容变了哈希就变，URL 变了缓存自然失效。
 
 </details>
 
 ### 4. 先作答
 
-要求"同时最多 5 个模型请求，并且每分钟不超过 60 次"，需要？
+只要知道文件哈希就能秒传，存在什么风险？
 
-- A. 只用 Semaphore(5)
-- B. Semaphore(5) 控制并发 + 令牌桶控制速率
-- C. 只用 asyncio.timeout
+- A. CDN 会失效
+- B. 没有风险
+- C. 攻击者拿到别人文件的哈希就能把文件据为己有
+- D. 哈希会冲突导致文件损坏
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Semaphore 管同时多少个，令牌桶管每秒多少个。
+**正确答案：C**。要让客户端证明真的持有文件，比如上传随机指定位置的几段字节。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. gather 和 TaskGroup 的区别？</summary>
+<details><summary>1. 大文件上传的完整方案？</summary>
 
-gather 第一个异常抛给调用方但不取消其余任务，return_exceptions=True 把异常当结果；TaskGroup 一个失败取消其余，结束后抛 ExceptionGroup。
-
-</details>
-
-<details><summary>2. async 函数里调用同步阻塞代码会怎样？</summary>
-
-整个事件循环卡住，所有协程都等；换异步库，或用 asyncio.to_thread / 进程池。
+前端算哈希 → prepare 判断秒传 / 返回缺失分片和预签名 URL → 并发直传分片到 OSS → complete 合并并校验哈希 → MQ 异步处理。
 
 </details>
 
-<details><summary>3. 取消为什么不能吞 CancelledError？</summary>
+<details><summary>2. 秒传的原理？</summary>
 
-取消是协作式的，靠 CancelledError 沿调用链传播；吞掉后任务继续跑，超时和 TaskGroup 都失效。清理后要重新 raise。
+按整文件哈希判断物理文件已存在，只新增用户文件记录并引用计数 + 1，不传任何字节。
+
+</details>
+
+<details><summary>3. CDN 缓存怎么设计？</summary>
+
+静态资源文件名带内容哈希、长 max-age；私有文件用带过期时间的签名 URL；更新不带哈希的文件要刷新，大促前预热。
 
 </details>
 
 ## 动手任务
 
-20 分钟闭卷：① 不看资料写出 10 道题的关键词并自评打分；② 运行代码前写下 3 道题的预测；③ 改代码：把 Q3 的 gather 改成 `return_exceptions=True`，预测并验证返回值；④ 低于 2 分的题写进错题本。交付：评分表、修改后的输出、错题本更新。
+扩展 `ChunkUpload.java`：① 加一个 `ref_count`，第二个用户秒传时 +1，实现 `delete(hash)`，计数归零才从 fileStore 删除 ② 实现"秒传证明"：服务端随机（用固定种子）指定 2 个偏移量，客户端返回这些位置的字节，服务端核对后才允许秒传。运行并贴出输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是 AI Agent 平台公司的 Python 后端面试官，对我做 asyncio 与并发的闭卷快问快答。范围：GIL 与 free-threaded、线程 / 进程 / 协程选型、事件循环和 JS 的对比、协程 / Task / Future、gather 与 TaskGroup、取消与 CancelledError、超时、Semaphore 与令牌桶、阻塞调用、contextvars。规则：一次一题，30 秒内回答，答完追问一层（尽量结合"Agent 并行调用工具"的场景）；我答错时只给提示让我再答，不直接给答案；最后出一道"看代码说输出"的题，再给总分和错题列表。
+我在准备文件上传与 CDN 的设计题。请你扮演面试官，题目是"给知识库设计一个支持 1 GB 文件上传和下载的系统"。依次追问：为什么直传、分片大小和并发数怎么定、断点续传服务端存什么、秒传的安全问题、CDN 缓存和防盗链。每次一个问题，答完先点评再追问，不要给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

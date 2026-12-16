@@ -1,54 +1,79 @@
-# 文件系统隔离：所有路径先 resolve 再判断是否在工作区内；网络隔离：域名白名单 + 解析后的 IP 再检查一次
-import ipaddress
+"""pytest：fixture、参数化与 mock。直接 python 运行，脚本内部调用 pytest.main。"""
+import contextlib
+import io
 import os
-import tempfile
-from pathlib import Path
-from urllib.parse import urlsplit
+import sys
+from unittest.mock import Mock
+
+import pytest
 
 
-def safe_path(workspace: Path, user_path: str) -> Path:
-    # resolve() 会展开 .. 和符号链接，必须在"展开之后"再判断，否则 ../ 和软链都能逃出去
-    p = (workspace / user_path).resolve()
-    if not p.is_relative_to(workspace.resolve()):
-        raise PermissionError("路径逃出工作区")
-    return p
+# ---------- 被测代码 ----------
+class Agent:
+    def __init__(self, llm: Mock) -> None:
+        self.llm = llm
+
+    def ask(self, question: str) -> str:
+        return self.llm.chat(question).strip()
 
 
-ALLOW_HOSTS = {"api.openai.com", "pypi.org", "docs.yoke.dev"}
-FAKE_DNS = {  # 假 DNS，不联网；docs.yoke.dev 被攻击者改成解析到内网（DNS rebinding）
-    "api.openai.com": "104.18.7.192", "pypi.org": "151.101.0.223", "docs.yoke.dev": "127.0.0.1",
-}
+def parse_budget(text: str) -> float:  # "$2" -> 2.0
+    value = float(text.removeprefix("$"))
+    if value <= 0:
+        raise ValueError("预算必须大于 0")
+    return value
 
 
-def check_egress(url: str) -> str:
-    u = urlsplit(url)
-    if u.scheme != "https":
-        return "拒绝：只允许 https"
-    host = u.hostname or ""
-    try:
-        ip = ipaddress.ip_address(host)           # 直接写 IP 的情况
-    except ValueError:
-        if host not in ALLOW_HOSTS:
-            return f"拒绝：{host} 不在白名单"
-        ip = ipaddress.ip_address(FAKE_DNS[host])  # 白名单域名也要看解析结果
-    if ip.is_private or ip.is_loopback or ip.is_link_local:
-        return f"拒绝：{ip} 是内网 / 本机 / 元数据地址"
-    return f"放行：{host} -> {ip}"
+# ---------- 测试 ----------
+@pytest.fixture
+def fake_llm() -> Mock:
+    llm = Mock()  # 假的 LLM 客户端，对照 vi.fn() / jest.fn()
+    llm.chat.return_value = "  42  "
+    return llm
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    ws = Path(tmp) / "workspace"
-    (ws / "src").mkdir(parents=True)
-    (ws / "src" / "app.py").write_text("print('hi')")
-    os.symlink("/etc", ws / "etc_link")           # 恶意仓库里常见：提交一个指向系统目录的软链
-    print("== 文件系统")
-    for p in ["src/app.py", "notes/../src/app.py", "../../etc/passwd", "/etc/passwd", "etc_link/hosts"]:
-        try:
-            print(f"{p:<22} 允许 -> {safe_path(ws, p).relative_to(ws.resolve())}")
-        except PermissionError as e:
-            print(f"{p:<22} {e}")
+@pytest.fixture
+def agent(fake_llm: Mock) -> Agent:  # fixture 可以依赖另一个 fixture
+    return Agent(fake_llm)
 
-print("== 网络出口")
-for url in ["https://api.openai.com/v1/chat/completions", "http://pypi.org/simple/", "https://evil.example/upload",
-            "https://169.254.169.254/latest/meta-data/", "https://docs.yoke.dev/guide", "https://pypi.org/simple/httpx/"]:
-    print(f"{url[:44]:<44} {check_egress(url)}")
+
+def test_ask_strips_answer(agent: Agent, fake_llm: Mock) -> None:
+    assert agent.ask("1+1?") == "42"
+    fake_llm.chat.assert_called_once_with("1+1?")
+
+
+def test_llm_error_bubbles(agent: Agent, fake_llm: Mock) -> None:
+    fake_llm.chat.side_effect = TimeoutError("上游超时")
+    with pytest.raises(TimeoutError, match="超时"):
+        agent.ask("hi")
+
+
+@pytest.mark.parametrize(("text", "expected"), [("1.5", 1.5), ("$2", 2.0), ("10", 10.0)])
+def test_parse_budget_ok(text: str, expected: float) -> None:
+    assert parse_budget(text) == expected
+
+
+@pytest.mark.parametrize("text", ["0", "-1", "abc"])
+def test_parse_budget_bad(text: str) -> None:
+    with pytest.raises(ValueError):
+        parse_budget(text)
+
+
+def test_monkeypatch_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_MODEL", "fake-model")  # 测试结束后自动还原
+    assert os.environ["LLM_MODEL"] == "fake-model"
+
+
+if __name__ == "__main__":
+    lines: list[str] = []
+
+    class Collector:  # 收集用例结果自己打印，避开 pytest 输出里的耗时
+        def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+            if report.when == "call":
+                lines.append(f"{report.outcome.upper()} {report.nodeid.split('::')[1]}")
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = pytest.main([__file__, "-q", "-p", "no:cacheprovider"], plugins=[Collector()])
+    print("\n".join(lines))
+    print(f"共 {len(lines)} 个用例，退出码 {int(code)}")
+    sys.exit(int(code))

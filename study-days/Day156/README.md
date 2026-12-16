@@ -1,21 +1,21 @@
-# Day 156 · 任务分解与依赖图
+# Day 156 · 上下文压缩与摘要
 
-> 第 23 周 · 规划与反思 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-18（周二） ｜ 类型：课程日
+> 第 23 周 · 多轮对话与上下文工程 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-25（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能把复杂任务拆成带依赖的 DAG：校验依赖和环、分批并行、算关键路径，并在某个节点失败时只跳过它的下游
+**今天学完你要能做到**：能在上下文超过阈值时把早期轮次增量压缩成结构化摘要，并说清摘要失真、触发时机和原文保留的处理方式
 
-**为什么值得学**：多步任务里很多步骤互不依赖，串行跑白白浪费时间；YokeAgent 的任务调度和多 Agent 并行都建立在依赖图上，这也是 LLMCompiler 这类方案的核心
+**为什么值得学**：滑动窗口会把"预算 3 万以内""必须对接飞书"这种早期约束丢掉，用户会觉得 AI 很健忘；摘要压缩是长对话和长时间运行 Agent 的标配，也是 M23 的验收项
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 为什么要把计划做成 DAG 而不是列表？
-2. 拿到模型生成的 DAG 要校验什么？
-3. 节点失败后怎么处理？
+1. 摘要压缩的流程？
+2. 为什么要增量摘要？
+3. 摘要失真怎么防？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,52 +23,63 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| DAG 有向无环图 | 节点是子任务，箭头表示"谁依赖谁"，并且不能绕回来形成环 |
-| 拓扑排序 | 把 DAG 排成一个顺序，保证每个任务都排在它依赖的任务后面 |
-| 关键路径 | 耗时最长的那条依赖链，决定了整个任务最快多久能做完 |
-| 扇出 / 扇入 | 一个任务完成后同时派出多个任务（fan-out），多个任务都完成后再汇总（fan-in） |
-| graphlib | Python 3.9+ 标准库，`TopologicalSorter` 做拓扑排序和环检测 |
+| 摘要压缩 | 把早期的多轮对话交给模型写成一段短摘要，用摘要代替原文进上下文 |
+| 增量摘要 | 每次只把"旧摘要 + 新挤出去的消息"发给模型，生成新摘要，不重复处理全部历史 |
+| 结构化摘要 | 按固定字段写摘要：目标、约束、已确认事实、待办，比一段自由文本更不容易丢信息 |
+| 压缩阈值 | 上下文达到预算的某个比例（比如 80%）就触发压缩，给本轮回答留余量 |
+| 摘要游标 | summarized_until：摘要已经覆盖到第几条消息，之后的消息原样保留 |
 
-**结论**：昨天的计划是一个**列表**，只能一步接一步；今天把计划升级成**依赖图**，没有依赖关系的步骤可以同时跑。拆任务时要求模型给每个子任务写上 `deps`，拿到后先校验（依赖存在、没有环），再按"就绪就执行"的方式调度。
+**结论**：上下文 = **system + 早期摘要 + 最近 N 轮原文 + 新问题**。到阈值就把最近 N 轮之前、还没被摘要覆盖的部分，连同旧摘要一起交给模型生成新摘要，然后移动游标。**数据库里的原文一条不删**，摘要只影响"发给模型的那份"。
 
-**1. 怎么拆才算拆得好**
+**1. 为什么光裁剪不够**
 
-- **可独立验证**：每个子任务都有明确的输出（一份资料、一个文件、一个数字），能判断它做没做完。
-- **一个执行者能完成**：一个子任务交给一个工具或一个子 Agent，不要出现"调研并实现并测试"这种大包。
-- **依赖写清楚**：只写直接依赖，不写间接依赖（A→B→C，C 只写依赖 B）。
-- **粒度适中**：经验上 3～10 个节点。太多了规划本身容易出错，调度和展示也乱。
+用户第 1 轮说"预算 3 万以内"，聊到第 20 轮问"那就买 A 吧？"。滑动窗口早把第 1 轮丢了，模型推荐了 5 万的方案。摘要压缩就是把这类长期有效的信息留下来，类似前端把关键状态从组件 state 提到全局 store，组件卸载了状态还在。
 
-让模型输出的格式：
+**2. 流程（今天代码的 add_turn）**
+
+1. 新一轮写入后算上下文 token 数。
+2. 超过 `budget × 0.8`：挑出"游标之后、最近 keep_turns 轮之前"的消息。
+3. 调用摘要模型：输入 = 旧摘要 + 这批消息；输出 = 新的结构化摘要。
+4. 保存摘要，游标移到这批消息末尾。之后发给模型的是 system + 摘要 + 游标之后的原文。
+
+今天的输出里，第 4 轮压缩时模型收到 6 条新消息、没有旧摘要；第 5 轮只收到 2 条新消息和旧摘要。这就是增量：每次压缩的成本和新增内容成正比，和总长度无关。
+
+**3. 摘要 Prompt 怎么写**
 
 ```
-[{"id": "查竞品", "deps": ["需求拆解"], "agent": "researcher", "expect": "3 个竞品的功能对比表"},
- {"id": "写方案", "deps": ["查竞品", "估算成本"], "agent": "writer", "expect": "方案文档"}]
+你在为一段客服对话维护"工作记忆"。根据【旧摘要】和【新对话】输出新的 JSON：
+{"目标": "...", "约束": ["..."], "已确认事实": ["..."], "待办": ["..."], "用户偏好": ["..."]}
+规则：
+1. 数字、金额、日期、人名、专有名词必须原样保留，不要改写或约分
+2. 旧摘要里的内容除非被新对话明确推翻，否则保留
+3. 不要加入对话里没有出现的信息
+4. 只输出 JSON
+【旧摘要】{prev_summary}
+【新对话】{messages}
 ```
 
-**2. 拿到计划先校验（今天代码的 check）**
+用第 18 周学的 Structured Output 约束成 JSON，再用 Pydantic 校验，失败就重试一次，还失败就先不压缩（宁可多花 token，也不要写坏摘要）。
 
-- 依赖了不存在的任务：`graphlib` 不会报错，它会把不认识的名字当成新节点自动加进去，所以要自己检查。
-- 有环：`static_order()` 抛 `CycleError`，`e.args[1]` 是环上的节点。把环原样告诉 Planner 让它重新规划。
-- 其他：节点数超上限、agent 不在白名单、两个任务 id 重复。
+**4. 什么时候触发**
 
-**3. 怎么调度**
-
-| 方式 | 做法 | 优缺点 |
+| 方式 | 做法 | 取舍 |
 | --- | --- | --- |
-| 按层分批（今天的 batches） | 每次取出所有就绪任务，`gather` 一起跑完，再取下一批 | 好理解、好展示；一批里最慢的任务会拖住下一批 |
-| 就绪即执行 | 任何一个任务完成就 `ts.done(t)`，马上把新就绪的任务派出去 | 总耗时更短，接近关键路径；实现稍复杂，需要一个任务完成事件队列 |
+| 同步、请求前 | 拼上下文时发现超了，先压缩再回答 | 简单，但这次的首 token 要多等一次模型调用 |
+| 异步、回答后 | 本轮回答结束后投递一个压缩任务（第 232 天的队列） | 不影响用户等待，推荐；下一轮开始前大概率已经压缩好 |
+| 兜底 | 异步任务还没完成又来了新消息，就临时用滑动窗口裁剪 | 保证任何时候都不超限 |
 
-今天的例子：串行要 12 秒，并行最少 9 秒，正好是关键路径"需求拆解 → 查技术方案 → 估算成本 → 写方案"（2+4+1+2）。想让整体更快，只能优化关键路径上的任务，优化"查竞品"没用。
+**5. 摘要的风险和对策**
 
-**4. 失败怎么传播**：一个节点失败，它的**下游**全部跳过（标 skipped），不相关的分支照常完成。代码里"查技术方案"失败后，"查竞品"仍然是 ok。之后可以：对失败节点重试、让 Planner 只针对失败的子图重规划、或者降级（没有成本估算也先出一版方案，标注缺失）。
+- **失真**：模型把"3 万"写成"几万"。对策：Prompt 里要求数字原样保留；关键字段结构化；重要约束同时抽成"用户偏好"写进长期记忆（第 24 周）。
+- **越压越糊**：摘要的摘要再摘要，信息逐层丢失。对策：字段固定，每次是"更新字段"而不是"重写一段话"。
+- **不可追溯**：用户问"我之前说的预算是多少"，摘要里写错了。对策：原文全量保留，需要时按关键词或向量去原文里检索。
+- **成本**：摘要用便宜的小模型，走第 19 周的模型网关路由。
 
-**5. 前端类比**：这就是 **Turborepo / Nx 的任务管道**：`"build": {"dependsOn": ["^build"]}` 先构建依赖包，没有依赖关系的包并行构建；某个包构建失败，依赖它的包不会再构建。pnpm 安装依赖、webpack 的模块图也是同一个思路。
+**6. 其他能压的地方**：工具结果（一次 SQL 返回 2000 行，只留前 20 行 + 总行数 + 字段统计）、检索片段（只留和问题相关的句子）、代码文件（只留函数签名）。Claude Code 的 `/compact` 命令就是把长会话压缩成摘要后继续工作，思路一样。
 
-**6. 在 LangGraph 里怎么表达**：静态的依赖可以直接画成图：`add_edge("需求拆解", "查竞品")`，汇合用 `add_edge(["查竞品", "估算成本"], "写方案")`（两个都完成才执行，第 165 天的代码会用到）。动态的、由模型生成的 DAG，一般写一个调度节点，用 `Send` 把就绪任务扇出给执行节点（第 164 天）。
+**在 YokeAgent 里**：长时间运行的 Agent 每一步都在累积工具结果，第 18 周的"工具结果裁剪"和今天的摘要压缩一起用，才能让一个 50 步的任务不爆上下文。
 
-**在 YokeAgent 里**：每个子任务是一条 Step 记录，带 `deps` 和 `status`（pending / running / ok / failed / skipped），调度器就绪即执行；前端用依赖图展示进度，关键路径高亮。
-
-**面试这样答：**复杂任务我让 Planner 输出带依赖的子任务列表，构成一个 DAG。执行前先校验：依赖是否存在、有没有环、节点数和执行者是否合法，有问题就把错误交回 Planner 重规划。调度用拓扑排序，没有依赖关系的任务并行执行，整体耗时取决于关键路径。某个节点失败时只跳过它的下游，其余分支照常完成，再针对失败的部分重试或重规划。
+**面试这样答：**我用"摘要 + 最近 N 轮"管理长对话。上下文到预算的 80% 时，把最近 N 轮之前、还没被覆盖的消息连同旧摘要交给小模型，生成结构化摘要（目标、约束、已确认事实、待办），再移动 summarized_until 游标，所以每次压缩只处理新增内容。摘要在回答结束后异步生成，不影响首 token；来不及时用滑动窗口兜底。为了防失真，要求数字原样保留并用 Schema 校验，原文全量留在库里可以回溯。
 
 ## 代码：一行一行敲
 
@@ -78,7 +89,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day156_task_dag.py` | **你的练习文件**，从空行开始自己敲 |
+| `day100_summary_compress.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -89,125 +100,149 @@ node study-days/day.js 156 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day156_task_dag.py
+python day100_summary_compress.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 15 | `def check()` |
-| 24 | `def batches()` |
-| 35 | `def critical_path()` |
-| 44 | `def run()` |
-| 47 | `def one()` |
+| 6 | `def count_tokens()` |
+| 11 | `class FakeSummarizer` |
+| 14 | `def __init__()` |
+| 17 | `def __call__()` |
+| 22 | `class Conversation` |
+| 23 | `def __init__()` |
+| 29 | `def context()` |
+| 35 | `def tokens()` |
+| 38 | `def add_turn()` |
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 任务分解成 DAG：校验依赖 → 分批并行 → 算关键路径 → 某个节点失败时只跳过它的下游
-import asyncio
-from graphlib import CycleError, TopologicalSorter
+# 上下文压缩：超过阈值时把早期轮次交给（假）模型做增量摘要，最近 keep_turns 轮原样保留
+import json
+import re
 ```
 
-#### 第 2 段 · 原文件第 5～12 行
+#### 第 2 段 · 原文件第 6～8 行
 
 ```python
-# 规划模型输出的子任务：id -> (依赖, 预计耗时秒)
-TASKS: dict[str, tuple[list[str], int]] = {
-    "需求拆解": ([], 2),
-    "查竞品": (["需求拆解"], 3),
-    "查技术方案": (["需求拆解"], 4),
-    "估算成本": (["查技术方案"], 1),
-    "写方案": (["查竞品", "估算成本"], 2),
-}
+def count_tokens(text: str) -> int:  # 和第 99 天同一个粗估
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
+    return cjk + (len(re.sub(r"[\u4e00-\u9fff\s]", "", text)) + 3) // 4
 ```
 
-#### 第 3 段 · 原文件第 15～21 行
+#### 第 3 段 · 原文件第 11～12 行
 
 ```python
-def check(tasks: dict[str, tuple[list[str], int]]) -> list[str]:
-    errors = [f"{t} 依赖了不存在的 {d}" for t, (deps, _) in tasks.items() for d in deps if d not in tasks]
-    try:
-        tuple(TopologicalSorter({t: deps for t, (deps, _) in tasks.items()}).static_order())
-    except CycleError as e:
-        errors.append(f"有环: {' -> '.join(e.args[1])}")
-    return errors
+class FakeSummarizer:
+    """假模型：按脚本返回结构化摘要，同时记录每次收到了什么，方便检查"增量"是否生效"""
 ```
 
-#### 第 4 段 · 原文件第 24～32 行
+#### 第 4 段 · 原文件第 14～15 行
 
 ```python
-def batches(tasks: dict[str, tuple[list[str], int]]) -> list[list[str]]:
-    ts = TopologicalSorter({t: deps for t, (deps, _) in tasks.items()})
-    ts.prepare()
-    out = []
-    while ts.is_active():
-        ready = sorted(ts.get_ready())   # 同一批没有互相依赖，可以并行
-        out.append(ready)
-        ts.done(*ready)
-    return out
+    def __init__(self, replies: list[dict]) -> None:
+        self.replies, self.calls = replies, []
 ```
 
-#### 第 5 段 · 原文件第 35～41 行
+#### 第 5 段 · 原文件第 17～19 行
 
 ```python
-def critical_path(tasks: dict[str, tuple[list[str], int]]) -> tuple[int, list[str]]:
-    finish: dict[str, tuple[int, list[str]]] = {}
-    for t in TopologicalSorter({t: deps for t, (deps, _) in tasks.items()}).static_order():
-        deps, cost = tasks[t]
-        best = max((finish[d] for d in deps), default=(0, []))
-        finish[t] = (best[0] + cost, best[1] + [t])
-    return max(finish.values())
+    def __call__(self, prev: dict | None, msgs: list[dict]) -> dict:
+        self.calls.append({"带旧摘要": prev is not None, "新消息数": len(msgs)})
+        return self.replies[len(self.calls) - 1]
 ```
 
-#### 第 6 段 · 原文件第 44～54 行
+#### 第 6 段 · 原文件第 22～27 行
 
 ```python
-async def run(tasks: dict[str, tuple[list[str], int]], fail: str) -> dict[str, str]:
-    status: dict[str, str] = {}
-    for batch in batches(tasks):
-        async def one(t: str) -> None:
-            if any(status[d] != "ok" for d in tasks[t][0]):
-                status[t] = "skipped"            # 上游失败，下游不执行
-            else:
-                await asyncio.sleep(0)           # 真实项目这里调子 Agent / 工具
-                status[t] = "failed" if t == fail else "ok"
-        await asyncio.gather(*(one(t) for t in batch))
-    return status
+class Conversation:
+    def __init__(self, system: str, budget: int, keep_turns: int, llm: FakeSummarizer) -> None:
+        self.system, self.budget, self.keep_turns, self.llm = system, budget, keep_turns, llm
+        self.turns: list[list[dict]] = []  # 全量历史：数据库里永远完整保留
+        self.summary: dict | None = None
+        self.summarized = 0  # 已经被摘要覆盖到第几轮（对应表里的 summarized_until）
 ```
 
-#### 第 7 段 · 原文件第 57～67 行
+#### 第 7 段 · 原文件第 29～33 行
 
 ```python
-print("校验:", check(TASKS) or "通过")
-bad = {**TASKS, "需求拆解": (["写方案"], 2)}
-print("坏计划:", check(bad))
-print("坏计划2:", check({"写方案": (["调研"], 1)}))
-for i, b in enumerate(batches(TASKS), 1):
-    print(f"第 {i} 批: {b}")
-total, path = critical_path(TASKS)
-print(f"串行总耗时: {sum(c for _, c in TASKS.values())}s，并行最少: {total}s")
-print("关键路径:", " -> ".join(path))
-result = asyncio.run(run(TASKS, fail="查技术方案"))
-print("查技术方案失败后:", {k: result[k] for k in sorted(result)})
+    def context(self) -> list[dict]:
+        msgs = [{"role": "system", "content": self.system}]
+        if self.summary:
+            msgs.append({"role": "system", "content": "[早期对话摘要] " + json.dumps(self.summary, ensure_ascii=False, separators=(",", ":"))})
+        return msgs + [m for t in self.turns[self.summarized:] for m in t]
+```
+
+#### 第 8 段 · 原文件第 35～36 行
+
+```python
+    def tokens(self) -> int:
+        return sum(count_tokens(m["content"]) for m in self.context())
+```
+
+#### 第 9 段 · 原文件第 38～47 行
+
+```python
+    def add_turn(self, user: str, assistant: str) -> None:
+        self.turns.append([{"role": "user", "content": user}, {"role": "assistant", "content": assistant}])
+        if self.tokens() > self.budget * 0.8:  # 到 80% 就压缩，给本轮回答留余量
+            cut = len(self.turns) - self.keep_turns
+            evicted = [m for t in self.turns[self.summarized:cut] for m in t]
+            if evicted:
+                before = self.tokens()
+                self.summary = self.llm(self.summary, evicted)  # 只把"旧摘要 + 新挤出去的消息"发给模型
+                self.summarized = cut
+                print(f"  第 {len(self.turns)} 轮触发压缩：{before} -> {self.tokens()} tokens")
+```
+
+#### 第 10 段 · 原文件第 50～65 行
+
+```python
+llm = FakeSummarizer([
+    {"目标": "帮公司选报销系统", "约束": ["预算 3 万以内", "要对接飞书"], "待办": []},
+    {"目标": "帮公司选报销系统", "约束": ["预算 3 万以内", "要对接飞书", "50 人规模"], "待办": ["对比 A、B 两家"]},
+])
+conv = Conversation("你是采购助手。", budget=110, keep_turns=1, llm=llm)
+dialog = [
+    ("我们想买一个报销系统，预算 3 万以内。", "好的，预算 3 万以内，我先了解一下需求。"),
+    ("必须能对接飞书审批。", "明白，对接飞书审批是硬性要求。"),
+    ("公司大概 50 人。", "50 人规模，按人数计费的方案也在预算内。"),
+    ("帮我对比 A 和 B 两家。", "A 家按年付费功能全，B 家按人头付费上手快。"),
+    ("哪家对接飞书更省事？", "B 家有现成的飞书插件，A 家需要二次开发。"),
+]
+for i, (u, a) in enumerate(dialog, 1):
+    conv.add_turn(u, a)
+    print(f"第 {i} 轮后上下文 {conv.tokens()} tokens，原文保留 {len(conv.turns) - conv.summarized} 轮")
+print("模型调用记录:", llm.calls)
+```
+
+#### 第 11 段 · 原文件第 66～68 行
+
+```python
+print("最终摘要:", json.dumps(conv.summary, ensure_ascii=False))
+print("发给模型的角色:", [m["role"] for m in conv.context()])
+print("全量历史仍有", sum(len(t) for t in conv.turns), "条消息")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-校验: 通过
-坏计划: ['有环: 需求拆解 -> 查竞品 -> 写方案 -> 需求拆解']
-坏计划2: ['写方案 依赖了不存在的 调研']
-第 1 批: ['需求拆解']
-第 2 批: ['查技术方案', '查竞品']
-第 3 批: ['估算成本']
-第 4 批: ['写方案']
-串行总耗时: 12s，并行最少: 9s
-关键路径: 需求拆解 -> 查技术方案 -> 估算成本 -> 写方案
-查技术方案失败后: {'估算成本': 'skipped', '写方案': 'skipped', '查技术方案': 'failed', '查竞品': 'ok', '需求拆解': 'ok'}
+第 1 轮后上下文 39 tokens，原文保留 1 轮
+第 2 轮后上下文 63 tokens，原文保留 2 轮
+第 3 轮后上下文 86 tokens，原文保留 3 轮
+  第 4 轮触发压缩：112 -> 70 tokens
+第 4 轮后上下文 70 tokens，原文保留 1 轮
+  第 5 轮触发压缩：97 -> 81 tokens
+第 5 轮后上下文 81 tokens，原文保留 1 轮
+模型调用记录: [{'带旧摘要': False, '新消息数': 6}, {'带旧摘要': True, '新消息数': 2}]
+最终摘要: {"目标": "帮公司选报销系统", "约束": ["预算 3 万以内", "要对接飞书", "50 人规模"], "待办": ["对比 A、B 两家"]}
+发给模型的角色: ['system', 'system', 'user', 'assistant']
+全量历史仍有 10 条消息
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -216,93 +251,92 @@ print("查技术方案失败后:", {k: result[k] for k in sorted(result)})
 
 ```python
 # 运行今天的代码
-for i, b in enumerate(batches(TASKS), 1): ...
-# 第 2 批打印什么？
+print("模型调用记录:", llm.calls)
 ```
 
-- A. 第 2 批: ['查竞品', '查技术方案']
-- B. 第 2 批: ['查技术方案', '查竞品']
-- C. 第 2 批: ['查技术方案', '查竞品', '估算成本']
+- A. [{'带旧摘要': True, '新消息数': 6}]
+- B. [{'带旧摘要': False, '新消息数': 6}, {'带旧摘要': True, '新消息数': 2}]
+- C. [{'带旧摘要': False, '新消息数': 8}, {'带旧摘要': False, '新消息数': 10}]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 2 批是只依赖"需求拆解"的两个任务；代码里对 get_ready() 的结果做了 sorted，中文按 Unicode 码点排序，"技"排在"竞"前面。估算成本依赖查技术方案，要等第 3 批。
+**正确答案：B**。第 4 轮压缩前 3 轮（6 条）；第 5 轮只把第 4 轮这 2 条加上旧摘要发过去，这就是增量摘要。
 
 </details>
 
-### 2. 先作答
-
-print(check({"写方案": (["调研"], 1)}))
-
-- A. []，graphlib 自动处理
-- B. ['写方案 依赖了不存在的 调研']
-- C. 抛出 CycleError
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。graphlib 遇到不认识的依赖会当成新节点加进去，不会报错，所以代码里自己检查依赖是否存在。
-
-</details>
-
-### 3. 看代码，猜输出
+### 2. 看代码，猜输出
 
 ```python
-# "查技术方案"失败后
-result["查竞品"], result["写方案"]
+# 第 5 轮结束后
+print("全量历史仍有", sum(len(t) for t in conv.turns), "条消息")
 ```
 
-- A. ('ok', 'skipped')
-- B. ('skipped', 'skipped')
-- C. ('ok', 'failed')
+- A. 2 条
+- B. 4 条
+- C. 10 条
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。查竞品不依赖查技术方案，照常完成；写方案间接依赖它（经过估算成本），被跳过。
+**正确答案：C**。压缩只改变发给模型的内容，原文一条不删，5 轮共 10 条。
+
+</details>
+
+### 3. 先作答
+
+摘要压缩放在哪个时机，对用户等待时间影响最小？
+
+- A. 本轮回答结束后异步压缩，来不及时用滑动窗口兜底
+- B. 每天凌晨批量压缩
+- C. 每次请求前同步压缩
+
+<details><summary>答案与解析</summary>
+
+**正确答案：A**。同步压缩会让首 token 多等一次模型调用；凌晨批量对正在进行的长对话没用。
 
 </details>
 
 ### 4. 先作答
 
-想让今天的任务整体更快完成，优化哪个任务没有用？
+用户第 1 轮说预算 3 万，摘要里写成了"预算几万"。最有效的预防是？
 
-- A. 查技术方案
-- B. 估算成本
-- C. 查竞品
+- A. 把摘要写得更长
+- B. 结构化摘要 + Prompt 要求数字原样保留 + 原文可回溯
+- C. 不做摘要，全部原文发送
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。查竞品不在关键路径上（它 3 秒，同一批的查技术方案 4 秒 + 估算成本 1 秒），缩短它不影响总耗时。
+**正确答案：B**。固定字段和"原样保留数字"能减少失真，原文全量保留可以在需要时回查。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 为什么要把计划做成 DAG 而不是列表？</summary>
+<details><summary>1. 摘要压缩的流程？</summary>
 
-列表只能串行；DAG 写明依赖，没有依赖的步骤可以并行，总耗时降到关键路径；失败时也能只跳过下游。
-
-</details>
-
-<details><summary>2. 拿到模型生成的 DAG 要校验什么？</summary>
-
-依赖是否存在、有没有环（CycleError）、节点数上限、执行者白名单、id 是否重复；不通过就把错误交回 Planner 重规划。
+超过阈值（如 80%）→ 取游标之后、最近 N 轮之前的消息 + 旧摘要 → 小模型生成结构化摘要 → 移动 summarized_until 游标；原文不删。
 
 </details>
 
-<details><summary>3. 节点失败后怎么处理？</summary>
+<details><summary>2. 为什么要增量摘要？</summary>
 
-只把它的下游标记为 skipped，无关分支照常完成；再对失败节点重试、对失败子图重规划或降级输出。
+每次只处理新挤出去的消息和旧摘要，成本和新增内容成正比，不会随对话变长越来越贵。
+
+</details>
+
+<details><summary>3. 摘要失真怎么防？</summary>
+
+固定字段的结构化摘要、要求数字和专名原样保留、Schema 校验失败就不压缩、原文全量保留可回溯。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 把 `batches` 改成"就绪即执行"：用 `asyncio.sleep(耗时 / 10)` 模拟执行，每个任务完成就 `ts.done(t)` 并派出新就绪的任务，最后打印每个任务的完成顺序；② 验证总耗时接近关键路径（只打印"总耗时约 0.9 秒"这类取整后的结论即可）；③ 给 `check` 加一条"节点数超过 8 个就拒绝"。交付：代码 + 运行输出。
+在今天的代码基础上：① 给摘要加一个"用户偏好"字段，在对话里加一轮"我喜欢简短的回答"，让假模型的第二个回复包含它；② 把 `keep_turns` 改成 2，观察压缩触发的轮次和压缩后的 token 数怎么变；③ 写 3 行结论：keep_turns 调大的好处和代价。交付：代码 + 两次运行的输出 + 结论。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了把 Agent 的计划做成 DAG 并行调度，代码如下（粘贴）。请你当代码评审，问我：模型生成的依赖图不可信时要校验哪些东西、按层调度和就绪即执行的区别、节点失败后的处理策略。每次只问一个问题，听完我的回答再指出漏掉的点，不要直接给完整答案。
+我今天学了长对话的摘要压缩：阈值触发、增量摘要、结构化字段、原文保留。请你扮演面试官，先让我讲一遍整体流程，然后追问：摘要什么时候生成、摘要写错了怎么办、和滑动窗口怎么配合、Agent 长任务里怎么用。一次只问一个问题，等我回答后再点评和追问，不要直接给出答案。
 ```
 
 ## 完成标准（今天算学会的证据）

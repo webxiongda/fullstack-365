@@ -1,9 +1,18 @@
-supervisor -> researcher
-  researcher: 竞品都支持断点续跑
-supervisor -> coder
-  coder: 写了 checkpoint 原型（依据：竞品都支持断点续跑）
-supervisor -> writer
-  writer: 方案文档 3 页
-supervisor -> FINISH
-调度次数: 4 产出: ['coder', 'researcher', 'writer']
-主管犯糊涂时: supervisor -> FINISH（超过调度上限，强制结束） 调度次数: 7
+金额 300
+  手写: ['classify', 'refund', 'refund']
+  图  : ['classify', 'refund', 'refund']
+金额 5000
+  手写: ['classify', 'review', 'refund', 'refund']
+  图  : ['classify', 'review', 'refund', 'refund']
+图的结构（Mermaid 边，实线=固定边，虚线=条件边）:
+  __start__ --> classify;
+  classify -.-> refund;
+  classify -.-> review;
+  refund -.-> __end__;
+  review --> refund;
+  refund -.-> refund;
+图能逐步观察每个节点的输出（stream_mode='updates'）:
+  classify 更新了 ['trace']
+  review   更新了 ['trace']
+  refund   更新了 ['trace', 'tries']
+  refund   更新了 ['trace', 'tries']

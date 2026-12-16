@@ -1,21 +1,21 @@
-# Day 137 · Reducer 与状态合并
+# Day 137 · 混合检索与 RRF 融合
 
-> 第 20 周 · LangGraph（上） ｜ 阶段 P3 · Agent 核心
-> 日期：2027-04-29（周四） ｜ 类型：课程日
+> 第 20 周 · Embedding 与向量检索 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-06（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 LangGraph 的状态合并规则：默认覆盖、用 Annotated 指定 reducer，会用 operator.add、add_messages 和自定义 reducer，能写并行分支再汇合
+**今天学完你要能做到**：能用 RRF 把向量检索和关键词检索的结果融合起来，说清为什么不能直接把两种分数相加
 
-**为什么值得学**：并行检索、多 Agent 写同一份结果、消息历史累积，都靠 reducer；"同一步两个节点写同一个字段会怎样"是 LangGraph 面试的经典追问
+**为什么值得学**：混合检索是生产级 RAG 的标配，也是 M20 的验收项；面试官常问"两路分数量纲不同怎么融合"，RRF 是最稳的标准答案
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 同一个超级步里两个节点写同一个字段会怎样？
-2. add_messages 有哪三种行为？
-3. 自定义 reducer 要注意什么？
+1. 为什么混合检索不直接把两种分数相加？
+2. RRF 怎么算？k 有什么作用？
+3. 混合检索的工程注意点？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,51 +23,64 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Reducer 合并函数 | (旧值, 新值) → 合并后的值，决定多次写入同一个字段时怎么合并 |
-| Annotated | Python 的类型标注语法，`Annotated[list[str], operator.add]` 把 reducer 挂到字段上 |
-| add_messages | 消息列表专用 reducer：新 id 追加、同 id 替换、RemoveMessage 删除 |
-| fan-out / fan-in | 一个节点同时触发多个节点（分叉），多个节点都完成后再进入下一个（汇合） |
-| InvalidUpdateError | 没有 reducer 的字段在同一个超级步被写了多次时抛出的错误 |
-| Overwrite | 绕过 reducer、直接覆盖字段的包装，用来清空累积的列表 |
+| 混合检索 Hybrid Search | 同一个问题同时走向量和关键词两路召回，再合并成一个排序 |
+| 多路召回 | 不止两路也行：向量、BM25、标题匹配、FAQ 库，各取 top N 再融合 |
+| RRF | Reciprocal Rank Fusion 倒数排名融合：每一路排第 r 名，贡献 1/(k+r) 分，只看名次 |
+| k 常数 | RRF 里的平滑参数，论文里用 60；越大，名次之间的差距越小 |
+| min-max 归一化 | 把分数线性缩放到 0～1：(x - 最小) / (最大 - 最小) |
+| 量纲 | 分数的单位和范围；余弦在 -1～1，BM25 没有上限，两者不能直接比 |
 
-**结论**：没写 reducer 的字段**后写覆盖**，而且同一个超级步里只能被写一次，两个并行节点都写就抛 `InvalidUpdateError`；想累积或合并，就用 `Annotated[类型, reducer]` 声明合并方式。前端类比：Redux 里每个 slice 有自己的 reducer；或者 React 的 `setState(prev => [...prev, item])`，用函数式更新避免覆盖别人的修改。
+**结论**：两路检索的分数不在一个尺度上，直接加权会被数值大的一路完全主导。RRF 只看名次：两路都靠前的文档得分最高，不用调权重，不用归一化，是混合检索的默认选择。
 
-**1. 三种常用 reducer**
+**1. 为什么不能直接相加**（今天代码的三种做法）
 
-| 写法 | 效果 | 适合 |
+| 做法 | 结果 | 问题 |
 | --- | --- | --- |
-| 不写（默认） | 新值覆盖旧值；同一步多次写入报错 | question、status、cursor 这类单值 |
-| `Annotated[list, operator.add]` | 列表拼接：旧 + 新 | 检索结果、执行轨迹 trace |
-| `Annotated[list, add_messages]` | 按消息 id 追加、替换、删除 | 对话历史，LangGraph 内置的 MessagesState 就是这个 |
-| 自定义函数 | 任意 (旧, 新) → 值 | 字典合并、去重、取最大值、只保留最近 N 条 |
+| 原始分数 0.5 / 0.5 加权 | d1 6.585、d7 3.365、d3 3.05、d8 1.1 | BM25 分数是十几，余弦不到 1，向量那一路几乎没有发言权；只出现在 BM25 第 4 名的 d8 都排进了前 4 |
+| min-max 归一化后加权 | d7 0.71、d1 0.5 | 能用，但每次查询的最大最小值都不同；d1 在向量里是最后一名，被归一化成 0，等于向量那一路的信息全丢了 |
+| RRF k=60 | d7 0.0323、d1 0.0318 | 两路都出现的文档自然靠前，不用调参 |
 
-**2. 并行分支和汇合**
+**2. RRF 公式**
 
 ```
-g.add_edge(START, "search_kb")                       # START 同时连两个节点 = 分叉
-g.add_edge(START, "search_web")
-g.add_edge(["search_kb", "search_web"], "summarize") # 两个都完成才进入 summarize = 汇合
+RRF(d) = Σ  1 / (k + rank_i(d))       rank 从 1 开始，没出现在某一路就不加
+         i
+d7：向量第 1、BM25 第 3 → 1/61 + 1/63 = 0.0323
+d1：向量第 5、BM25 第 1 → 1/65 + 1/61 = 0.0318
 ```
 
-- 两个检索节点在**同一个超级步**里运行，它们对 `hits` 和 `cost` 的写入在这一步结束时按 reducer 合并。今天的输出是 `['cache:旧结果', 'kb:退款规则', 'web:消费者权益法']`：初始输入的值也参与合并，排在最前。
-- 同一步内多个写入按任务的固定顺序合并，所以多次运行结果一样，测试可以稳定断言。但不要让业务依赖"谁先谁后"，reducer 最好与顺序无关（比如合并后再排序）。
-- 汇合要用 `add_edge([a, b], c)` 这种列表写法。如果写成两条单独的边 a→c、b→c，c 的触发时机会不同，在分支长度不一样时容易出现 c 执行两次。
+- **k 的作用**：k=60 时第 1 名（1/61）和第 5 名（1/65）只差一点，所以"两路都出现"比"某一路第 1"更重要。k=1 时第 1 名得 0.5、第 2 名 0.33，名次差距被放大，更像"谁第 1 听谁的"。一般用 60，不用调。
+- **并列**：今天代码里 d2（向量第 2）和 d3（BM25 第 2）都是 1/62，按 id 排序保证结果稳定。
+- **加权 RRF**：如果评测发现某一路更可靠，可以给每路乘一个权重 wᵢ / (k + r)，但先用不加权的版本建立基线。
 
-**3. add_messages 的细节**
+**3. 在 PostgreSQL 里一条 SQL 做混合检索**
 
-- 新消息 id 不存在就追加；id 已存在就**替换**（今天代码把 a1 的"找到 2 条"替换成"找到 3 条"）；传 `RemoveMessage(id=...)` 就删除。
-- 没有 id 的消息会被自动分配一个 uuid，所以打印消息时不要打印 id（每次都不一样）。今天的代码手动指定了 id，输出才稳定。
-- 删除和替换是做"上下文裁剪"的基础：第 16 周学的消息裁剪、摘要压缩，在 LangGraph 里就是一个节点返回 RemoveMessage 加一条摘要消息。
+```
+WITH vec AS (
+  SELECT id, row_number() OVER (ORDER BY embedding <=> $1) AS r
+  FROM chunks WHERE tenant_id = $3 ORDER BY embedding <=> $1 LIMIT 20
+), kw AS (
+  SELECT id, row_number() OVER (ORDER BY ts_rank_cd(tsv, q) DESC) AS r
+  FROM chunks, websearch_to_tsquery('simple', $2) q
+  WHERE tsv @@ q AND tenant_id = $3 ORDER BY ts_rank_cd(tsv, q) DESC LIMIT 20
+)
+SELECT id, COALESCE(1.0 / (60 + vec.r), 0) + COALESCE(1.0 / (60 + kw.r), 0) AS rrf
+FROM vec FULL OUTER JOIN kw USING (id)
+ORDER BY rrf DESC LIMIT 5;
+```
 
-**4. 自定义 reducer 的规则**
+第 32 周学的窗口函数 `row_number()` 在这里派上用场。也可以在 Python 里分别查两路再融合，好处是两路可以并发（`asyncio.gather`），还能接入不在 PG 里的召回源。Elasticsearch / OpenSearch、Milvus、Weaviate 都内置了 RRF。
 
-- 签名是 `(old, new) -> merged`，必须是**纯函数**，不要原地修改 old，返回新对象。
-- 初始输入也会经过 reducer。今天代码里初始 `cost={"llm": 1}` 和两个节点的结果合并成 `{'llm': 1, 'kb': 3, 'web': 8}`。
-- 累积型字段会越来越长（比如 trace），要有清理手段：1.3.2 提供 `langgraph.types.Overwrite`，节点返回 `{"hits": Overwrite([])}` 可以绕过 reducer 直接重置；也可以写一个只保留最近 N 条的 reducer。
+**4. 工程要点**
 
-**5. 在 YokeAgent 里**：RunState 的 `trace` 和 `messages` 用 reducer 累积，`status`、`cursor` 用默认覆盖；并行调用多个只读工具时，结果写进带 reducer 的 `observations` 字段，再由汇合节点统一交给模型。
+- 每一路取多少：通常各取 20～50 条，融合后取前 20 交给 Rerank（明天），再取前 5 交给大模型。
+- 两路的过滤条件必须一致（租户、知识库、权限），否则一路过滤了一路没过滤，会把别人的文档融合进来。
+- 记录每个结果来自哪一路、各自的名次，评测时才能分析是哪一路漏了。
+- RRF 的分数只能用来排序，不能当"相关度"做阈值判断。阈值要用 Rerank 的分数。
 
-**面试这样答：**LangGraph 的每个状态字段都有合并规则：默认后写覆盖，而且同一个超级步只允许写一次，两个并行节点写同一个普通字段会抛 InvalidUpdateError。需要累积时用 Annotated 给字段挂 reducer，比如 operator.add 拼接列表、add_messages 管理消息历史，它按消息 id 追加、替换或删除；也可以自定义纯函数做字典合并、去重。并行分支是从一个节点连出多条边，汇合用 add_edge 传节点列表，同一步的写入按固定顺序合并，结果可复现。累积字段要有清理手段，比如返回 Overwrite 或写限长的 reducer。
+**在 YokeAgent 里**：知识库检索服务对外只有一个 `search(query, tenant, kb)`，内部并发跑向量和关键词两路，RRF 融合，返回结果里带 `sources: ["vector#1", "bm25#3"]` 方便调试。
+
+**面试这样答：**向量检索的余弦分数挤在零点几，BM25 分数没有上限，直接加权会被 BM25 主导；min-max 归一化依赖每次查询的最大最小值，很不稳定。所以我用 RRF：每一路排第 r 名贡献 1/(60+r)，只看名次不看分数，两路都靠前的文档自然排前面，不需要调权重。实现上两路各取 20 条，可以在 PostgreSQL 里用两个 CTE 加 row_number 和 FULL OUTER JOIN 一条 SQL 完成，也可以 Python 里并发查再融合。注意两路的租户过滤要一致，RRF 分数只用来排序，阈值判断交给后面的 Rerank。
 
 ## 代码：一行一行敲
 
@@ -77,7 +90,7 @@ g.add_edge(["search_kb", "search_web"], "summarize") # 两个都完成才进入 
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day137_reducer.py` | **你的练习文件**，从空行开始自己敲 |
+| `day81_rrf.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -88,134 +101,112 @@ node study-days/day.js 137 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langchain-core==1.9.4 python day137_reducer.py
+python day81_rrf.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 10 | `def merge_dict()` |
-| 14 | `class State` |
-| 21 | `def search_kb()` |
-| 25 | `def search_web()` |
-| 29 | `def summarize()` |
-| 54 | `class Bad` |
+| 11 | `def rrf()` |
+| 20 | `def weighted_raw()` |
+| 30 | `def minmax()` |
+| 35 | `def weighted_norm()` |
 
-### 分段参考（共 11 段，建议每段敲完保存一次）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1 行
 
 ```python
-# Reducer：多个节点写同一个字段时怎么合并（以 langgraph==1.3.2 + langchain-core==1.9.4 为准）
-import operator
-from typing import Annotated, TypedDict
+# 混合检索：向量 + BM25 两路召回，用 RRF 按"名次"融合，避开分数量纲不同的问题
 ```
 
-#### 第 2 段 · 原文件第 5～7 行
+#### 第 2 段 · 原文件第 3～5 行
 
 ```python
-from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
-from langgraph.errors import InvalidUpdateError
-from langgraph.graph import END, START, StateGraph, add_messages
+# 查询："ERR-4031 报错怎么解决"。两路各返回 top 5（文档 id, 分数），分数来自各自的算法
+vector_hits = [("d7", 0.83), ("d2", 0.81), ("d9", 0.80), ("d4", 0.78), ("d1", 0.77)]  # 余弦，挤在 0.7～0.9
+bm25_hits = [("d1", 12.4), ("d3", 6.1), ("d7", 5.9), ("d8", 2.2), ("d5", 1.0)]       # BM25，没有上限
 ```
 
-#### 第 3 段 · 原文件第 10～11 行
+#### 第 3 段 · 原文件第 7～8 行
 
 ```python
-def merge_dict(old: dict, new: dict) -> dict:  # 自定义 reducer：(旧值, 新值) -> 合并后的值
-    return {**old, **new}
+TITLES = {"d1": "ERR-4031：API Key 过期的处理办法", "d7": "常见报错排查指南", "d2": "接口报错怎么联系客服",
+          "d3": "ERR-4031 与 ERR-4032 的区别", "d9": "报错日志在哪里看"}
 ```
 
-#### 第 4 段 · 原文件第 14～18 行
+#### 第 4 段 · 原文件第 11～17 行
 
 ```python
-class State(TypedDict):
-    query: str  # 没写 reducer：后写覆盖前写，同一步两个节点都写会报错
-    hits: Annotated[list[str], operator.add]  # 列表拼接
-    cost: Annotated[dict[str, int], merge_dict]  # 字典合并
-    messages: Annotated[list, add_messages]  # 消息专用：追加、按 id 替换、删除
+def rrf(*rankings: list[tuple[str, float]], k: int = 60) -> list[tuple[str, float]]:
+    # RRF：每一路里排第 r 名（从 1 开始）贡献 1 / (k + r)，只看名次不看分数
+    fused: dict[str, float] = {}
+    for hits in rankings:
+        for rank, (doc, _score) in enumerate(hits, start=1):
+            fused[doc] = fused.get(doc, 0.0) + 1 / (k + rank)
+    return sorted(fused.items(), key=lambda x: (-x[1], x[0]))
 ```
 
-#### 第 5 段 · 原文件第 21～22 行
+#### 第 5 段 · 原文件第 20～27 行
 
 ```python
-def search_kb(s: State) -> dict:
-    return {"hits": ["kb:退款规则"], "cost": {"kb": 3}}
+def weighted_raw(alpha: float = 0.5) -> list[tuple[str, float]]:
+    # 直接按原始分数加权：BM25 的数值大，向量那一路几乎没有发言权
+    s: dict[str, float] = {}
+    for d, v in vector_hits:
+        s[d] = s.get(d, 0) + alpha * v
+    for d, v in bm25_hits:
+        s[d] = s.get(d, 0) + (1 - alpha) * v
+    return sorted(s.items(), key=lambda x: (-x[1], x[0]))
 ```
 
-#### 第 6 段 · 原文件第 25～26 行
+#### 第 6 段 · 原文件第 30～32 行
 
 ```python
-def search_web(s: State) -> dict:
-    return {"hits": ["web:消费者权益法"], "cost": {"web": 8}}
+def minmax(hits: list[tuple[str, float]]) -> dict[str, float]:
+    lo, hi = min(v for _, v in hits), max(v for _, v in hits)
+    return {d: (v - lo) / (hi - lo) for d, v in hits}
 ```
 
-#### 第 7 段 · 原文件第 29～30 行
+#### 第 7 段 · 原文件第 35～41 行
 
 ```python
-def summarize(s: State) -> dict:
-    return {"messages": [AIMessage(content=f"找到 {len(s['hits'])} 条", id="a1")]}
+def weighted_norm(alpha: float = 0.5) -> list[tuple[str, float]]:
+    # 归一化后再加权：能用，但每次查询的 min / max 都不同，一个离群高分会把别人全压扁
+    s: dict[str, float] = {}
+    for hits, w in [(vector_hits, alpha), (bm25_hits, 1 - alpha)]:
+        for d, v in minmax(hits).items():
+            s[d] = s.get(d, 0) + w * v
+    return sorted(s.items(), key=lambda x: (-x[1], x[0]))
 ```
 
-#### 第 8 段 · 原文件第 33～45 行
+#### 第 8 段 · 原文件第 44～53 行
 
 ```python
-g = StateGraph(State)
-g.add_node("search_kb", search_kb)
-g.add_node("search_web", search_web)
-g.add_node("summarize", summarize)
-g.add_edge(START, "search_kb")  # START 同时连两个节点 = 并行分支（fan-out）
-g.add_edge(START, "search_web")
-g.add_edge(["search_kb", "search_web"], "summarize")  # 两个都完成再汇合（fan-in）
-g.add_edge("summarize", END)
-out = g.compile().invoke({"query": "退款", "hits": ["cache:旧结果"], "cost": {"llm": 1},
-                          "messages": [HumanMessage(content="怎么退款", id="h1")]})
-print("hits:", out["hits"])
-print("cost:", out["cost"])
-print("messages:", [(m.id, m.content) for m in out["messages"]])
-```
-
-#### 第 9 段 · 原文件第 47～50 行
-
-```python
-# add_messages 的三种行为：新 id 追加，同 id 替换，RemoveMessage 删除
-old = [HumanMessage(content="怎么退款", id="h1"), AIMessage(content="找到 2 条", id="a1")]
-print("同 id 替换:", [m.content for m in add_messages(old, [AIMessage(content="找到 3 条", id="a1")])])
-print("删除 h1  :", [m.id for m in add_messages(old, [RemoveMessage(id="h1")])])
-```
-
-#### 第 10 段 · 原文件第 53～55 行
-
-```python
-# 反例：没有 reducer 的字段在同一步被两个并行节点写入
-class Bad(TypedDict):
-    query: str
-```
-
-#### 第 11 段 · 原文件第 58～66 行
-
-```python
-bad = StateGraph(Bad)
-bad.add_node("a", lambda s: {"query": "A 改写"})
-bad.add_node("b", lambda s: {"query": "B 改写"})
-bad.add_edge(START, "a")
-bad.add_edge(START, "b")
-try:
-    bad.compile().invoke({"query": "退款"})
-except InvalidUpdateError as e:
-    print("InvalidUpdateError:", str(e).splitlines()[0])
+fmt = lambda res: [(d, round(v, 4)) for d, v in res[:4]]
+print("原始分数加权:", fmt(weighted_raw()))
+print("min-max 后加权:", fmt(weighted_norm()))
+print("RRF k=60:", fmt(rrf(vector_hits, bm25_hits)))
+top = rrf(vector_hits, bm25_hits)[:3]
+for d, _ in top:
+    print(" ", d, TITLES.get(d, "-"))
+# d1 在向量里第 5、BM25 里第 1；d7 两路都靠前（第 1、第 3）
+print("d1 =", round(1 / 65 + 1 / 61, 4), "| d7 =", round(1 / 61 + 1 / 63, 4))
+print("k=1 时:", fmt(rrf(vector_hits, bm25_hits, k=1)))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-hits: ['cache:旧结果', 'kb:退款规则', 'web:消费者权益法']
-cost: {'llm': 1, 'kb': 3, 'web': 8}
-messages: [('h1', '怎么退款'), ('a1', '找到 3 条')]
-同 id 替换: ['怎么退款', '找到 3 条']
-删除 h1  : ['a1']
-InvalidUpdateError: At key 'query': Can receive only one value per step. Use an Annotated key to handle multiple values.
+原始分数加权: [('d1', 6.585), ('d7', 3.365), ('d3', 3.05), ('d8', 1.1)]
+min-max 后加权: [('d7', 0.7149), ('d1', 0.5), ('d2', 0.3333), ('d9', 0.25)]
+RRF k=60: [('d7', 0.0323), ('d1', 0.0318), ('d2', 0.0161), ('d3', 0.0161)]
+  d7 常见报错排查指南
+  d1 ERR-4031：API Key 过期的处理办法
+  d2 接口报错怎么联系客服
+d1 = 0.0318 | d7 = 0.0323
+k=1 时: [('d7', 0.75), ('d1', 0.6667), ('d2', 0.3333), ('d3', 0.3333)]
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -223,113 +214,90 @@ InvalidUpdateError: At key 'query': Can receive only one value per step. Use an 
 ### 1. 看代码，猜输出
 
 ```python
-# 今天的代码：hits 用 operator.add，初始值 ["cache:旧结果"]
-# search_kb 和 search_web 并行写 hits
-print(out["hits"])
+# d7：向量第 1、BM25 第 3；d1：向量第 5、BM25 第 1；k=60
+print(fmt(rrf(vector_hits, bm25_hits))[:2])
 ```
 
-- A. ['kb:退款规则', 'web:消费者权益法']
-- B. ['cache:旧结果', 'kb:退款规则', 'web:消费者权益法']
-- C. ['web:消费者权益法']
+- A. [('d1', 0.0318), ('d7', 0.0323)]
+- B. [('d7', 0.0323), ('d1', 0.0318)]
+- C. [('d1', 6.585), ('d7', 3.365)]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。初始输入也经过 reducer，两个并行节点的结果在这一步结束时拼接到后面。
+**正确答案：B**。d7 = 1/61 + 1/63 = 0.0323，d1 = 1/65 + 1/61 = 0.0318，d7 略高。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-class Bad(TypedDict):
-    query: str        # 没有 reducer
-# 节点 a、b 并行，都返回 {"query": ...}
-```
+原始分数直接 0.5 / 0.5 加权时，为什么 d8（只在 BM25 排第 4）能排进前 4？
 
-- A. 后执行的那个覆盖
-- B. 抛 InvalidUpdateError：Can receive only one value per step
-- C. 两个值拼成列表
+- A. d8 和问题最相关
+- B. BM25 分数数值大，0.5 × 2.2 = 1.1 已经超过向量那一路能贡献的上限（不到 0.5）
+- C. 随机的
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。默认通道同一步只能接收一个值，并行写入要声明 reducer。
+**正确答案：B**。量纲不同，数值大的一路主导结果；这就是要用 RRF 或归一化的原因。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-old = [Human(id="h1"), AI("找到 2 条", id="a1")]
-add_messages(old, [AI("找到 3 条", id="a1")])
-# 结果的 content 列表是？
-```
+RRF 的 k 从 60 改成 1，会怎样？
 
-- A. ['怎么退款', '找到 2 条', '找到 3 条']
-- B. ['怎么退款', '找到 3 条']
-- C. ['找到 3 条']
+- A. 没有变化
+- B. 名次之间的差距被放大，更接近"哪一路排第 1 就听谁的"
+- C. 所有文档得分相同
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。同 id 的消息被替换而不是追加。
+**正确答案：B**。k=1 时第 1 名 0.5、第 2 名 0.33，差距很大；k=60 时差距很小，更看重两路是否都出现。
 
 </details>
 
 ### 4. 先作答
 
-自定义 reducer merge_dict(old, new)，初始 cost={"llm": 1}，两个节点分别返回 {"kb": 3}、{"web": 8}，最终 cost 是？
+混合检索的结果能不能用 RRF 分数 &lt; 0.02 判断"没找到相关内容"？
 
-- A. {'kb': 3, 'web': 8}
-- B. {'llm': 1, 'kb': 3, 'web': 8}
-- C. {'web': 8}
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。初始值参与合并，两个节点的结果依次合并进去。
-
-</details>
-
-### 5. 先作答
-
-trace 用 operator.add 累积，某个节点想把它清空，在 1.3.2 里怎么写？
-
-- A. return {"trace": []}
-- B. return {"trace": Overwrite([])}
-- C. del s["trace"]
+- A. 能
+- B. 不能，RRF 分数只反映名次，不反映相关度；阈值要用 Rerank 的分数
+- C. 只有 k=60 时能
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。返回空列表会被 operator.add 拼接，等于没变；Overwrite 绕过 reducer 直接覆盖。
+**正确答案：B**。不管文档多不相关，总有第 1 名，RRF 分数都差不多。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 同一个超级步里两个节点写同一个字段会怎样？</summary>
+<details><summary>1. 为什么混合检索不直接把两种分数相加？</summary>
 
-没有 reducer 的字段抛 InvalidUpdateError；有 reducer 的字段按 reducer 合并，顺序固定、结果可复现。
-
-</details>
-
-<details><summary>2. add_messages 有哪三种行为？</summary>
-
-新 id 追加，同 id 替换，RemoveMessage 删除；没 id 的消息会自动分配 uuid。
+量纲不同：余弦挤在 0～1，BM25 没有上限，直接加权被 BM25 主导；min-max 依赖每次查询的极值，不稳定。
 
 </details>
 
-<details><summary>3. 自定义 reducer 要注意什么？</summary>
+<details><summary>2. RRF 怎么算？k 有什么作用？</summary>
 
-签名 (旧, 新) → 合并值，必须是纯函数、不原地修改；初始输入也会经过它；累积字段要有 Overwrite 或限长等清理手段。
+每一路排第 r 名贡献 1/(k+r)，对所有路求和；k 常用 60，越大名次差距越小，更看重是否多路都出现。
+
+</details>
+
+<details><summary>3. 混合检索的工程注意点？</summary>
+
+两路各取 20～50 条并发查询；过滤条件必须一致；记录结果来源和名次；RRF 分数只排序不做阈值。
 
 </details>
 
 ## 动手任务
 
-写一个"三路检索"图：`search_kb`、`search_web`、`search_faq` 并行，结果写进 `hits`，然后汇合到 `rerank`。要求：① 自定义 reducer `dedupe_add`，合并时按文档 id 去重并保持首次出现的顺序（让两路返回同一篇文档来验证）；② `rerank` 只保留前 2 条，用 `Overwrite` 写回 hits；③ 用 `add_messages` 维护一条 AI 消息，rerank 后用同一个 id 更新它的内容。交付：代码 + 输出。
+在今天代码上：① 写一个 `weighted_rrf(rankings, weights, k=60)`，给 BM25 一路权重 2.0，看 d1 和 d7 的顺序是否改变；② 加第三路召回"标题匹配"：`[("d3", 1.0), ("d1", 0.9)]`，三路一起 RRF，打印 top 4；③ 用一句话说明：什么情况下你会给某一路加权，依据是什么（提示：评测集）。交付：代码 + 输出 + 结论。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在学 LangGraph 的 reducer：默认覆盖、InvalidUpdateError、operator.add、add_messages、自定义 reducer、Overwrite、并行分支与汇合。请你扮演面试官，从"同一步两个节点写同一个字段会怎样"开始，一路追问到"消息历史太长怎么用 reducer 裁剪""reducer 为什么要是纯函数""并行结果顺序能不能依赖"。每次只问一个问题，我答完你点评并追问更深一层，不要直接讲答案。
+我今天学了混合检索和 RRF，下面是我的代码和三种融合方式的对比输出（粘贴）。请你扮演 RAG 方向的面试官：先让我解释为什么原始分数加权不行；再追问"RRF 的 k 怎么选""三路召回怎么融合""融合后为什么还要 Rerank"。一次一个问题，等我回答后再追问，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

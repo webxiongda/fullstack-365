@@ -1,74 +1,61 @@
-# Agent 间通信：共享状态（黑板）怎么写才不打架——LangGraph 并行写同一个 key 会直接报错，要用 reducer / 命名空间
-import operator
-from typing import Annotated, TypedDict
+# 工具调用节点：假模型节点产出 tool_calls -> ToolNode 执行 -> 结果回到模型（langgraph==1.3.2 + langchain-core==1.9.4）
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import tool
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
 
-from langgraph.errors import InvalidUpdateError
-from langgraph.graph import END, START, StateGraph
-
-
-def build(state_cls: type, researcher, coder, analyst=None):
-    g = StateGraph(state_cls)
-    g.add_node("researcher", researcher)
-    g.add_node("coder", coder)
-    g.add_edge(START, "researcher")
-    g.add_edge(START, "coder")            # 两个子 Agent 同一步并行
-    if analyst:
-        g.add_node("analyst", analyst)
-        g.add_edge(["researcher", "coder"], "analyst")   # 两个都完成才执行（汇合）
-        g.add_edge("analyst", END)
-    return g.compile()
+ORDERS = {"A100": "已发货", "A200": "待付款"}
 
 
-# 1. 错误写法：共享一个普通字段，两个 Agent 同一步都写 → 后写的覆盖谁？LangGraph 直接拒绝
-class Bad(TypedDict):
-    notes: str
+@tool
+def get_order(order_id: str) -> str:
+    """查询订单状态"""
+    if order_id not in ORDERS:
+        raise ValueError(f"订单 {order_id} 不存在")
+    return f"{order_id} {ORDERS[order_id]}"
 
 
-bad = build(Bad, lambda s: {"notes": "竞品支持断点续跑"}, lambda s: {"notes": "原型已跑通"})
-try:
-    bad.invoke({"notes": ""})
-except InvalidUpdateError as e:
-    print("错误写法:", type(e).__name__, "-", str(e).splitlines()[0])
+@tool
+def refund(order_id: str, amount: int) -> str:
+    """发起退款，amount 单位是分"""
+    return f"{order_id} 退款 {amount / 100:.2f} 元已受理"
 
 
-# 2. 正确写法：公共频道用 reducer 追加；各自产物写进自己的命名空间
-def merge(a: dict, b: dict) -> dict:
-    return {**a, **b}
+TOOLS = [get_order, refund]
 
 
-class Good(TypedDict):
-    channel: Annotated[list[str], operator.add]    # 公共频道：大家都能追加的消息
-    artifacts: Annotated[dict[str, str], merge]    # 产物：key = Agent 名，只写自己那格
-    report: str                                    # 只有 analyst 写，不需要 reducer
+def on_tool_error(e: ValueError) -> str:  # 默认只兜住"参数不合法"；业务异常要自己声明，否则整张图崩掉
+    return f"工具报错：{e}。请换个参数或告诉用户。"
 
 
-def analyst(s: Good) -> dict:
-    # 汇合节点读"黑板"上的全部内容，而不是去问每个 Agent
-    return {"report": f"综合 {len(s['channel'])} 条消息、{len(s['artifacts'])} 份产物 -> 建议上线"}
+def fake_model(s: MessagesState) -> dict:
+    """假模型：看最后几条 ToolMessage 决定下一步，结构和真实模型返回的 AIMessage 一样"""
+    results = [m for m in s["messages"] if isinstance(m, ToolMessage)]
+    if not results:  # 第 1 轮：一次返回两个工具调用（并行工具调用）
+        calls = [{"name": "get_order", "args": {"order_id": "A100"}, "id": "c1"},
+                 {"name": "get_order", "args": {"order_id": "A999"}, "id": "c2"}]
+        return {"messages": [AIMessage(content="", tool_calls=calls)]}
+    if len(results) == 2:  # 第 2 轮：看到 A999 报错，只给 A100 退款
+        return {"messages": [AIMessage(content="", tool_calls=[
+            {"name": "refund", "args": {"order_id": "A100", "amount": 2990}, "id": "c3"}])]}
+    return {"messages": [AIMessage(content="A100 已退款 29.90 元；A999 查无此单，请核对单号。")]}
 
 
-good = build(
-    Good,
-    lambda s: {"channel": ["researcher: 竞品支持断点续跑"], "artifacts": {"researcher": "调研.md"}},
-    lambda s: {"channel": ["coder: 原型已跑通"], "artifacts": {"coder": "checkpoint.py"}},
-    analyst,
-)
-out = good.invoke({"channel": [], "artifacts": {}, "report": ""})
-print("频道:", sorted(out["channel"]))
-print("产物:", dict(sorted(out["artifacts"].items())))
-print("报告:", out["report"])
+g = StateGraph(MessagesState)
+g.add_node("model", fake_model)
+g.add_node("tools", ToolNode(TOOLS, handle_tool_errors=on_tool_error))  # 执行 tool_calls，结果包成 ToolMessage
+g.add_edge(START, "model")
+g.add_conditional_edges("model", tools_condition)  # 有 tool_calls 去 tools，否则结束
+g.add_edge("tools", "model")  # 工具结果回到模型：这就是 Agent Loop
+app = g.compile()
 
-
-# 3. 跨进程的黑板（Redis / PostgreSQL）没有 reducer，用版本号做乐观锁，防止"读旧值再覆盖"
-board = {"value": "v1", "version": 1}
-
-
-def write(new: str, read_version: int) -> str:
-    if board["version"] != read_version:
-        return f"冲突：你读到的是版本 {read_version}，当前是 {board['version']}，请重新读取后合并"
-    board.update(value=new, version=read_version + 1)
-    return f"写入成功，版本 -> {board['version']}"
-
-
-print("A 写:", write("A 的结论", read_version=1))
-print("B 写:", write("B 的结论", read_version=1))   # B 也是基于版本 1 改的
+print("工具 Schema:", get_order.name, get_order.args)
+for chunk in app.stream({"messages": [HumanMessage(content="A100 和 A999 帮我退款")]}, stream_mode="updates"):
+    for node, update in chunk.items():
+        for m in update["messages"]:
+            if isinstance(m, AIMessage) and m.tool_calls:
+                print(f"[{node}] 调用", [(c["name"], c["args"]) for c in m.tool_calls])
+            elif isinstance(m, ToolMessage):
+                print(f"[{node}] {m.tool_call_id} status={m.status} -> {m.content}")
+            else:
+                print(f"[{node}] 回答: {m.content}")

@@ -1,20 +1,20 @@
-# Day 215 · 在线评测与 A/B 实验
+# Day 215 · lifespan、CORS 与 OpenAPI 文档
 
-> 第 31 周 · Agent 评测 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-16（周五） ｜ 类型：课程日
+> 第 31 周 · FastAPI 入门 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-23（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用固定的线上数据做一次完整的 A/B 判定：两比例 z 检验、差值置信区间、样本比例检查（SRM）、护栏指标，并算出需要多少样本
+**今天学完你要能做到**：用 lifespan 管理启动和关闭时的资源，配好 CORS，会读和定制 OpenAPI 文档
 
-**为什么值得学**：离线评测集再好也只是"考卷"，用户真实满意度要靠线上实验；面试官会追问"A/B 怎么判断显著、样本够不够、为什么不能提前看结果"
+**为什么值得学**：连接池、模型客户端这类资源要在启动时建、关闭时放；前端联调第一个拦路虎就是 CORS；OpenAPI 文档可以直接生成前端 SDK
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 2 个问题：
 
-1. Agent 的 A/B 实验怎么判定？
-2. 为什么不能中途看到显著就停？
+1. lifespan 和 yield 依赖有什么区别？
+2. CORS 能防止恶意网站调用我的接口吗？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,49 +22,56 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 在线评测 | 在真实流量上收集信号：用户反馈、是否转人工、是否重试、任务是否完成 |
-| A/B 实验 | 把用户随机分成两组，一组用旧版本 A，一组用新版本 B，比较指标 |
-| p 值 | 假设两个版本其实一样，看到这么大（或更大）差异的概率。小于 0.05 一般认为显著 |
-| SRM 样本比例失衡 | 设计 50/50 分流，实际差太多，说明分流或埋点有 bug，结果作废 |
-| 护栏指标 | 不追求提升、但不能变差太多的指标，比如成本、时延、投诉率 |
-| 统计功效（Power） | 如果真的有提升，实验能检测出来的概率，一般要求 80% |
+| lifespan | 应用的"开机 / 关机"钩子，用一个异步上下文管理器写，yield 前开机，yield 后关机 |
+| app.state | 挂在应用上的全局存储，放连接池、配置这类整个进程共用的东西 |
+| CORS | 跨域资源共享：浏览器询问服务器"这个网页能不能读你的响应"的规则 |
+| 预检请求 preflight | 浏览器在真正请求前先发一个 OPTIONS，问"允许吗" |
+| OpenAPI | 描述接口的 JSON 标准，FastAPI 自动生成，/docs 和 /redoc 都基于它 |
 
-**结论**：线上 A/B 的判定顺序是：**先查 SRM**（分流对不对）→ **再看主指标是否显著**（p 值 + 置信区间）→ **最后看护栏**（成本、时延有没有超标）。三关都过才能全量。另外，**样本量要事先算好、到量再看**，不要每天看一次 p 值，看到显著就停。
+**先说结论**：lifespan 管进程级资源（一次创建，所有请求共用），Depends 管请求级资源（每个请求一份）。CORS 是**浏览器**的保护机制，服务器只负责回答"允许谁"。OpenAPI 是 FastAPI 白送的接口契约，前端可以用它生成 TS 类型。
 
-**1. Agent 的线上信号从哪来**
+#### lifespan
 
-| 信号 | 类型 | 说明 |
+```
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.engine = create_async_engine(DB_URL)   # 开机：建连接池
+    app.state.llm = httpx.AsyncClient(timeout=30)     # 开机：建模型客户端
+    yield
+    await app.state.llm.aclose()                      # 关机：按相反顺序释放
+    await app.state.engine.dispose()
+
+app = FastAPI(lifespan=lifespan)
+```
+
+- 旧写法 `@app.on_event("startup")` 已废弃，新项目只用 lifespan。
+- 对照 Node：相当于 `server.listen` 之前建连接，`process.on('SIGTERM')` 里关连接。lifespan 把两半写在一个函数里，变量共享，不容易漏关。
+- 测试时 **TestClient 必须用 with** 才会触发 lifespan。不用 with，`app.state.pool` 根本不存在，接口直接 500。
+- Uvicorn 收到 SIGTERM 会先停止接新请求、等进行中的请求结束，再执行 yield 后面的代码。部署时 docker stop 默认等 10 秒，清理逻辑不要太慢。
+
+#### CORS 三种情况（对照今天的输出）
+
+| 情况 | 服务器返回 | 浏览器行为 |
 | --- | --- | --- |
-| 点赞 / 点踩 | 显式 | 覆盖率低（通常不到 5% 的人会点），且偏向极端体验 |
-| 转人工、重新提问、手动撤销 | 隐式 | 覆盖全量，是 YokeAgent 的主要失败信号 |
-| 任务完成（审批通过、工单关闭） | 业务结果 | 最接近真实价值，但可能延迟几小时才知道 |
-| 线上抽样 + LLM 评委 | 自动打分 | 每天抽 1% 的 Trace 打分，补充没有反馈的部分 |
+| 允许的源发预检 | 200 + Access-Control-Allow-Origin | 放行真正的请求 |
+| 陌生源发预检 | 400，没有允许头 | 真正的请求不会发出 |
+| 陌生源发简单 GET | 200，接口照常执行，但没有允许头 | 请求到了服务器，浏览器不让 JS 读响应 |
 
-今天的"成功"定义为：用户点了"已解决"且没有转人工。定义要**在实验开始前**写好，事后换定义等于作弊。
+第三行是面试常考点：**CORS 拦不住请求到达服务器**，它只拦 JS 读取结果。所以 CORS 不是鉴权，有副作用的接口必须靠登录态和 CSRF 防护。
 
-**2. 今天的判定过程**
+- `allow_credentials=True`（要带 Cookie）时，规范不允许 `Access-Control-Allow-Origin: *`，要写明具体域名。
+- 开发环境写 Vite 的 `http://localhost:5173`，生产环境从配置读真实域名，不要图省事写 *。
+- 如果前后端同域部署（Nginx 把 /api 转发给后端），就不需要 CORS。
 
-- **SRM**：1200 vs 1180，卡方检验 p = 0.682，分流正常。如果 p α/2 + zβ)² × [p₁(1−p₁) + p₂(1−p₂)] / Δ²。今天的结果：检测 +4 个百分点需要每组 2057 个样本，检测 +1 个百分点需要 33868 个。
+#### OpenAPI 文档
 
-- 今天每组只有约 1200，**不到算出来的 2057**。功效不足的实验即使显著，测出来的提升也往往偏大（赢家诅咒），所以要继续跑到量再下结论。
-- **不要偷看（peeking）**：每天看一次 p 值、一显著就停，假阳性率会远超 5%。要么固定样本量，要么用序贯检验这类专门允许中途看的方法。
-- 企业内部工具流量小，一周可能只有几百次 Run。这时 A/B 很难做显著，更实际的做法是**离线评测把关 + 灰度发布（第 33 周）+ 盯住转人工率**。
+`FastAPI(title=..., version=...)` 写进文档 info；路由上的 `tags` 分组、`summary` 写标题、函数 docstring 写描述。`app.openapi()` 返回完整 JSON，`/openapi.json` 可以直接下载。前端用 openapi-typescript 生成类型，接口字段改了，前端 tsc 会报错，联调问题提前暴露。生产环境如果不想公开文档，可以 `FastAPI(docs_url=None, redoc_url=None)`。
 
-**4. 随机分到哪一组**
+#### 在 YokeAgent 里
 
-```
-def bucket(user_id: str, exp: str, ratio: float = 0.5) -> str:
-    h = int(hashlib.sha256(f"{exp}:{user_id}".encode()).hexdigest(), 16) % 10000
-    return "B" if h < ratio * 10000 else "A"   # 同一用户永远在同一组，换实验名重新打散
-```
+lifespan 里建 PostgreSQL 连接池（下周）、Redis 客户端（第 33 周）和模型网关客户端（第 19 周）；React 控制台用 OpenAPI 生成的类型调用接口。
 
-按**用户**分组而不是按请求，否则同一个人一会儿用 A 一会儿用 B，体验和数据都乱。多租户场景按**租户**分组更稳（第 7 周的租户隔离）。
-
-**5. 离线和在线的关系**
-
-离线评测回答"有没有变差"，快、便宜、能进 CI；在线实验回答"用户是不是真的更满意"，慢、贵、有风险。线上发现的 bad case 要回流成离线用例（第 212 天），离线分数和线上指标长期对不上，说明评测集已经偏离真实流量。
-
-**面试这样答：**离线评测只能保证不退化，用户满意度要靠线上实验。我按用户哈希分组，主指标在实验前定义好，比如"点了已解决且没转人工"。判定分三步：先做 SRM 检查确认分流正常，再用两比例 z 检验看主指标的 p 值和差值置信区间，最后看成本、P95 时延这些护栏指标。样本量事先按最小可检测提升算好，到量再看，不在中途看到显著就停。流量小的内部场景，我更依赖离线评测加灰度发布，并把线上 bad case 回流成离线用例。
+**面试这样答：**lifespan 是 FastAPI 的应用生命周期钩子，用异步上下文管理器写，yield 前创建连接池等进程级资源，yield 后释放，替代了废弃的 on_event。CORS 是浏览器机制，服务端通过 CORSMiddleware 回答允许的源、方法和头，预检不通过时请求不会发出，但简单请求仍会到达服务器，所以 CORS 不能当鉴权用。OpenAPI 文档由类型注解自动生成，可以给前端生成类型，减少联调成本。
 
 ## 代码：一行一行敲
 
@@ -74,7 +81,7 @@ def bucket(user_id: str, exp: str, ratio: float = 0.5) -> str:
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day215_ab_test.py` | **你的练习文件**，从空行开始自己敲 |
+| `day33_lifespan_cors.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -85,174 +92,192 @@ node study-days/day.js 215 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day215_ab_test.py
+uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 python day33_lifespan_cors.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 10 | `def two_prop_z()` |
-| 18 | `def srm_p()` |
-| 24 | `def sample_size()` |
+| 11 | `def lifespan()` |
+| 31 | `def pool_status()` |
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 7 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 在线 A/B：用固定的线上数据算显著性、置信区间、样本比例检查（SRM）、护栏指标和所需样本量
-from math import ceil, sqrt
-from statistics import NormalDist
+"""lifespan 管理启动和关闭、CORS 预检、OpenAPI 文档"""
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
 ```
 
-#### 第 2 段 · 原文件第 5～8 行
+#### 第 2 段 · 原文件第 5～7 行
 
 ```python
-N = NormalDist()
-# 线上一周的数据（固定值）：成功 = 用户点了"已解决"且没有转人工
-A = {"name": "A 现网 prompt-v3", "n": 1200, "ok": 816, "cost": 0.210, "p95_s": 18.0}
-B = {"name": "B 新版 prompt-v4", "n": 1180, "ok": 850, "cost": 0.226, "p95_s": 24.5}
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.testclient import TestClient
 ```
 
-#### 第 3 段 · 原文件第 10～16 行
+#### 第 3 段 · 原文件第 10～17 行
 
 ```python
-def two_prop_z(a: dict, b: dict) -> tuple[float, float, float, float]:
-    p1, p2 = a["ok"] / a["n"], b["ok"] / b["n"]
-    pool = (a["ok"] + b["ok"]) / (a["n"] + b["n"])                  # H0 下两组成功率相同
-    z = (p2 - p1) / sqrt(pool * (1 - pool) * (1 / a["n"] + 1 / b["n"]))
-    p_value = 2 * (1 - N.cdf(abs(z)))                                # 双侧检验
-    se = sqrt(p1 * (1 - p1) / a["n"] + p2 * (1 - p2) / b["n"])       # 差值的标准误（不合并）
-    return p2 - p1, z, p_value, se
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # yield 之前：启动时执行一次（建连接池、加载模型配置）
+    print("[启动] 创建连接池")
+    app.state.pool = {"size": 5, "in_use": 0}
+    yield
+    # yield 之后：关闭时执行一次（释放连接、等待任务收尾）
+    print("[关闭] 释放连接池")
 ```
 
-#### 第 4 段 · 原文件第 18～22 行
+#### 第 4 段 · 原文件第 20～27 行
 
 ```python
-def srm_p(a: dict, b: dict) -> float:
-    # 样本比例检查：设计是 50/50 分流，实际差太多说明分流或埋点有 bug，结果不可信
-    exp = (a["n"] + b["n"]) / 2
-    chi2 = ((a["n"] - exp) ** 2 + (b["n"] - exp) ** 2) / exp
-    return 2 * (1 - N.cdf(sqrt(chi2)))                               # 自由度 1 的卡方 = z 的平方
+app = FastAPI(title="YokeAgent API", version="0.1.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],  # 前端 Vite 开发地址，生产写真实域名
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 ```
 
-#### 第 5 段 · 原文件第 24～27 行
+#### 第 5 段 · 原文件第 30～32 行
 
 ```python
-def sample_size(p1: float, lift: float, alpha: float = 0.05, power: float = 0.8) -> int:
-    p2, za, zb = p1 + lift, N.inv_cdf(1 - alpha / 2), N.inv_cdf(power)
-    var = p1 * (1 - p1) + p2 * (1 - p2)
-    return ceil((za + zb) ** 2 * var / lift ** 2)                    # 每组需要的样本数
+@app.get("/pool", tags=["system"], summary="连接池状态")
+def pool_status(request: Request) -> dict:
+    return request.app.state.pool
 ```
 
-#### 第 6 段 · 原文件第 29～38 行
+#### 第 6 段 · 原文件第 35～50 行
 
 ```python
-diff, z, p, se = two_prop_z(A, B)
-print(f"{A['name']}: {A['ok'] / A['n']:.1%}   {B['name']}: {B['ok'] / B['n']:.1%}")
-print(f"差值 {diff:+.2%}  z={z:.2f}  p={p:.4f}  95% 区间 [{diff - 1.96 * se:+.2%}, {diff + 1.96 * se:+.2%}]")
-print(f"SRM 检查 p={srm_p(A, B):.3f} ->", "分流正常" if srm_p(A, B) > 0.01 else "分流异常，结果作废")
-guards = {"单任务成本": (A["cost"], B["cost"], 0.10), "P95 时延": (A["p95_s"], B["p95_s"], 0.20)}
-for k, (va, vb, limit) in guards.items():
-    change = vb / va - 1
-    print(f"护栏 {k}: {va} -> {vb} ({change:+.1%}) 上限 +{limit:.0%}", "✅" if change <= limit else "❌")
-print("每组至少需要样本（检测 +4 个百分点）:", sample_size(0.68, 0.04))
-print("每组至少需要样本（检测 +1 个百分点）:", sample_size(0.68, 0.01))
+print("创建 TestClient 之前")
+with TestClient(app) as client:  # with 才会触发 lifespan
+    print("GET /pool", client.get("/pool").json())
+    ok = client.options(
+        "/pool",
+        headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
+    )
+    print("预检(允许的源)", ok.status_code, ok.headers.get("access-control-allow-origin"))
+    bad = client.options(
+        "/pool",
+        headers={"Origin": "http://evil.com", "Access-Control-Request-Method": "GET"},
+    )
+    print("预检(陌生的源)", bad.status_code, bad.headers.get("access-control-allow-origin"))
+    simple = client.get("/pool", headers={"Origin": "http://evil.com"})
+    print("简单请求(陌生的源)", simple.status_code, simple.headers.get("access-control-allow-origin"))
+    spec = app.openapi()
+```
+
+#### 第 7 段 · 原文件第 51～53 行
+
+```python
+    op = spec["paths"]["/pool"]["get"]
+    print("OpenAPI", spec["openapi"], spec["info"], op["tags"], op["summary"])
+print("TestClient 已退出")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-A 现网 prompt-v3: 68.0%   B 新版 prompt-v4: 72.0%
-差值 +4.03%  z=2.15  p=0.0318  95% 区间 [+0.36%, +7.71%]
-SRM 检查 p=0.682 -> 分流正常
-护栏 单任务成本: 0.21 -> 0.226 (+7.6%) 上限 +10% ✅
-护栏 P95 时延: 18.0 -> 24.5 (+36.1%) 上限 +20% ❌
-每组至少需要样本（检测 +4 个百分点）: 2057
-每组至少需要样本（检测 +1 个百分点）: 33868
+创建 TestClient 之前
+[启动] 创建连接池
+GET /pool {'size': 5, 'in_use': 0}
+预检(允许的源) 200 http://localhost:5173
+预检(陌生的源) 400 None
+简单请求(陌生的源) 200 None
+OpenAPI 3.1.0 {'title': 'YokeAgent API', 'version': '0.1.0'} ['system'] 连接池状态
+[关闭] 释放连接池
+TestClient 已退出
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 今天的结果：p = 0.0318，95% 区间 [+0.36%, +7.71%]，P95 时延 +36.1%（上限 +20%）。应该？
+```python
+lifespan 里设置了 app.state.pool。
+client = TestClient(app, raise_server_exceptions=False)
+# 不用 with
+client.get("/pool").status_code 是？
+```
 
-- A. 显著提升，直接全量
-- B. 主指标显著但护栏不过，不能直接全量，先查时延原因
-- C. p 值太大，实验失败
+- A. 200
+- B. 500
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。三关要都过：SRM、主指标、护栏。时延涨了 36%，用户体验会变差。
+**正确答案：B**。不用 with 不会触发 lifespan，app.state.pool 不存在，接口报错。我实际运行得到 500；改成 with TestClient(app) 后返回 {"pool": 1}。
 
 </details>
 
 ### 2. 先作答
 
-设计 50/50 分流，跑完 A 组 1200 人、B 组 1000 人，SRM 检查 p &lt; 0.001，应该？
+陌生源 http://evil.com 发了一个简单 GET 请求，服务端接口会执行吗？
 
-- A. 用这批数据算显著性
-- B. 结果作废，先查分流或埋点是不是有 bug
-- C. 把 A 组随机删掉 200 人
+- A. 不会，CORS 在服务端拦住了
+- B. 会执行，只是响应里没有允许头，浏览器不让 JS 读
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。样本比例失衡说明某种请求在一组里丢了（比如 B 报错没埋点），任何结论都不可信。
+**正确答案：B**。今天的输出：简单请求(陌生的源) 200 None。CORS 只限制读取，不能当作鉴权。
 
 </details>
 
 ### 3. 先作答
 
-每天看一次 p 值，第 3 天看到 p = 0.04 就停止实验并全量。问题在哪？
+allow_credentials=True 时，Access-Control-Allow-Origin 能返回 * 吗？
 
-- A. 没有问题
-- B. 偷看（peeking）会让假阳性率远超 5%
-- C. 应该第 2 天就停
+- A. 能
+- B. 不能，必须是具体的源
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。多次检验、遇到显著就停，相当于给了随机波动很多次"中奖"机会。要固定样本量或用序贯检验。
+**正确答案：B**。规范规定带凭据的跨域请求不接受通配符，所以 allow_origins 要写具体域名。
 
 </details>
 
 ### 4. 先作答
 
-为什么 A/B 分组要按用户（或租户）而不是按每次请求随机？
+lifespan 里 yield 之后的代码什么时候执行？
 
-- A. 实现更简单
-- B. 同一个人在 A、B 之间来回切，体验混乱，指标也互相污染
-- C. 按请求分组样本更少
+- A. 每个请求结束后
+- B. 应用关闭时执行一次
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。用户级分组保证一致的体验；多租户产品按租户分组更稳。
+**正确答案：B**。lifespan 是进程级的，开机和关机各执行一次；每个请求的清理用 yield 依赖。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 的 A/B 实验怎么判定？</summary>
+<details><summary>1. lifespan 和 yield 依赖有什么区别？</summary>
 
-先 SRM 检查分流，再看主指标的 p 值和差值置信区间，最后看成本、时延等护栏指标，三关都过才全量。
+lifespan 管进程级资源，启动和关闭各执行一次；yield 依赖管请求级资源，每个请求执行一次。
 
 </details>
 
-<details><summary>2. 为什么不能中途看到显著就停？</summary>
+<details><summary>2. CORS 能防止恶意网站调用我的接口吗？</summary>
 
-多次偷看会让假阳性率远超设定的 5%；样本量要事先按最小可检测提升算好，到量再判。
+不能完全防止。简单请求仍会到达服务器并执行，CORS 只阻止浏览器 JS 读取响应，副作用要靠鉴权和 CSRF 防护。
 
 </details>
 
 ## 动手任务
 
-给 YokeAgent 写一份 A/B 实验方案 `docs/ab/prompt-v4.md`：主指标定义、护栏指标和上限、分组方式（按租户还是用户、为什么）、用今天的 `sample_size` 算出需要多少样本和要跑几天（按你预估的日活）、提前停止的规则。再把今天的数据改成 A 组 1200、B 组 1000，跑一遍看 SRM 的结论。
+给 YokeAgent 加 `src/yoke/api/app.py` 的 `create_app()` 工厂函数：① lifespan 里创建一个假的连接池对象放进 `app.state`，关闭时打印日志；② CORS 允许的源从环境变量 `YOKE_CORS_ORIGINS` 读（逗号分隔）；③ 给所有路由加 tags 和 summary；④ 用 `npx openapi-typescript http://127.0.0.1:8000/openapi.json -o api.d.ts` 生成前端类型，看一眼生成的 AgentOut 类型。交付：代码 + api.d.ts。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在为一个企业内部 Agent 平台设计 A/B 实验（下面粘贴方案）。请你扮演数据科学家，逐条追问：主指标定义能不能被操纵、样本量和实验时长是否合理、流量太小怎么办、有没有 SRM 和偷看的风险、护栏指标选得对不对。每次问一个问题，等我回答后再追问，不要直接给出完整方案。
+我是前端转 AI 全栈，今天学了 FastAPI 的 lifespan、CORS 和 OpenAPI。请你问我 3 个问题：一个让我区分 lifespan 和依赖注入的资源管理，一个 CORS 的场景题（比如"为什么接口被执行了但前端报跨域错误"），一个关于 OpenAPI 在前后端协作中的用法。一次只问一个，听完我的回答再追问一层，最后再点评，不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

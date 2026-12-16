@@ -1,21 +1,21 @@
-# Day 053 · Linux 常用命令与 Nginx 反向代理
+# Day 053 · 分页插件、逻辑删除与深分页
 
-> 第 8 周 · 异步任务与部署 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-02-04（周四） ｜ 类型：课程日
+> 第 8 周 · MyBatis 与事务 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-11（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用常用 Linux 命令在服务器上排查问题，写出支持 HTTPS 和 SSE 的 Nginx 反向代理配置，分清 502 和 504
+**今天学完你要能做到**：会用 MyBatis-Plus 分页插件和逻辑删除，知道深分页为什么慢、怎么优化
 
-**为什么值得学**：上线后出问题第一反应是上服务器看进程、端口、日志；Nginx 是所有流量的入口，SSE 流式输出被 Nginx 缓冲住是 AI 应用最常见的部署坑
+**为什么值得学**：列表页分页是每个后台必做的功能；"深分页优化"和"逻辑删除的唯一索引冲突"是面试常考的工程题
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 线上接口不通，排查顺序？
-2. Nginx 代理 SSE 要注意什么？
-3. 502 和 504 的区别？
+1. MP 分页插件的原理？
+2. 深分页怎么优化？
+3. 逻辑删除有什么坑？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,91 +23,56 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 反向代理 | 用户只访问 Nginx，Nginx 再把请求转给后面的应用，用户不知道后面有谁 |
-| upstream | Nginx 里定义的一组后端地址，可以做负载均衡 |
-| location | 按 URL 路径匹配规则，决定这个请求怎么处理 |
-| proxy_buffering | Nginx 是否先把后端响应攒起来再发给客户端，流式输出必须关掉 |
-| 502 / 504 | 502 是后端连不上或挂了；504 是后端太慢、超过了等待时间 |
-| systemd / journalctl | Linux 管理常驻服务的工具和看它日志的命令，类似 pm2 和 pm2 logs |
+| @Bean | 见第 31 天：在配置类里把方法返回的对象注册给容器 |
+| MyBatis 拦截器 | SQL 执行前后插入逻辑的扩展点，分页插件靠它改写 SQL |
 
-**结论**：线上排查按"**进程在不在 → 端口通不通 → 日志说了什么 → 资源够不够**"的顺序。Nginx 负责 HTTPS、静态文件、反向代理和限流；配置 AI 接口时记住三件事：**传真实 IP、关缓冲、调大超时**。
-
-**1. 排查必备命令**
-
-| 想知道什么 | 命令 |
-| --- | --- |
-| 进程在不在 | `ps aux \| grep uvicorn`、`docker compose ps`、`systemctl status nginx` |
-| 端口谁在监听 | `ss -lntp \| grep 8000`、`lsof -i :8000` |
-| 接口通不通 | `curl -i http://127.0.0.1:8000/health`（先在服务器本机测，再从外网测） |
-| 看日志 | `tail -f /var/log/nginx/error.log`、`docker compose logs -f --tail 100 api`、`journalctl -u nginx -f` |
-| 资源够不够 | `top` / `htop`（CPU）、`free -h`（内存）、`df -h`（磁盘）、`du -sh /var/lib/docker` |
-| 日志统计 | `awk '{print $9}' access.log \| sort \| uniq -c \| sort -rn`（按状态码计数，今天的 Python 代码做的就是这件事） |
-| 搜关键字 | `grep -n "Traceback" app.log \| tail`、`grep -c " 502 " access.log` |
-| 权限 | `chmod 600 .env`（只有自己能读写）、`chown -R app:app /opt/yoke` |
-
-磁盘满是最隐蔽的故障：日志写不进去、数据库起不来。Docker 日志默认不轮转，要在 compose 里给服务配 `logging: { options: { max-size: "10m", max-file: "3" } }`。
-
-**2. YokeAgent 的 Nginx 配置**
+**结论**：分页插件做的事就是把一条查询改写成两条：先 `COUNT` 出总数，再拼上 `LIMIT offset, size` 查当前页。逻辑删除插件把 DELETE 改写成 `UPDATE ... SET deleted = 1`，并在所有查询后面自动加 `deleted = 0`。
 
 ```
-upstream yoke_api {
-    server 127.0.0.1:8000;          # compose 里 Nginx 也是容器时写 api:8000
-    keepalive 32;
-}
-server {
-    listen 80;
-    server_name yoke.example.com;
-    return 301 https://$host$request_uri;          # HTTP 全部跳 HTTPS
-}
-server {
-    listen 443 ssl;
-    http2 on;
-    server_name yoke.example.com;
-    ssl_certificate     /etc/nginx/certs/fullchain.pem;
-    ssl_certificate_key /etc/nginx/certs/privkey.pem;
-    client_max_body_size 20m;                      # 允许上传 20MB 的文档
-
-    location = /health { proxy_pass http://yoke_api; access_log off; }
-
-    location /api/ {
-        proxy_pass http://yoke_api;                # 不带结尾斜杠：/api/agents 原样转发
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;   # 不传的话，应用里看到的 IP 全是 Nginx 的
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 120s;
+@Configuration
+public class MybatisPlusConfig {
+    @Bean
+    public MybatisPlusInterceptor mybatisPlusInterceptor() {
+        MybatisPlusInterceptor i = new MybatisPlusInterceptor();
+        i.addInnerInterceptor(new PaginationInnerInterceptor(DbType.MYSQL));
+        return i;
     }
-    location /api/runs/ {                          # SSE 流式事件
-        proxy_pass http://yoke_api;
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_buffering off;                       # 关缓冲，否则前端要等全部生成完才一次性收到
-        proxy_cache off;
-        proxy_read_timeout 3600s;                  # 长连接，默认 60 秒会被断开 → 504
-    }
-    location / { root /var/www/yoke; try_files $uri /index.html; }   # 前端 SPA
 }
+// 使用：current 从 1 开始
+Page<Article> page = articleMapper.selectPage(new Page<>(3, 10),
+        new LambdaQueryWrapper<Article>().orderByDesc(Article::getId));
+page.getRecords(); page.getTotal(); page.getPages();
 ```
 
-改完先 `nginx -t` 检查语法，再 `nginx -s reload` 平滑重载。后端也可以在响应头里加 `X-Accel-Buffering: no`，单独关掉某个响应的缓冲。证书用 certbot / acme.sh 申请 Let's Encrypt，或者阿里云免费证书。
+```
+# application.yml 开启逻辑删除
+mybatis-plus:
+  global-config:
+    db-config:
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+```
 
-**3. location 匹配规则（面试常考）**：`=` 精确匹配优先级最高；然后找最长的前缀，如果它带 `^~` 就直接用；否则按书写顺序试正则 `~` / `~*`，第一个命中的胜出；都不命中才用最长前缀。今天代码第二部分模拟了这套规则。
+**分页插件原理**：它是 MyBatis 的拦截器，在 SQL 执行前拦下来改写。`offset = (current - 1) × size`，总页数 = total ÷ size 向上取整。前端类比：和 axios 拦截器统一加 header 是一个思路。
 
-**4. proxy_pass 结尾斜杠**：`location /api/ { proxy_pass http://up; }` 转发 `/api/agents`；写成 `proxy_pass http://up/;` 会把 `/api/` 替换成 `/`，后端收到 `/agents`。很多 404 都是这个斜杠造成的。
+**深分页为什么慢**：`LIMIT 1000000, 10` 要先扫过前 100 万行再丢掉，只留 10 行。页数越深越慢。优化办法：
 
-**5. 502 和 504 怎么查**
-
-| 状态码 | 意思 | 先查什么 |
+| 方案 | 做法 | 适用 |
 | --- | --- | --- |
-| 502 Bad Gateway | Nginx 连不上后端，或后端连接被重置 | 后端进程挂了没有、端口对不对、容器是不是在重启（`docker compose ps`） |
-| 504 Gateway Timeout | 后端连上了但超过 proxy_read_timeout 还没响应 | 慢查询、调大模型太久、SSE 没调大超时 |
-| 499 | 客户端自己先断开了（Nginx 特有） | 前端超时太短、用户点了停止 |
+| 游标分页 | `WHERE id > 上一页最后的 id ORDER BY id LIMIT 10` | 信息流、"加载更多"，不能跳页。按新到旧展示（`ORDER BY id DESC`）时方向反过来：`WHERE id < 上一页最后的 id ORDER BY id DESC LIMIT 10` |
+| 延迟关联 | 先在索引上查出 10 个 id，再 JOIN 回表取整行 | 必须支持跳页的后台 |
+| 限制最大页数 | 只允许翻前 100 页，再往后引导用搜索 | 搜索结果页 |
+| 不查总数 | `page.setSearchCount(false)` | 大表 COUNT 很慢时 |
 
-FastAPI 在 Nginx 后面时，用 `uvicorn --proxy-headers --forwarded-allow-ips="*"`（或只填 Nginx 的 IP），`request.client.host` 才是用户真实 IP，否则 M7 的登录限流会把所有人当成同一个 IP。
+**逻辑删除的利弊**：
 
-**面试这样答：**线上排查我按进程、端口、日志、资源的顺序：ps 或 docker compose ps 看进程，ss -lntp 看端口，curl 在本机测接口，tail 和 docker logs 看日志，top、free、df 看资源。Nginx 做 HTTPS 终止和反向代理，要传 X-Real-IP 和 X-Forwarded-For，SSE 接口关掉 proxy_buffering 并调大 proxy_read_timeout。502 是后端连不上，先看进程和端口；504 是后端超时，先看慢请求和超时配置。
+- 好处：数据可恢复、可审计，订单、用户这类数据一般不允许物理删除。
+- 坑 1：**唯一索引冲突**。用户名 bear 删除后再注册 bear，唯一索引 `(username)` 冲突。做法是把删除标记改成删除时间或 id，唯一索引建在 `(username, deleted)` 上，删除时 `deleted = id`。和上面的全局配置怎么配合：未删除值仍是 0，查询条件 `deleted = 0` 不变；只是已删除值从 1 换成 id。全局 `logic-delete-value: 1` 给普通表用，需要唯一索引的表在实体字段上用 `@TableLogic(value = "0", delval = "id")` 单独覆盖，接入后看一眼 SQL 日志，确认生成的是 `SET deleted = id`。
+- 坑 2：自己写的 XML SQL **不会**自动加 deleted = 0，要手动加。
+- 坑 3：表越来越大，要定期归档冷数据。
+
+**面试这样答：**MP 的分页插件是 MyBatis 拦截器，执行前把 SQL 改写成 COUNT 和 LIMIT 两条。深分页慢是因为 LIMIT 大 offset 要先扫描再丢弃前面的行，我会优先用 id 游标分页，必须跳页时用延迟关联先查 id，再限制最大页数。逻辑删除把 DELETE 改成 UPDATE 标记，查询自动带 deleted = 0；要注意唯一索引冲突，可以把删除标记存成 id 并建联合唯一索引，手写 XML 也要记得加条件。
 
 ## 代码：一行一行敲
 
@@ -116,8 +81,8 @@ FastAPI 在 Nginx 后面时，用 `uvicorn --proxy-headers --forwarded-allow-ips
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day53_nginx_log.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `PageDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -128,200 +93,195 @@ node study-days/day.js 53 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day53_nginx_log.py
+java PageDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 39 | `def match()` |
+#### 第 1 段 · 原文件第 1～2 行
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～3 行
-
-```python
-# ① 分析 Nginx access.log（等价于 awk / sort / uniq 那套命令）② 模拟 location 匹配规则
-import re
-from collections import Counter
+```java
+import java.util.*;
+import java.util.stream.*;
 ```
 
-#### 第 2 段 · 原文件第 5～17 行
+#### 第 2 段 · 原文件第 4～6 行
 
-```python
-# log_format 里加了 $request_time（秒），排查慢请求必备
-LOG = """\
-1.2.3.4 - - [12/Dec/2026:10:00:01 +0800] "GET /api/agents HTTP/1.1" 200 512 0.031
-1.2.3.4 - - [12/Dec/2026:10:00:02 +0800] "POST /api/login HTTP/1.1" 401 64 0.120
-5.6.7.8 - - [12/Dec/2026:10:00:02 +0800] "GET /api/agents/a1 HTTP/1.1" 200 256 0.012
-1.2.3.4 - - [12/Dec/2026:10:00:03 +0800] "POST /api/login HTTP/1.1" 429 48 0.002
-9.9.9.9 - - [12/Dec/2026:10:00:04 +0800] "POST /api/runs HTTP/1.1" 502 157 0.001
-5.6.7.8 - - [12/Dec/2026:10:00:05 +0800] "GET /api/runs/r1/events HTTP/1.1" 504 157 60.002
-1.2.3.4 - - [12/Dec/2026:10:00:06 +0800] "GET /health HTTP/1.1" 200 15 0.001
-5.6.7.8 - - [12/Dec/2026:10:00:07 +0800] "GET /api/agents HTTP/1.1" 200 512 0.045
-"""
-PAT = re.compile(r'(\S+) .*?"(\w+) (\S+) [^"]+" (\d{3}) \d+ ([\d.]+)')
-rows = [PAT.match(line).groups() for line in LOG.splitlines()]
+```java
+public class PageDemo {
+    record Row(long id, String title, int deleted) {}
+    record Page(long current, long size, long total, long pages, List<Long> ids) {}
 ```
 
-#### 第 3 段 · 原文件第 19～25 行
+#### 第 3 段 · 原文件第 8 行
 
-```python
-status = Counter(r[3] for r in rows)
-print("状态码:", dict(sorted(status.items())))
-print("请求最多的 IP:", Counter(r[0] for r in rows).most_common(1))
-print("5xx:", [(r[2], r[3]) for r in rows if r[3].startswith("5")])
-times = sorted(float(r[4]) for r in rows)
-p95 = times[min(len(times) - 1, int(len(times) * 0.95))]
-print("最慢请求:", max(rows, key=lambda r: float(r[4]))[2], "p95 耗时:", p95)
+```java
+    static List<Row> table = new ArrayList<>();
 ```
 
-#### 第 4 段 · 原文件第 28～36 行
+#### 第 4 段 · 原文件第 10～11 行
 
-```python
-# Nginx location 选择规则：= 精确 > ^~ 最长前缀 > 正则（按书写顺序）> 普通最长前缀
-LOCATIONS = [
-    ("=", "/health"),
-    ("^~", "/static/"),
-    ("~", r"\.(png|jpg)$"),
-    ("", "/api/"),
-    ("", "/api/runs/"),
-    ("", "/"),
-]
+```java
+    // 模拟逻辑删除插件：所有查询自动拼上 deleted = 0
+    static String withLogicDelete(String sql) { return sql + " WHERE deleted = 0"; }
 ```
 
-#### 第 5 段 · 原文件第 39～50 行
+#### 第 5 段 · 原文件第 13～26 行
 
-```python
-def match(uri: str) -> str:
-    for mod, p in LOCATIONS:
-        if mod == "=" and uri == p:
-            return f"= {p}"
-    prefixes = [(mod, p) for mod, p in LOCATIONS if mod in ("", "^~") and uri.startswith(p)]
-    longest = max(prefixes, key=lambda x: len(x[1]))
-    if longest[0] == "^~":
-        return f"^~ {longest[1]}"  # 命中 ^~ 就不再看正则
-    for mod, p in LOCATIONS:
-        if mod == "~" and re.search(p, uri):
-            return f"~ {p}"
-    return longest[1]
+```java
+    // 模拟分页插件：一条 SQL 拆成 count 查询 + LIMIT 查询
+    static Page selectPage(String sql, long current, long size) {
+        String real = withLogicDelete(sql);
+        String countSql = "SELECT COUNT(*) FROM (" + real + ") t";
+        long offset = (current - 1) * size;                       // 第 3 页、每页 10 条 → 跳过 20 条
+        String pageSql = real + " LIMIT " + offset + ", " + size;
+        System.out.println(countSql);
+        System.out.println(pageSql);
+        List<Row> alive = table.stream().filter(r -> r.deleted() == 0).toList();
+        long total = alive.size();
+        List<Long> ids = alive.stream().skip(offset).limit(size).map(Row::id).toList();
+        long pages = (total + size - 1) / size;                   // 向上取整
+        return new Page(current, size, total, pages, ids);
+    }
 ```
 
-#### 第 6 段 · 原文件第 53～54 行
+#### 第 6 段 · 原文件第 28～32 行
 
-```python
-for uri in ["/health", "/static/logo.png", "/api/avatar.png", "/api/runs/r1/events", "/api/agents", "/about"]:
-    print(f"{uri:<22} -> location {match(uri)}")
+```java
+    // 模拟逻辑删除：deleteById 实际执行的是 UPDATE
+    static void deleteById(long id) {
+        System.out.println("UPDATE article SET deleted = 1 WHERE id = " + id + " AND deleted = 0");
+        table.replaceAll(r -> r.id() == id ? new Row(r.id(), r.title(), 1) : r);
+    }
+```
+
+#### 第 7 段 · 原文件第 34～39 行
+
+```java
+    // 游标分页：记住上一页最后一条 id，用 WHERE id > ? 代替大 offset
+    static List<Long> nextPage(long lastId, int size) {
+        System.out.println("SELECT * FROM article WHERE deleted = 0 AND id > " + lastId + " ORDER BY id LIMIT " + size);
+        return table.stream().filter(r -> r.deleted() == 0 && r.id() > lastId)
+                .limit(size).map(Row::id).toList();
+    }
+```
+
+#### 第 8 段 · 原文件第 41～50 行
+
+```java
+    public static void main(String[] args) {
+        IntStream.rangeClosed(1, 23).forEach(i -> table.add(new Row(i, "文章" + i, 0)));
+        System.out.println(selectPage("SELECT * FROM article", 3, 10));
+        deleteById(21);
+        Page p = selectPage("SELECT * FROM article", 3, 10);
+        System.out.println("删除后：total=" + p.total() + " 第 3 页=" + p.ids());
+        System.out.println("数据库里还剩 " + table.size() + " 行（只是打了删除标记）");
+        System.out.println(nextPage(20, 10));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-状态码: {'200': 4, '401': 1, '429': 1, '502': 1, '504': 1}
-请求最多的 IP: [('1.2.3.4', 4)]
-5xx: [('/api/runs', '502'), ('/api/runs/r1/events', '504')]
-最慢请求: /api/runs/r1/events p95 耗时: 60.002
-/health                -> location = /health
-/static/logo.png       -> location ^~ /static/
-/api/avatar.png        -> location ~ \.(png|jpg)$
-/api/runs/r1/events    -> location /api/runs/
-/api/agents            -> location /api/
-/about                 -> location /
+SELECT COUNT(*) FROM (SELECT * FROM article WHERE deleted = 0) t
+SELECT * FROM article WHERE deleted = 0 LIMIT 20, 10
+Page[current=3, size=10, total=23, pages=3, ids=[21, 22, 23]]
+UPDATE article SET deleted = 1 WHERE id = 21 AND deleted = 0
+SELECT COUNT(*) FROM (SELECT * FROM article WHERE deleted = 0) t
+SELECT * FROM article WHERE deleted = 0 LIMIT 20, 10
+删除后：total=22 第 3 页=[22, 23]
+数据库里还剩 23 行（只是打了删除标记）
+SELECT * FROM article WHERE deleted = 0 AND id > 20 ORDER BY id LIMIT 10
+[22, 23]
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 按今天代码里的 location 配置
-match("/api/avatar.png")
-```
+一共 23 条数据，size = 10，查第 3 页，LIMIT 的写法是？
 
-- A. location /api/
-- B. location ~ \.(png|jpg)$
-- C. location /
+- A. LIMIT 30, 10
+- B. LIMIT 20, 10
+- C. LIMIT 3, 10
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。最长前缀 /api/ 不带 ^~，所以还要试正则，正则命中就用正则。
+**正确答案：B**。offset = (3 - 1) × 10 = 20。
 
 </details>
 
 ### 2. 先作答
 
-前端 SSE 流式输出，本地正常，部署到 Nginx 后变成等很久一次性全部出现，最可能的原因？
+total = 23，size = 10，pages 等于多少？
 
-- A. 后端代码有 bug
-- B. Nginx 默认开着 proxy_buffering，把响应攒起来了
-- C. 浏览器不支持 SSE
+- A. 2
+- B. 3
+- C. 2.3
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。要在 SSE 的 location 里关掉 proxy_buffering，或后端返回 X-Accel-Buffering: no。
+**正确答案：B**。向上取整：(23 + 10 - 1) / 10 = 3。
 
 </details>
 
 ### 3. 先作答
 
-访问日志里一条 SSE 请求耗时 60.002 秒、状态码 504，原因是？
+开启逻辑删除后，调用 articleMapper.deleteById(21) 实际执行的 SQL？
 
-- A. 后端进程挂了
-- B. 超过了默认 60 秒的 proxy_read_timeout
-- C. 客户端主动断开
+- A. DELETE FROM article WHERE id = 21
+- B. UPDATE article SET deleted = 1 WHERE id = 21 AND deleted = 0
+- C. 什么都不执行
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。504 是后端在超时时间内没有响应；SSE 长连接要把 proxy_read_timeout 调大。后端挂了是 502。
+**正确答案：B**。逻辑删除插件把 DELETE 改写成 UPDATE 删除标记。
 
 </details>
 
-### 4. 看代码，猜输出
+### 4. 先作答
 
-```python
-location /api/ { proxy_pass http://up/; }
-请求 /api/agents，后端收到的路径是？
-```
+App 信息流"加载更多"，翻到很深之后接口越来越慢，最合适的优化？
 
-- A. /api/agents
-- B. /agents
-- C. /api/
+- A. 加大连接池
+- B. 改成 WHERE id &lt; 上一页最后 id 的游标分页
+- C. 把 size 改成 1000
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。proxy_pass 带了 URI（结尾斜杠），匹配到的 /api/ 会被替换成 /。
+**正确答案：B**。游标分页每次都能从索引直接定位，不用扫描丢弃前面的行。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 线上接口不通，排查顺序？</summary>
+<details><summary>1. MP 分页插件的原理？</summary>
 
-进程在不在（ps / docker compose ps）→ 端口有没有监听（ss -lntp）→ 本机 curl → 看日志 → 看 CPU、内存、磁盘。
-
-</details>
-
-<details><summary>2. Nginx 代理 SSE 要注意什么？</summary>
-
-关 proxy_buffering 和 proxy_cache，HTTP/1.1 + 清空 Connection 头，proxy_read_timeout 调大，传真实 IP。
+它是 MyBatis 拦截器，执行前把 SQL 改写成 COUNT 查询和带 LIMIT offset, size 的分页查询。
 
 </details>
 
-<details><summary>3. 502 和 504 的区别？</summary>
+<details><summary>2. 深分页怎么优化？</summary>
 
-502 是 Nginx 连不上后端或连接被重置，先查进程和端口；504 是后端超过超时时间没响应，先查慢请求和超时配置。
+游标分页（WHERE id &gt; lastId）、延迟关联（先查 id 再回表）、限制最大页数、大表不查总数。
+
+</details>
+
+<details><summary>3. 逻辑删除有什么坑？</summary>
+
+唯一索引冲突（删除标记存 id + 联合唯一索引）、手写 XML 不会自动加 deleted = 0、表持续膨胀要归档。
 
 </details>
 
 ## 动手任务
 
-① 在本机或 ECS 上用 `ss -lntp`、`lsof -i` 找出你的 FastAPI 和 Redis 监听在哪个端口，截图；② 给今天的日志分析脚本加两个统计：每个路径的平均耗时、耗时超过 1 秒的请求列表；③ 在 `LOCATIONS` 里加一条 `("~*", r"\.(css|js)$")`（不区分大小写），让 `/static/APP.JS` 和 `/assets/APP.JS` 分别匹配到正确的 location，写出你的判断依据。交付：截图 + 代码 + 输出。
+在 `PageDemo.java` 里实现 `restore(long id)`（恢复逻辑删除的数据），再模拟唯一索引冲突：表里有一行 username = bear 被逻辑删除，再插入 bear 时检查 `(username, deleted)` 是否重复。分别打印 deleted 存 1 和存 id 两种方案的结果。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我刚学了 Linux 排查命令和 Nginx 反向代理。请你模拟一次线上故障演练：你描述现象（比如"用户反馈页面打开报 502"），我说我会执行什么命令，你告诉我命令的输出，我再决定下一步，直到我找到根因。一次只给一步信息，不要提前透露根因。演练结束后点评我的排查顺序。
+我学了 MyBatis-Plus 分页和逻辑删除。请扮演面试官问我："一张 5000 万行的订单表，运营后台要支持按时间倒序翻页，怎么设计分页接口？"根据我的回答继续追问 3 轮，最后再给出评价和改进点。
 ```
 
 ## 完成标准（今天算学会的证据）

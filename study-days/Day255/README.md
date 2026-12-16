@@ -1,21 +1,21 @@
-# Day 255 · 设计支持 1000 个并发任务的 Agent 系统
+# Day 255 · Token 与成本看板
 
-> 第 37 周 · 系统设计（上） ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-08-25（周三） ｜ 类型：课程日
+> 第 37 周 · 可观测性与评测 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-09-01（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能设计一个同时跑 1000 个 Agent 任务的系统：算清 Worker 数、模型限额和连接数，用公平调度防止大租户饿死小租户，并说出过载时怎么保护
+**今天学完你要能做到**：能从每次模型调用的 usage 里精确算出费用（区分缓存命中的输入），按租户、模型、Run 汇总成看板，并做 80% 告警、100% 熔断的预算控制
 
-**为什么值得学**："1000 个并发任务"是 Agent 平台面试的高频场景题，很多人第一反应是"加机器、加 Worker"；能用数字证明瓶颈在模型限额、并讲出公平调度和背压，才是平台研发岗想听的答案
+**为什么值得学**：Agent 一次 Run 可能调十几次模型，成本是 Agent 平台能不能商业化的关键；"一次任务花多少钱、谁花的、怎么控制"是面试和老板都会问的问题，YokeAgent 的多租户计费也靠它
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 1000 个并发 Agent 任务的瓶颈一般在哪？
-2. 为什么要按租户公平调度？
-3. 过载时怎么保护系统？
+1. 单次模型调用的费用怎么算？
+2. 预算控制怎么做？
+3. 成本看板最该看哪几项？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,72 +23,61 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| I/O 密集 | 任务大部分时间在等网络（等模型返回），CPU 很闲，所以一台机器能挂很多协程 |
-| RPM / TPM | 模型厂商的限额：每分钟请求数 / 每分钟 token 数，超了返回 429 |
-| 公平调度 | 按租户轮流取任务，大租户一次提交 700 个，也不会让小租户排到最后 |
-| 背压 Backpressure | 下游处理不过来时，让上游慢下来或拒绝，而不是无限堆积 |
-| Makespan | 一批任务从开始到全部完成的总时间 |
+| usage | 模型响应里返回的 token 用量。OpenAI 兼容接口是 prompt_tokens、completion_tokens，以及 prompt_tokens_details.cached_tokens |
+| 缓存命中 Cached Tokens | 提示词开头和之前请求一样的部分，厂商按更低的价格计费（常见是输入价的几分之一） |
+| 价格表 Price Table | 每个模型的输入、缓存输入、输出单价，存配置表并带生效日期，调价后历史账单不变 |
+| Decimal | Python 的十进制精确小数。钱不能用 float 算，0.1 + 0.2 不等于 0.3 |
+| 预算熔断 | 租户本周期的花费到达预算就拒绝新任务（或降级到便宜模型），防止账单失控 |
 
-**结论**：Agent 任务是 I/O 密集的，1000 个并发对 Worker 本身不是难事，**真正的上限是模型限额**。Worker 数只要够把限额用满就行（今天的代码里 40 个就够），再多只会让任务"占着 Worker 干等额度"。设计重点是：**按限额反推并发、按租户公平调度、过载时背压**。
+**结论**：成本看板的数据源就是每个 generation span 上的 usage。算钱只做一件事：**未命中缓存的输入 × 输入价 + 命中缓存的输入 × 缓存价 + 输出 × 输出价**，用 Decimal 算，价格从带生效日期的配置表取。然后按租户、模型、Run 三个维度汇总，再拿租户的花费和预算比，超 80% 告警，到 100% 熔断。
 
-**1. 需求澄清**
+**1. usage 从哪来**
 
-- "1000 个并发"指什么？同时在跑的任务数，还是每秒新提交 1000 个？两者差几个数量级，一定要问。
-- 每个任务几次模型调用、每次多久？是否有长时间的工具执行（跑代码、爬网页）？
-- 能接受排队多久？有没有 SLA（比如 P95 完成时间 10 分钟）？
-- 租户分布：是不是有一两个大租户占大头？
+```
+resp.usage = {
+  "prompt_tokens": 12000,
+  "completion_tokens": 800,
+  "prompt_tokens_details": {"cached_tokens": 8000},        # 12000 里有 8000 命中缓存
+  "completion_tokens_details": {"reasoning_tokens": 300}   # 推理模型的思考 token，按输出价计费
+}
+```
 
-**2. 容量估算（今天代码的假设）**
+- **流式**：OpenAI 兼容接口要在请求里加 `stream_options={"include_usage": True}`，usage 在最后一个 chunk 里（第 9 周讲过）。
+- **不同厂商字段不同**：在模型网关（第 28 周）里统一转换成内部格式 `{input, cached, output}`，下游只认这一种。
+- **不要自己数 token 代替 usage**：tiktoken 这类分词器只适合事前估算（判断会不会超上下文），计费以厂商返回为准。
 
-1000 个任务同时涌入，每个 5 次模型调用、每次 2 秒，总共 5000 次调用。模型限额 20 次/秒，**理论最短时间 = 5000 ÷ 20 = 250 秒**，加再多 Worker 也快不过这个数。要把限额用满，同时在飞的调用数 = 20 次/秒 × 2 秒 = 40（又是利特尔法则），所以 **40 个 Worker 槽位就够**。代码结果：
+**2. 为什么用 Decimal**：单次调用的费用常常是 0.00345 美元这种量级，float 累加上万次会出现分位误差，对账时差几分钱就说不清。Python 用 `Decimal`，数据库用 `NUMERIC(18, 8)`，前端展示时再四舍五入。前端类比：JS 的 `0.1 + 0.2 === 0.30000000000000004`，金额要用整数分或 decimal.js。
 
-| Worker 数 | 全部完成 | 最多干等额度的任务 |
-| --- | --- | --- |
-| 20 | 500 秒 | 0（Worker 是瓶颈） |
-| 40 | 251 秒 | 20 |
-| 100 | 251 秒 | 80 |
-| 1000 | 251 秒 | 980（全在空等） |
+**3. 今天代码的看板怎么读**
 
-限额翻倍到 40 次/秒时，40 个 Worker 还是 250 秒，因为瓶颈**转移到了 Worker**；Worker 同步加到 80 才降到 130 秒。**扩容要扩瓶颈那一层，扩完再看下一个瓶颈。**
-
-为什么不直接开 1000 个 Worker？每个"干等"的任务都占着内存、数据库连接、上下文，还在不停重试撞 429；任务超时也会提前触发。不如让它们老老实实在队列里排着，队列里的任务几乎不占资源。
-
-**3. 架构**
-
-| 层 | 设计 |
+| 结论 | 说明 |
 | --- | --- |
-| 入口 | 提交接口只入队；队列长度超过阈值（比如 5000）时返回 429 + Retry-After，这就是背压 |
-| 调度器 | 每个租户一个子队列，轮转取任务（Deficit Round Robin 可以按套餐加权）；P0 任务单独队列优先 |
-| Worker 池 | 每台机器一个 asyncio 进程跑 N 个协程槽位，用 Semaphore 限制；按 CPU 核数起多个进程 |
-| 模型网关 | 全局令牌桶（Redis + Lua），按厂商 / 模型 / Key 分别计数；租户级 TPM 子配额 |
-| 存储 | PostgreSQL 连接池按"同时写库的协程数"估，一般远小于任务数；连接用完就还 |
+| 大模型占 92% 的钱 | big-4o 只有 3 次调用，但单价是 mini 的 16 倍以上。优化成本先看这个模型的调用能不能换小模型 |
+| 缓存省了 0.01255 美元 | 占总成本约 16%。把系统提示和工具定义放在消息最前面且保持不变，命中率才高（第 23 周） |
+| run-2 最贵 | 9000 输入没有命中缓存、1500 输出。点进这个 Run 的 Trace 看是不是上下文太长 |
+| t-acme 133% 熔断 | 超预算，新任务拒绝或降级；t-wuhan 86% 发告警 |
 
-**4. 公平调度为什么必须做**
+**4. 看板要有哪些图**
 
-代码里租户 A 一次提交 700 个，C、D 各 50 个。FIFO 下 C 的最后一个任务 241 秒才完成，几乎和 A 一样晚；按租户轮转后 C、D 在 **51 秒**内全部完成，A 变成 251 秒（总时间没变，只是顺序变了）。对 SaaS 来说，小租户的体验同样重要，而大租户的批量任务本来就能接受慢一点。前端类比：像浏览器对同一个域名限 6 个并发连接，不让一个页面的请求把别人的饿死。
+- 按天的总成本趋势，按模型堆叠。突然上涨时先看是哪个模型。
+- 按租户排行和预算使用率，给运营和销售看。
+- 单次 Run 成本分布（p50 / p95），以及最贵的 Top N Run，能点进 Trace。
+- 每次 Run 的平均模型调用次数、平均输入 token。这两个数涨了，通常是 Agent 在原地打转或上下文没压缩。
+- 缓存命中率。
 
-**5. 关键流程：一个任务的一生**
+数据量小时直接 SQL 汇总 generation 表；量大了放 ClickHouse 按小时预聚合。Langfuse 自带按模型、用户的费用看板，但按租户计费和预算熔断要在 YokeAgent 自己的库里做，因为它要参与业务判断。
 
-1. 提交：检查租户并发上限和预算 → 入租户子队列 → 返回 run_id。
-2. 调度：调度器轮转取出，交给有空槽位的 Worker（槽位不够就留在队列，不领）。
-3. 执行：每次模型调用先向网关申请令牌，拿不到就在网关里排队（带超时），不要在 Worker 里死循环重试。
-4. 完成：释放槽位、写结果、推 SSE；调度器马上补下一个。
+**5. 预算控制放在哪**：两处检查。**任务开始前**：租户本周期已用 + 本任务预估 ≥ 预算就拒绝。**每次模型调用后**：累加到 Redis 计数器（`INCRBYFLOAT` 或按微分存整数 `INCRBY`），超过就让当前 Run 走第 17 周的 token_budget 停止逻辑，保存已有结果。月底对账以数据库为准，Redis 只做实时判断。
 
-**6. 扩展与故障**
+**6. 常见坑**
 
-- **突发流量**：队列削峰，入口背压；前端显示"排队中，第 N 位"。
-- **模型 429 激增**：网关自动降低发放速率（类似 TCP 拥塞控制的 AIMD），并切备用厂商。
-- **Worker 机器挂了**：租约过期，任务回到队列，从 Checkpoint 恢复。
-- **长尾任务**：单个任务设最大步数和总超时（第 17 周），防止少数任务永久占槽。
-- **继续扩到 1 万**：多 Key、多厂商、多区域分摊限额；队列换 Kafka 分区；调度器按租户哈希分片。
+- 用 float 算钱；或者价格写死在代码里，调价后历史账单被重算。
+- 忘了缓存价，所有输入都按全价算，看板比实际账单贵。
+- 重试的调用没记账，或者失败的调用没记账。只要厂商收费了就要记。
+- Embedding、重排、语音这些非对话调用没进看板。
+- 只看总额不看单 Run 分布，少数异常 Run 把平均值拉高也发现不了。
 
-**7. 面试官追问**
-
-- "为什么用协程不用线程？"→ I/O 密集，协程切换成本低，单进程上千个没问题；CPU 密集的工具（解析 PDF）丢到进程池或独立服务。
-- "令牌桶放哪？"→ 多台 Worker 共享，所以放 Redis，用 Lua 保证"取令牌"原子；单机内存令牌桶只能限单机。
-- "P0 任务来了但 Worker 都满了？"→ 预留一部分槽位给高优先级，或者让低优先级任务在下一步开始前让出（协作式抢占）。
-
-**面试这样答：**我先问清 1000 是同时在跑的数量还是每秒提交数。Agent 任务是 I/O 密集的，瓶颈一般不在 Worker，而在模型限额：比如 1000 个任务、每个 5 次 2 秒的调用、限额 20 次/秒，最快也要 250 秒，而用满限额只需要 20 × 2 = 40 个并发槽位，多开的 Worker 只会占着资源空等。所以我的设计是：提交只入队并做背压，调度器按租户轮转取任务，Worker 池用协程加 Semaphore 控制槽位数，模型网关用 Redis 令牌桶做全局限流。扩容时先找瓶颈层，扩完再看下一层。
+**面试这样答：**成本数据来自每次模型调用的 usage，网关统一成输入、缓存输入、输出三个数，流式调用在最后一个 chunk 取。费用用 Decimal 按带生效日期的价格表算，缓存命中的部分按缓存价。看板按租户、模型、Run 三个维度汇总，重点看成本趋势、最贵的 Run、缓存命中率和每次 Run 的调用次数。预算在任务开始前预估一次、每次调用后实时累加，80% 告警、100% 熔断或降级到便宜模型，月底以数据库对账。
 
 ## 代码：一行一行敲
 
@@ -98,7 +87,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day255_capacity_sim.py` | **你的练习文件**，从空行开始自己敲 |
+| `day206_cost_board.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -109,201 +98,201 @@ node study-days/day.js 255 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day255_capacity_sim.py
+python day206_cost_board.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 10 | `def fair_order()` |
-| 16 | `def simulate()` |
+| 21 | `def cost()` |
+| 26 | `def usd()` |
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 7 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 1000 个 Agent 任务同时涌入：用按秒推进的模拟，看 Worker 并发数、模型限额和公平调度各起什么作用
-from collections import deque
-from itertools import zip_longest
+# Token 与成本看板：从 generation 记录里算钱，按租户 / 模型汇总，算缓存省了多少，检查预算
+from collections import defaultdict
+from decimal import ROUND_HALF_UP, Decimal
 ```
 
-#### 第 2 段 · 原文件第 5～7 行
+#### 第 2 段 · 原文件第 5～10 行
 
 ```python
-CALLS, CALL_SECONDS = 5, 2          # 每个任务 5 次模型调用，每次 2 秒（I/O 等待）
-TENANTS = {"A": 700, "B": 200, "C": 50, "D": 50}
-FIFO = [(t, i) for t, n in TENANTS.items() for i in range(n)]   # 先来先服务：A 的 700 个排最前
+# 示例价格（美元 / 百万 token），真实价格以厂商官网为准，存配置表，按生效日期取
+PRICES = {
+    "big-4o": {"input": Decimal("2.50"), "cached": Decimal("1.25"), "output": Decimal("10.00")},
+    "mini": {"input": Decimal("0.15"), "cached": Decimal("0.075"), "output": Decimal("0.60")},
+}
+BUDGET = {"t-acme": Decimal("0.05"), "t-wuhan": Decimal("0.015")}  # 每个租户本周期预算（美元）
 ```
 
-#### 第 3 段 · 原文件第 10～13 行
+#### 第 3 段 · 原文件第 12～18 行
 
 ```python
-def fair_order() -> list[tuple[str, int]]:
-    # 按租户轮转：A0 B0 C0 D0 A1 B1 ...，小租户不会被大租户饿死
-    lanes = [[(t, i) for i in range(n)] for t, n in TENANTS.items()]
-    return [x for group in zip_longest(*lanes) for x in group if x]
+# 每条记录 = 一个 generation span 的 usage（tenant, run, model, 输入, 其中命中缓存, 输出）
+CALLS = [
+    ("t-acme", "run-1", "big-4o", 12000, 8000, 800), ("t-acme", "run-1", "mini", 3000, 0, 200),
+    ("t-acme", "run-2", "big-4o", 9000, 0, 1500), ("t-wuhan", "run-3", "mini", 40000, 30000, 2000),
+    ("t-wuhan", "run-4", "big-4o", 2000, 0, 300), ("t-acme", "run-5", "mini", 5000, 4000, 100),
+]
+M = Decimal(1_000_000)
 ```
 
-#### 第 4 段 · 原文件第 16～31 行
+#### 第 4 段 · 原文件第 21～23 行
 
 ```python
-def simulate(workers: int, rps: int, order: list[tuple[str, int]]) -> dict:
-    queue = deque(order)
-    running: dict[tuple[str, int], list] = {}    # 任务 -> [剩余调用次数, 本次调用结束时间]
-    done: dict[tuple[str, int], int] = {}
-    t, max_starved = 0, 0
-    while queue or running:
-        tokens = rps                              # 令牌桶：每秒补满 rps 个
-        for task, st in list(running.items()):
-            if st[1] == t:                        # 这次模型调用返回了
-                st[0], st[1] = st[0] - 1, None
-                if st[0] == 0:
-                    done[task] = t
-                    del running[task]
-        while queue and len(running) < workers:   # 有空闲 Worker 槽位就从队列取任务
-            running[queue.popleft()] = [CALLS, None]
-        starved = 0
+def cost(model: str, inp: int, cached: int, out: int) -> Decimal:
+    p = PRICES[model]
+    return ((inp - cached) * p["input"] + cached * p["cached"] + out * p["output"]) / M
 ```
 
-#### 第 5 段 · 原文件第 32～42 行
+#### 第 5 段 · 原文件第 26～27 行
 
 ```python
-        for st in running.values():
-            if st[1] is None:
-                if tokens > 0:
-                    tokens -= 1
-                    st[1] = t + CALL_SECONDS
-                else:
-                    starved += 1                  # 占着 Worker 却拿不到模型额度
-        max_starved = max(max_starved, starved)
-        t += 1
-    last = {name: max(v for k, v in done.items() if k[0] == name) for name in TENANTS}
-    return {"makespan": max(done.values()), "starved": max_starved, "last": last}
+def usd(x: Decimal) -> str:
+    return "$" + str(x.quantize(Decimal("0.00001"), rounding=ROUND_HALF_UP))
 ```
 
-#### 第 6 段 · 原文件第 45～54 行
+#### 第 6 段 · 原文件第 30～41 行
 
 ```python
-print("1) 模型限额 20 次/秒，只加 Worker：")
-for w in (20, 40, 100, 1000):
-    r = simulate(w, 20, FIFO)
-    print(f"   Worker={w:>4}: 全部完成 {r['makespan']:>3} 秒，最多 {r['starved']:>3} 个任务干等额度")
-print("2) 模型限额翻倍到 40 次/秒：")
-for w in (40, 80):
-    print(f"   Worker={w:>4}: 全部完成 {simulate(w, 40, FIFO)['makespan']} 秒")
-print("3) Worker=40、限额 20 次/秒，各租户最后一个任务完成时间：")
-for label, order in (("FIFO", FIFO), ("租户轮转", fair_order())):
-    print(f"   {label:<4}: {simulate(40, 20, order)['last']}")
+by_tenant: dict[str, Decimal] = defaultdict(Decimal)
+by_model: dict[str, Decimal] = defaultdict(Decimal)
+by_run: dict[str, Decimal] = defaultdict(Decimal)
+saved = Decimal(0)
+tokens = 0
+for tenant, run, model, inp, cached, out in CALLS:
+    c = cost(model, inp, cached, out)
+    by_tenant[tenant] += c
+    by_model[model] += c
+    by_run[run] += c
+    saved += cached * (PRICES[model]["input"] - PRICES[model]["cached"]) / M
+    tokens += inp + out
+```
+
+#### 第 7 段 · 原文件第 43～56 行
+
+```python
+total = sum(by_tenant.values())
+print(f"总 token {tokens}，总成本 {usd(total)}，缓存省下 {usd(saved)}")
+print("== 按模型")
+for model, c in sorted(by_model.items(), key=lambda kv: -kv[1]):
+    share = int(c / total * 100)
+    print(f"{model:<7} {usd(c):>9} {'█' * (share // 5):<20} {share}%")
+print("== 最贵的 2 次 Run")
+for run, c in sorted(by_run.items(), key=lambda kv: -kv[1])[:2]:
+    print(run, usd(c))
+print("== 预算检查")
+for tenant, c in sorted(by_tenant.items()):
+    ratio = c / BUDGET[tenant]
+    state = "超预算，熔断新任务" if ratio >= 1 else ("告警：超过 80%" if ratio >= Decimal("0.8") else "正常")
+    print(f"{tenant:<8} 已用 {usd(c)} / {usd(BUDGET[tenant])} ({int(ratio * 100)}%) -> {state}")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-1) 模型限额 20 次/秒，只加 Worker：
-   Worker=  20: 全部完成 500 秒，最多   0 个任务干等额度
-   Worker=  40: 全部完成 251 秒，最多  20 个任务干等额度
-   Worker= 100: 全部完成 251 秒，最多  80 个任务干等额度
-   Worker=1000: 全部完成 251 秒，最多 980 个任务干等额度
-2) 模型限额翻倍到 40 次/秒：
-   Worker=  40: 全部完成 250 秒
-   Worker=  80: 全部完成 130 秒
-3) Worker=40、限额 20 次/秒，各租户最后一个任务完成时间：
-   FIFO: {'A': 180, 'B': 230, 'C': 241, 'D': 251}
-   租户轮转: {'A': 251, 'B': 130, 'C': 51, 'D': 51}
+总 token 75900，总成本 $0.07953，缓存省下 $0.01255
+== 按模型
+big-4o   $0.07350 ██████████████████   92%
+mini     $0.00603 █                    7%
+== 最贵的 2 次 Run
+run-2 $0.03750
+run-1 $0.02857
+== 预算检查
+t-acme   已用 $0.06658 / $0.05000 (133%) -> 超预算，熔断新任务
+t-wuhan  已用 $0.01295 / $0.01500 (86%) -> 告警：超过 80%
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-# 运行今天的代码，Worker=1000、限额 20 次/秒时全部完成要多久？
+# 运行今天的代码，t-wuhan 的预算状态是？
 
-- A. 25 秒
-- B. 251 秒
-- C. 500 秒
+- A. 正常
+- B. 告警：超过 80%
+- C. 超预算，熔断新任务
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。5000 次调用 ÷ 20 次/秒 = 250 秒是下限，Worker 加到 1000 也是 251 秒，只是有 980 个任务在空等额度。
+**正确答案：B**。已用 $0.01295，预算 $0.015，比例 86%，在 80% 到 100% 之间。
 
 </details>
 
 ### 2. 先作答
 
-# 限额翻倍到 40 次/秒、Worker 仍是 40 个，全部完成要多久？
+# 第一条调用 ("big-4o", 输入 12000，其中缓存 8000，输出 800) 的费用？（单价：输入 2.50、缓存 1.25、输出 10.00 美元 / 百万 token）
 
-- A. 125 秒
-- B. 250 秒
-- C. 130 秒
+- A. $0.03800
+- B. $0.02800
+- C. $0.03000
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。瓶颈转移到 Worker：40 个槽位、每个任务 10 秒，每秒只能完成 4 个，1000 个要 250 秒。Worker 加到 80 才是 130 秒。
+**正确答案：B**。(4000 × 2.50 + 8000 × 1.25 + 800 × 10.00) / 1,000,000 = (10000 + 10000 + 8000) / 1e6 = 0.028。按全价算就是 0.038，所以缓存价一定要算。
 
 </details>
 
 ### 3. 先作答
 
-# Worker=40、限额 20 次/秒，按租户轮转时 C 租户最后一个任务几秒完成？
+# "最贵的 2 次 Run" 第一名是？
 
-- A. 241 秒
-- B. 51 秒
-- C. 251 秒
+- A. run-1
+- B. run-2
+- C. run-3
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。FIFO 下 C 要等 A 的 700 个排完（241 秒）；轮转后 C 的 50 个和别人交替执行，51 秒就全部完成。
+**正确答案：B**。run-2 是 $0.03750：9000 输入全部没命中缓存，1500 输出都按 big-4o 价格。
 
 </details>
 
 ### 4. 先作答
 
-限额 20 次/秒、每次调用 2 秒，要把限额用满需要多少个并发槽位？
+为什么不用 tiktoken 自己数 token 来计费？
 
-- A. 10
-- B. 20
-- C. 40
+- A. tiktoken 太慢
+- B. 计费以厂商返回的 usage 为准，自己数的结果和厂商不一定一致，也算不出缓存命中
+- C. tiktoken 不支持中文
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。利特尔法则：同时在飞的调用数 = 20 次/秒 × 2 秒 = 40。
+**正确答案：B**。分词器只用来事前估算，比如判断是否超出上下文窗口。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 1000 个并发 Agent 任务的瓶颈一般在哪？</summary>
+<details><summary>1. 单次模型调用的费用怎么算？</summary>
 
-在模型限额（RPM / TPM），不在 Worker；Agent 是 I/O 密集，Worker 数够用满限额即可（限额 × 单次调用时长），多开只会空等并占资源。
-
-</details>
-
-<details><summary>2. 为什么要按租户公平调度？</summary>
-
-FIFO 下大租户一次提交几百个，小租户要排到最后；按租户轮转（可按套餐加权）后小租户很快完成，总吞吐不变。
+(输入 − 缓存命中) × 输入价 + 缓存命中 × 缓存价 + 输出 × 输出价，用 Decimal，价格表带生效日期。
 
 </details>
 
-<details><summary>3. 过载时怎么保护系统？</summary>
+<details><summary>2. 预算控制怎么做？</summary>
 
-入口背压（队列超阈值返回 429 + Retry-After）、网关全局令牌桶、租户并发上限和预算、单任务最大步数和超时。
+任务开始前按预估检查一次，每次模型调用后实时累加（Redis），80% 告警、100% 熔断或降级，月底以数据库对账。
+
+</details>
+
+<details><summary>3. 成本看板最该看哪几项？</summary>
+
+按模型的成本趋势、租户排行和预算使用率、单 Run 成本分布和 Top N、每 Run 调用次数、缓存命中率。
 
 </details>
 
 ## 动手任务
 
-1. 改今天的代码：给租户加权重（A 是企业版权重 2，其他权重 1），实现加权轮转，打印各租户最后完成时间，和普通轮转对比。
-2. 加一个"背压"：队列最多放 600 个，超出的任务直接拒绝，打印被拒绝的数量和各租户被拒数量。想一想：拒绝应该按全局队列算，还是按租户算？
-3. 在 `docs/system-design/1000-concurrency.md` 写下"Worker 数怎么定"的推导过程（用你自己的数字）。
-
-交付：两段修改后的代码输出、一页推导。
+运行今天的代码，然后：① 给 PRICES 加 `effective_from` 日期，CALLS 加调用日期，实现"按调用当天的价格算钱"，加一条调价前后的对比；② 加一个"每 Run 平均调用次数"指标；③ 给 `t-acme` 加降级逻辑：超过 100% 后新调用从 big-4o 换成 mini，打印降级后的预估成本；④ 写一段 SQL（SQLite 语法即可），从 `generations(tenant, run_id, model, input, cached, output, cost)` 表按租户和模型汇总。交付：代码 + 输出 + SQL。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在练系统设计题"设计一个支持 1000 个并发任务的 Agent 系统"。我的核心结论是"瓶颈在模型限额，Worker 数按 限额 × 单次调用时长 来定"，下面是我的估算和架构（粘贴）。请你扮演面试官：先质疑我的假设（任务时长分布、长尾任务、工具调用耗时），再追问公平调度、令牌桶放在哪、P0 任务怎么插队、扩到 1 万怎么办。每次只问一个问题，指出我推导里的漏洞，不要直接给出完整方案。
+我写了 YokeAgent 的 token 成本看板和预算检查（粘贴代码和输出）。请你扮演产品负责人兼财务，一次问我一个问题：某个租户的账单比 Langfuse 上看到的高怎么查、缓存命中率低怎么优化、预算熔断会不会误杀正在跑的重要任务、调价后历史账单怎么办、怎么向客户解释一次任务为什么花这么多钱。等我回答后点评并追问，不要直接给出答案。
 ```
 
 ## 完成标准（今天算学会的证据）

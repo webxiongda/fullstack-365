@@ -1,20 +1,21 @@
-# Day 033 · lifespan、CORS 与 OpenAPI 文档
+# Day 033 · 参数校验 Validation
 
-> 第 5 周 · FastAPI 入门 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-15（周五） ｜ 类型：课程日
+> 第 5 周 · Java 工程化与 Spring Boot 入门 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-22（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：用 lifespan 管理启动和关闭时的资源，配好 CORS，会读和定制 OpenAPI 文档
+**今天学完你要能做到**：用 Bean Validation 注解给 DTO 加校验，失败时统一返回字段级错误信息，会写分组和自定义校验
 
-**为什么值得学**：连接池、模型客户端这类资源要在启动时建、关闭时放；前端联调第一个拦路虎就是 CORS；OpenAPI 文档可以直接生成前端 SDK
+**为什么值得学**：后端校验是防止脏数据和攻击的第一道门；"@Valid 和 @Validated 区别"、"@NotNull、@NotEmpty、@NotBlank 区别"是高频基础题
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. lifespan 和 yield 依赖有什么区别？
-2. CORS 能防止恶意网站调用我的接口吗？
+1. @NotNull、@NotEmpty、@NotBlank 的区别？
+2. @Valid 和 @Validated 的区别？
+3. 校验失败怎么返回给前端？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,56 +23,73 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| lifespan | 应用的"开机 / 关机"钩子，用一个异步上下文管理器写，yield 前开机，yield 后关机 |
-| app.state | 挂在应用上的全局存储，放连接池、配置这类整个进程共用的东西 |
-| CORS | 跨域资源共享：浏览器询问服务器"这个网页能不能读你的响应"的规则 |
-| 预检请求 preflight | 浏览器在真正请求前先发一个 OPTIONS，问"允许吗" |
-| OpenAPI | 描述接口的 JSON 标准，FastAPI 自动生成，/docs 和 /redoc 都基于它 |
+| Jakarta | 见第 40 天：Java EE 改名后的包名 jakarta.* |
+| Hibernate Validator | Bean Validation 规范的实现，@NotBlank 等由它执行 |
+| ConstraintViolationException | 校验单个参数（非对象）失败时抛的异常 |
+| HandlerMethodValidationException | Spring 6.1 起方法参数校验失败抛的异常 |
+| fail_fast | 遇到第一个校验错误就停，不再收集其余错误 |
+| @Constraint | 自定义校验注解时用，指定由哪个校验器类执行 |
+| curl | 命令行发 HTTP 请求的工具，类似 Postman 的命令行版 |
 
-**先说结论**：lifespan 管进程级资源（一次创建，所有请求共用），Depends 管请求级资源（每个请求一份）。CORS 是**浏览器**的保护机制，服务器只负责回答"允许谁"。OpenAPI 是 FastAPI 白送的接口契约，前端可以用它生成 TS 类型。
+#### 核心讲解
 
-#### lifespan
+结论：**前端校验是为了体验，后端校验是为了安全**。别人可以绕过页面直接用 curl 调接口，所以后端必须再校验一次。Spring 用注解声明规则，类比前端的 zod / yup / async-validator。
 
-```
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    app.state.engine = create_async_engine(DB_URL)   # 开机：建连接池
-    app.state.llm = httpx.AsyncClient(timeout=30)     # 开机：建模型客户端
-    yield
-    await app.state.llm.aclose()                      # 关机：按相反顺序释放
-    await app.state.engine.dispose()
+先加依赖 `spring-boot-starter-validation`（Spring Boot 2.3 起不再随 web 自动引入），它基于 Jakarta Bean Validation 规范，实现是 Hibernate Validator。
 
-app = FastAPI(lifespan=lifespan)
-```
-
-- 旧写法 `@app.on_event("startup")` 已废弃，新项目只用 lifespan。
-- 对照 Node：相当于 `server.listen` 之前建连接，`process.on('SIGTERM')` 里关连接。lifespan 把两半写在一个函数里，变量共享，不容易漏关。
-- 测试时 **TestClient 必须用 with** 才会触发 lifespan。不用 with，`app.state.pool` 根本不存在，接口直接 500。
-- Uvicorn 收到 SIGTERM 会先停止接新请求、等进行中的请求结束，再执行 yield 后面的代码。部署时 docker stop 默认等 10 秒，清理逻辑不要太慢。
-
-#### CORS 三种情况（对照今天的输出）
-
-| 情况 | 服务器返回 | 浏览器行为 |
+| 注解 | 含义 | null 时 |
 | --- | --- | --- |
-| 允许的源发预检 | 200 + Access-Control-Allow-Origin | 放行真正的请求 |
-| 陌生源发预检 | 400，没有允许头 | 真正的请求不会发出 |
-| 陌生源发简单 GET | 200，接口照常执行，但没有允许头 | 请求到了服务器，浏览器不让 JS 读响应 |
+| `@NotNull` | 不能是 null | 失败 |
+| `@NotEmpty` | 不能是 null，长度或大小大于 0（字符串、集合） | 失败 |
+| `@NotBlank` | 字符串去掉空白后长度大于 0，`" "` 也不行 | 失败 |
+| `@Size(min, max)` | 长度或集合大小范围 | **通过** |
+| `@Min` / `@Max` / `@Positive` | 数值范围 | **通过** |
+| `@Email` / `@Pattern` | 格式 | **通过** |
 
-第三行是面试常考点：**CORS 拦不住请求到达服务器**，它只拦 JS 读取结果。所以 CORS 不是鉴权，有副作用的接口必须靠登录态和 CSRF 防护。
+关键细节：除了 NotNull 这一族，**其他注解遇到 null 都算通过**。所以必填字段要再配一个 @NotNull 或 @NotBlank。下面的代码里 email 为 null 时没有报错，就是这个规则。
 
-- `allow_credentials=True`（要带 Cookie）时，规范不允许 `Access-Control-Allow-Origin: *`，要写明具体域名。
-- 开发环境写 Vite 的 `http://localhost:5173`，生产环境从配置读真实域名，不要图省事写 *。
-- 如果前后端同域部署（Nginx 把 /api 转发给后端），就不需要 CORS。
+```
+public record RegisterDTO(
+        @NotBlank(message = "用户名不能为空") @Size(min = 3, max = 16) String username,
+        @NotBlank @Size(min = 8, message = "密码至少 8 位") String password,
+        @NotNull @Min(18) Integer age,
+        @Email String email,
+        @Valid @NotNull AddressDTO address) {}      // 嵌套对象要加 @Valid 才会往里校验
 
-#### OpenAPI 文档
+@RestController
+@Validated                                          // 开启方法参数校验（@RequestParam 上的注解）
+public class UserController {
+    @PostMapping("/register")
+    public Result<Long> register(@RequestBody @Valid RegisterDTO dto) { ... }
 
-`FastAPI(title=..., version=...)` 写进文档 info；路由上的 `tags` 分组、`summary` 写标题、函数 docstring 写描述。`app.openapi()` 返回完整 JSON，`/openapi.json` 可以直接下载。前端用 openapi-typescript 生成类型，接口字段改了，前端 tsc 会报错，联调问题提前暴露。生产环境如果不想公开文档，可以 `FastAPI(docs_url=None, redoc_url=None)`。
+    @GetMapping("/users")
+    public Result<List<UserVO>> list(@RequestParam @Min(1) int page) { ... }
+}
 
-#### 在 YokeAgent 里
+// 在第 39 天的全局异常处理器里加上：把所有字段错误收集起来返回
+@ExceptionHandler(MethodArgumentNotValidException.class)
+public Result<List<String>> invalid(MethodArgumentNotValidException e) {
+    List<String> errors = e.getBindingResult().getFieldErrors().stream()
+            .map(f -> f.getField() + ": " + f.getDefaultMessage()).toList();
+    return new Result<>(40000, "参数校验失败", errors);
+}
+```
 
-lifespan 里建 PostgreSQL 连接池（下周）、Redis 客户端（第 7 周）和模型网关客户端（第 11 周）；React 控制台用 OpenAPI 生成的类型调用接口。
+- **请求体校验失败**抛 `MethodArgumentNotValidException`；**方法参数校验**（@RequestParam、@PathVariable 上的注解）失败抛 `ConstraintViolationException`，Spring 6.1 起内置方法校验时抛 `HandlerMethodValidationException`。全局处理器里都要接住，转成 400。
+- 默认会**收集所有错误**一次返回，前端可以在每个表单项下面显示对应提示；配置 Hibernate Validator 的 fail_fast 可以遇到第一个错误就停。
 
-**面试这样答：**lifespan 是 FastAPI 的应用生命周期钩子，用异步上下文管理器写，yield 前创建连接池等进程级资源，yield 后释放，替代了废弃的 on_event。CORS 是浏览器机制，服务端通过 CORSMiddleware 回答允许的源、方法和头，预检不通过时请求不会发出，但简单请求仍会到达服务器，所以 CORS 不能当鉴权用。OpenAPI 文档由类型注解自动生成，可以给前端生成类型，减少联调成本。
+**@Valid 和 @Validated 的区别**：
+
+|  | @Valid | @Validated |
+| --- | --- | --- |
+| 来源 | Jakarta 标准 | Spring 提供 |
+| 分组 groups | 不支持 | 支持 |
+| 嵌套校验 | 可以加在字段上触发 | 不能加在字段上 |
+| 常见用法 | 参数前、嵌套字段上 | 类上开启方法校验；参数前指定分组 |
+
+**分组**：同一个 DTO 新增时 id 必须为空、修改时 id 必填。给注解写 `groups = Update.class`，Controller 参数上写 `@Validated(Update.class)`。**自定义约束**：写一个注解加 `@Constraint(validatedBy = PhoneValidator.class)`，再实现 `ConstraintValidator` 接口，例如校验手机号。
+
+**面试这样答：**后端必须校验，因为前端校验可以被绕过。我在 DTO 字段上用 @NotBlank、@Size、@Min、@Email 等注解声明规则，Controller 参数加 @Valid 触发，失败抛 MethodArgumentNotValidException，在全局异常处理器里收集字段错误统一返回 400。要注意除 NotNull 族外的注解遇到 null 都会通过。@Valid 是标准注解，支持嵌套校验；@Validated 是 Spring 的，支持分组，加在类上还能校验 @RequestParam 这类方法参数。
 
 ## 代码：一行一行敲
 
@@ -80,8 +98,8 @@ lifespan 里建 PostgreSQL 连接池（下周）、Redis 客户端（第 7 周�
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day33_lifespan_cors.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `MiniValidator.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -92,197 +110,191 @@ node study-days/day.js 33 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 python day33_lifespan_cors.py
+java MiniValidator.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 11 | `def lifespan()` |
-| 31 | `def pool_status()` |
 
 ### 分段参考（共 7 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
-```python
-"""lifespan 管理启动和关闭、CORS 预检、OpenAPI 文档"""
-from contextlib import asynccontextmanager
-from typing import AsyncIterator
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 5～7 行
+#### 第 2 段 · 原文件第 5～14 行
 
-```python
-from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.testclient import TestClient
+```java
+public class MiniValidator {
+    // 模拟 jakarta.validation 的约束注解，贴在 record 字段上
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT)
+    @interface NotBlank { String message() default "不能为空"; }
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT)
+    @interface Size { int min() default 0; int max() default Integer.MAX_VALUE; String message(); }
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT)
+    @interface Min { long value(); String message(); }
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT)
+    @interface Email { String message() default "邮箱格式不正确"; }
 ```
 
-#### 第 3 段 · 原文件第 10～17 行
+#### 第 3 段 · 原文件第 16～20 行
 
-```python
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    # yield 之前：启动时执行一次（建连接池、加载模型配置）
-    print("[启动] 创建连接池")
-    app.state.pool = {"size": 5, "in_use": 0}
-    yield
-    # yield 之后：关闭时执行一次（释放连接、等待任务收尾）
-    print("[关闭] 释放连接池")
+```java
+    record RegisterDTO(
+            @NotBlank(message = "用户名不能为空") @Size(min = 3, max = 16, message = "用户名长度 3～16") String username,
+            @NotBlank @Size(min = 8, message = "密码至少 8 位") String password,
+            @Min(value = 18, message = "年龄不能小于 18") int age,
+            @Email String email) {}
 ```
 
-#### 第 4 段 · 原文件第 20～27 行
+#### 第 4 段 · 原文件第 22～37 行
 
-```python
-app = FastAPI(title="YokeAgent API", version="0.1.0", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173"],  # 前端 Vite 开发地址，生产写真实域名
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+```java
+    // 校验器：遍历每个字段的每个注解，把所有错误一次收集齐（不是遇到第一个就停）
+    static List<String> validate(Record obj) throws Exception {
+        List<String> errors = new ArrayList<>();
+        for (RecordComponent rc : obj.getClass().getRecordComponents()) {
+            Object v = rc.getAccessor().invoke(obj);
+            String name = rc.getName();
+            if (rc.getAnnotation(NotBlank.class) instanceof NotBlank nb && (v == null || v.toString().isBlank())) {
+                errors.add(name + ": " + nb.message());
+                continue; // 已经是空的，后面的长度、格式校验就不必再报
+            }
+            if (rc.getAnnotation(Size.class) instanceof Size s && v instanceof String str
+                    && (str.length() < s.min() || str.length() > s.max())) errors.add(name + ": " + s.message());
+            if (rc.getAnnotation(Min.class) instanceof Min m && ((Number) v).longValue() < m.value())
+                errors.add(name + ": " + m.message());
+            if (rc.getAnnotation(Email.class) instanceof Email e && v != null
+                    && !v.toString().matches("^[\\w.+-]+@[\\w-]+(\\.[\\w-]+)+$")) errors.add(name + ": " + e.message());
 ```
 
-#### 第 5 段 · 原文件第 30～32 行
+#### 第 5 段 · 原文件第 38～40 行
 
-```python
-@app.get("/pool", tags=["system"], summary="连接池状态")
-def pool_status(request: Request) -> dict:
-    return request.app.state.pool
+```java
+        }
+        return errors;
+    }
 ```
 
-#### 第 6 段 · 原文件第 35～50 行
+#### 第 6 段 · 原文件第 42～47 行
 
-```python
-print("创建 TestClient 之前")
-with TestClient(app) as client:  # with 才会触发 lifespan
-    print("GET /pool", client.get("/pool").json())
-    ok = client.options(
-        "/pool",
-        headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
-    )
-    print("预检(允许的源)", ok.status_code, ok.headers.get("access-control-allow-origin"))
-    bad = client.options(
-        "/pool",
-        headers={"Origin": "http://evil.com", "Access-Control-Request-Method": "GET"},
-    )
-    print("预检(陌生的源)", bad.status_code, bad.headers.get("access-control-allow-origin"))
-    simple = client.get("/pool", headers={"Origin": "http://evil.com"})
-    print("简单请求(陌生的源)", simple.status_code, simple.headers.get("access-control-allow-origin"))
-    spec = app.openapi()
+```java
+    // 模拟 Controller 方法参数上的 @Valid：校验不过直接返回 400，根本进不了业务代码
+    static String register(RegisterDTO dto) throws Exception {
+        List<String> errors = validate(dto);
+        if (!errors.isEmpty()) return "{\"code\":40000,\"msg\":\"参数校验失败\",\"errors\":" + errors + "}";
+        return "{\"code\":0,\"msg\":\"注册成功 " + dto.username() + "\"}";
+    }
 ```
 
-#### 第 7 段 · 原文件第 51～53 行
+#### 第 7 段 · 原文件第 49～54 行
 
-```python
-    op = spec["paths"]["/pool"]["get"]
-    print("OpenAPI", spec["openapi"], spec["info"], op["tags"], op["summary"])
-print("TestClient 已退出")
+```java
+    public static void main(String[] args) throws Exception {
+        System.out.println(register(new RegisterDTO("bear", "12345678", 28, "bear@qq.com")));
+        System.out.println(register(new RegisterDTO("  ", "123", 16, "bear#qq.com")));
+        System.out.println(register(new RegisterDTO("bearbearbearbearbear", null, 20, null)));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-创建 TestClient 之前
-[启动] 创建连接池
-GET /pool {'size': 5, 'in_use': 0}
-预检(允许的源) 200 http://localhost:5173
-预检(陌生的源) 400 None
-简单请求(陌生的源) 200 None
-OpenAPI 3.1.0 {'title': 'YokeAgent API', 'version': '0.1.0'} ['system'] 连接池状态
-[关闭] 释放连接池
-TestClient 已退出
+{"code":0,"msg":"注册成功 bear"}
+{"code":40000,"msg":"参数校验失败","errors":[username: 用户名不能为空, password: 密码至少 8 位, age: 年龄不能小于 18, email: 邮箱格式不正确]}
+{"code":40000,"msg":"参数校验失败","errors":[username: 用户名长度 3～16, password: 不能为空]}
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-lifespan 里设置了 app.state.pool。
-client = TestClient(app, raise_server_exceptions=False)
-# 不用 with
-client.get("/pool").status_code 是？
-```
+字段 @NotEmpty String name，传入 "   "（3 个空格），校验结果？
 
-- A. 200
-- B. 500
+- A. 通过
+- B. 失败
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。不用 with 不会触发 lifespan，app.state.pool 不存在，接口报错。我实际运行得到 500；改成 with TestClient(app) 后返回 {"pool": 1}。
+**正确答案：A**。@NotEmpty 只要求长度大于 0；要拦住全空白字符串用 @NotBlank。
 
 </details>
 
 ### 2. 先作答
 
-陌生源 http://evil.com 发了一个简单 GET 请求，服务端接口会执行吗？
+字段只写了 @Email String email，前端没传 email（null），结果？
 
-- A. 不会，CORS 在服务端拦住了
-- B. 会执行，只是响应里没有允许头，浏览器不让 JS 读
+- A. 校验失败：邮箱格式不正确
+- B. 校验通过
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。今天的输出：简单请求(陌生的源) 200 None。CORS 只限制读取，不能当作鉴权。
+**正确答案：B**。除 NotNull 族外的约束遇到 null 都视为通过，必填要再加 @NotBlank。
 
 </details>
 
 ### 3. 先作答
 
-allow_credentials=True 时，Access-Control-Allow-Origin 能返回 * 吗？
+DTO 里有 AddressDTO address 字段，AddressDTO 内部字段加了 @NotBlank，但 address 字段上什么都没加。内部规则会生效吗？
 
-- A. 能
-- B. 不能，必须是具体的源
+- A. 会
+- B. 不会，要在 address 字段上加 @Valid
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。规范规定带凭据的跨域请求不接受通配符，所以 allow_origins 要写具体域名。
+**正确答案：B**。嵌套对象需要 @Valid 才会级联校验。
 
 </details>
 
 ### 4. 先作答
 
-lifespan 里 yield 之后的代码什么时候执行？
+新增和修改共用一个 DTO，修改时 id 必填、新增时 id 必须为空，用什么？
 
-- A. 每个请求结束后
-- B. 应用关闭时执行一次
+- A. 写两套 if 判断
+- B. 校验分组 groups + @Validated(Update.class)
+- C. @Valid 就能区分
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。lifespan 是进程级的，开机和关机各执行一次；每个请求的清理用 yield 依赖。
+**正确答案：B**。@Validated 支持分组，@Valid 不支持。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. lifespan 和 yield 依赖有什么区别？</summary>
+<details><summary>1. @NotNull、@NotEmpty、@NotBlank 的区别？</summary>
 
-lifespan 管进程级资源，启动和关闭各执行一次；yield 依赖管请求级资源，每个请求执行一次。
+NotNull 只要求非 null；NotEmpty 还要求长度或大小大于 0；NotBlank 只用于字符串，去掉空白后长度大于 0。
 
 </details>
 
-<details><summary>2. CORS 能防止恶意网站调用我的接口吗？</summary>
+<details><summary>2. @Valid 和 @Validated 的区别？</summary>
 
-不能完全防止。简单请求仍会到达服务器并执行，CORS 只阻止浏览器 JS 读取响应，副作用要靠鉴权和 CSRF 防护。
+@Valid 是 Jakarta 标准，支持嵌套校验；@Validated 是 Spring 的，支持分组，加在类上开启方法参数校验。
+
+</details>
+
+<details><summary>3. 校验失败怎么返回给前端？</summary>
+
+全局异常处理器接 MethodArgumentNotValidException，收集所有字段错误，返回 400 和字段级错误列表。
 
 </details>
 
 ## 动手任务
 
-给 YokeAgent 加 `src/yoke/api/app.py` 的 `create_app()` 工厂函数：① lifespan 里创建一个假的连接池对象放进 `app.state`，关闭时打印日志；② CORS 允许的源从环境变量 `YOKE_CORS_ORIGINS` 读（逗号分隔）；③ 给所有路由加 tags 和 summary；④ 用 `npx openapi-typescript http://127.0.0.1:8000/openapi.json -o api.d.ts` 生成前端类型，看一眼生成的 AgentOut 类型。交付：代码 + api.d.ts。
+给你的 `CreateTodoDTO` 加校验：title 必填且 1～50 字，priority 在 1～5 之间，dueDate 必须是将来（`@Future`）。在全局异常处理器里返回字段级错误列表。用 curl 发一个三个字段都不合法的请求，确认一次返回 3 条错误。加分项：写一个 `@Phone` 自定义注解。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我是前端转 AI 全栈，今天学了 FastAPI 的 lifespan、CORS 和 OpenAPI。请你问我 3 个问题：一个让我区分 lifespan 和依赖注入的资源管理，一个 CORS 的场景题（比如"为什么接口被执行了但前端报跨域错误"），一个关于 OpenAPI 在前后端协作中的用法。一次只问一个，听完我的回答再追问一层，最后再点评，不要提前给答案。
+我是前端，熟悉 zod。请出 4 道"这个 DTO 的校验注解写得对不对"的找错题（包括 null 通过、NotEmpty 和 NotBlank 混用、嵌套没加 @Valid、分组用错），一次一道，我说出问题后你再揭晓，不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 33 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

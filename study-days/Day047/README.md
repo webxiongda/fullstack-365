@@ -1,21 +1,21 @@
-# Day 047 · Redis 分布式锁与限流
+# Day 047 · EXPLAIN 与慢 SQL 定位
 
-> 第 7 周 · 鉴权与 Redis ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-29（周五） ｜ 类型：课程日
+> 第 7 周 · MySQL 基础与索引 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-05（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会用 SET NX PX 加锁、用 Lua 校验持有者再释放，能手写令牌桶并说清几种限流算法的差别
+**今天学完你要能做到**：理解 B+ 树索引、聚簇索引和回表，会用最左前缀规则判断索引能不能用上，看懂 EXPLAIN 的关键字段
 
-**为什么值得学**：分布式锁和限流是"高并发"面试的必考题；YokeAgent 要防止同一个 Run 被两个 Worker 同时执行，还要给登录和模型调用限流
+**为什么值得学**：索引是 MySQL 面试的核心，几乎必问"为什么用 B+ 树""索引什么时候失效"；慢查询排查第一步就是 EXPLAIN
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Redis 分布式锁怎么加、怎么释放？
-2. 锁过期了业务还没执行完怎么办？
-3. 令牌桶和固定窗口的区别？
+1. MySQL 为什么用 B+ 树做索引？
+2. 什么是回表？怎么避免？
+3. 索引失效的常见情况？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,69 +23,49 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 分布式锁 | 多台机器、多个进程之间的互斥锁，同一时间只有一个能拿到 |
-| SET NX PX | key 不存在才写入（NX），并设置毫秒级过期（PX），一条命令完成，是原子的 |
-| Lua 脚本 | Redis 会把整段脚本当一条命令执行，中间不会插入别的命令，用来实现"先判断再删除" |
-| 看门狗 watchdog | 持有锁的进程定时给锁续期，任务没做完锁就不会过期（Redisson 的做法） |
-| 令牌桶 | 桶里按固定速度放令牌，请求拿到令牌才放行，允许一定突发 |
-| 429 | HTTP Too Many Requests，限流时返回，配合 Retry-After 头告诉客户端多久后再试 |
+| 区分度 | 一列不同值的占比，性别区分度低，手机号高 |
+| 索引下推 | 在索引里先用后面的列过滤，减少回表，Extra 显示 Using index condition |
+| key_len | EXPLAIN 里用到的索引字节数，能推出用了联合索引几列 |
+| eq_ref / const | 按主键或唯一键等值查，最多一行，最快的访问类型 |
+| filesort | 查出来后再额外排序，没能利用索引的顺序 |
+| 红黑树 | 一种自平衡二叉查找树，Java 的 TreeMap 用它，代码里拿它模拟有序索引 |
 
-**结论**：加锁用 `SET key 随机token NX PX 30000` 一条命令；释放时**必须先确认锁还是自己的再删**，这个"判断 + 删除"要用 Lua 保证原子。限流按需求选：固定窗口最简单，滑动窗口更准，令牌桶允许突发且最常用于 API。
+#### 核心讲解
 
-**1. 加锁为什么要一条命令**：老写法 `SETNX key 1` 之后再 `EXPIRE key 30`，两条命令之间进程崩了，锁永远不过期，所有人都拿不到。`SET ... NX PX` 一步完成。
+先说结论：**索引就是一份排好序的目录，查询时用二分的方式跳着找，不用一行行翻**。前端类比：在数组里 `find` 是全表扫描，用 Map 按 key 取就是走索引。
 
-**2. 释放为什么要校验 token**：今天代码演示的就是这个时序：
+**为什么是 B+ 树**：
 
-1. A 加锁，过期时间 3 秒。
-2. A 因为 GC、慢查询卡了 3.5 秒，锁自动过期。
-3. B 加锁成功，开始干活。
-4. A 醒来执行 `DEL`，删掉的其实是 **B 的锁**，C 又能进来，互斥失效。
+- 数据在磁盘上，读一次磁盘比读内存慢很多，所以要让**树尽量矮**。B+ 树一个节点是一页（16KB），能放上千个 key，3 层就能存约 2000 万行，最多 3 次磁盘读。
+- 非叶子节点只放 key 和指针，不放数据，所以一页能放更多 key。
+- 叶子节点之间用链表连起来，**范围查询**找到起点后顺着链表往后读就行。哈希索引做不到范围查询。
 
-所以加锁时 value 存一个只有自己知道的随机 token，释放时比对：
+| 概念 | 说明 |
+| --- | --- |
+| 聚簇索引（主键索引） | 叶子节点存整行数据，一张表只有一个 |
+| 二级索引 | 叶子节点存的是主键值，查其他列要拿主键再去聚簇索引找，叫**回表** |
+| 覆盖索引 | 要查的列都在索引里，不用回表，EXPLAIN 显示 Using index |
+| 联合索引 (a, b, c) | 先按 a 排，a 相同按 b 排。**最左前缀**：从 a 开始连续的那几列才能用来定位。`a=? AND c=?` 跳过了 b，只用上 a 一列，c 不参与定位，但这条查询仍然算用上了索引。**只看条件里有没有这些列，和 WHERE 里的书写顺序无关**，`b=? AND a=?` 优化器会自动调整 |
+
+**联合索引 idx(city, age, name) 的使用情况**：`city=? AND age=?` 用到两列；`age=?` 用不上（缺最左列）；`city=? AND age>? AND name=?` 只用到 city、age，范围条件右边的列失效。MySQL 8 的索引下推（Using index condition）可以在索引里先过滤 name，减少回表次数，但 name 不参与定位。
+
+**常见索引失效**：列上用函数或计算（`WHERE YEAR(create_time)=2026`）；隐式类型转换（phone 是 VARCHAR 却写 `phone=138...` 数字）；`LIKE '%xx'`；OR 的一边没有索引；区分度太低，优化器认为全表扫描更快。
 
 ```
--- release.lua：KEYS[1] 是锁名，ARGV[1] 是自己的 token
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("DEL", KEYS[1])
-else
-  return 0
-end
+CREATE INDEX idx_city_age_name ON user (city, age, name);
+EXPLAIN SELECT id, age FROM user WHERE city = '北京' AND age > 30;
+
+-- 重点看这几列
+-- type ：ALL 全表 < index 全索引 < range 范围 < ref 等值 < eq_ref < const，至少要到 range
+-- key  ：实际用了哪个索引，NULL 就是没用上
+-- key_len：用了索引的多少字节，可以推算用到了联合索引的几列
+-- rows ：预估要扫描的行数
+-- Extra：Using index 覆盖索引；Using filesort 额外排序；Using temporary 用了临时表
 ```
 
-```
-import secrets
-token = secrets.token_hex(16)
-if await r.set("lock:run:r1", token, nx=True, px=30_000):
-    try:
-        await execute_run("r1")
-    finally:
-        await r.eval(RELEASE_LUA, 1, "lock:run:r1", token)
-```
+**建索引的原则**：经常出现在 WHERE、JOIN、ORDER BY 里的列；区分度高的放前面；能用联合索引覆盖查询就不建多个单列索引；索引不是越多越好，每次写入都要维护所有索引。
 
-先 GET 再 DEL 分两条命令发，中间锁可能刚好过期又被别人拿走，所以必须放进 Lua。
-
-**3. 锁过期了任务还没做完怎么办**
-
-- **续期**：起一个后台协程每 10 秒检查一次，锁还是自己的就 `PEXPIRE` 续到 30 秒（看门狗）。
-- **fencing token**：每次加锁拿一个递增编号，写数据库时带上，数据库只接受比上次大的编号。这才是真正安全的做法，因为续期也挡不住长时间卡顿。
-- **Redlock**：向 5 个独立 Redis 加锁，过半成功才算成功。争议很大（依赖时钟），面试知道这个争议即可。要求强一致的锁用 etcd / ZooKeeper，或者直接用数据库行锁和条件更新。
-
-**4. 限流算法对照**
-
-| 算法 | 做法 | 优点 | 缺点 |
-| --- | --- | --- | --- |
-| 固定窗口 | INCR key:分钟数，第一次 EXPIRE 60 | 最简单 | 窗口边界可以放过 2 倍流量（59 秒 5 次 + 61 秒 5 次） |
-| 滑动窗口日志 | ZSet 存每次请求的时间戳，ZREMRANGEBYSCORE 删掉一分钟前的，再 ZCARD | 精确 | 每个请求存一条，内存大 |
-| 令牌桶 | 按速度补令牌，有令牌才放行 | 允许短时突发，平均速率可控 | 要存"剩余令牌 + 上次时间"，需 Lua 保证原子 |
-| 漏桶 | 请求进桶，按固定速度流出 | 输出最平滑 | 不允许突发，排队有延迟 |
-
-令牌桶在 Redis 里的实现：用 Hash 存 `tokens` 和 `ts`，Lua 脚本里读出来、按经过时间补令牌、判断并扣减、写回，整个过程原子执行。今天的 Python 版就是这段 Lua 的逻辑。
-
-**5. 限流维度**：登录按 IP + 用户名；API 按租户 + 接口；调大模型按租户的 Token 配额。超限返回 429 和 `Retry-After`，前端拿到后提示"请稍后再试"并禁用按钮。
-
-**在 YokeAgent 里**：同一个 Run 只能被一个 Worker 执行，用 `lock:run:{id}`；但最终防重靠数据库的条件更新（第 55 天），锁只是减少冲突。登录接口每分钟 5 次（M7 验收标准），第 28 周会用令牌桶给模型 API 做限流。
-
-**面试这样答：**Redis 分布式锁用 SET key token NX PX 一条命令加锁，token 是随机值；释放时用 Lua 脚本先比对 token 再删除，防止锁过期后误删别人的锁。任务可能超过锁的过期时间，我会用看门狗续期，关键写操作再配合 fencing token 或数据库条件更新兜底。限流我常用令牌桶，Redis 里用 Hash 存剩余令牌和上次时间，Lua 脚本原子地补充和扣减，超限返回 429 加 Retry-After。
+**面试这样答：**InnoDB 用 B+ 树做索引，因为它矮胖，3 层能存两千万行，查询最多 3 次磁盘读；非叶子节点不存数据，能放更多 key；叶子节点有链表，适合范围查询。主键是聚簇索引，叶子存整行；二级索引叶子存主键，查别的列要回表，查询列都在索引里就是覆盖索引。联合索引遵循最左前缀，遇到范围查询后面的列就用不上定位了。函数、隐式转换、左模糊会让索引失效。排查慢查询我先看 EXPLAIN 的 type、key、rows 和 Extra。
 
 ## 代码：一行一行敲
 
@@ -94,8 +74,8 @@ if await r.set("lock:run:r1", token, nx=True, px=30_000):
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day47_lock_ratelimit.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `IndexDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -106,233 +86,186 @@ node study-days/day.js 47 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day47_lock_ratelimit.py
+java IndexDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 2 | `class FakeRedis` |
-| 3 | `def __init__()` |
-| 7 | `def _get()` |
-| 14 | `def set_nx_px()` |
-| 21 | `def delete()` |
-| 24 | `def release_if_owner()` |
-| 43 | `class TokenBucket` |
-| 46 | `def __init__()` |
-| 50 | `def allow()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～5 行
-
-```python
-# 分布式锁（SET NX PX + 校验 token 再删）与令牌桶限流，用假时钟模拟 Redis 语义
-class FakeRedis:
-    def __init__(self) -> None:
-        self.now_ms = 0
-        self.kv: dict[str, tuple[str, int]] = {}  # key -> (value, 过期时间毫秒)
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 7～12 行
+#### 第 2 段 · 原文件第 3～4 行
 
-```python
-    def _get(self, key: str) -> str | None:
-        item = self.kv.get(key)
-        if item and self.now_ms >= item[1]:
-            del self.kv[key]
-            return None
-        return item[0] if item else None
+```java
+public class IndexDemo {
+    record User(int id, String city, int age, String name) {}
 ```
 
-#### 第 3 段 · 原文件第 14～19 行
+#### 第 3 段 · 原文件第 6～7 行
 
-```python
-    def set_nx_px(self, key: str, val: str, px: int) -> bool:
-        # 对应 SET key val NX PX 30000：不存在才写，并且一步带上过期时间
-        if self._get(key) is not None:
-            return False
-        self.kv[key] = (val, self.now_ms + px)
-        return True
+```java
+    // 模拟 EXPLAIN：联合索引 idx(city, age, name)，按最左前缀规则判断能用上几列
+    static final List<String> IDX = List.of("city", "age", "name");
 ```
 
-#### 第 4 段 · 原文件第 21～22 行
+#### 第 4 段 · 原文件第 9～24 行
 
-```python
-    def delete(self, key: str) -> None:
-        self.kv.pop(key, None)
+```java
+    static String explain(String sql, Set<String> eq, String range, boolean funcOnCol, Set<String> selectCols) {
+        if (funcOnCol) return String.format("%-40s type=ALL  key=NULL  （列上用了函数，索引失效）", sql);
+        List<String> used = new ArrayList<>();
+        for (String col : IDX) {
+            if (eq.contains(col)) used.add(col);                  // 等值条件：用上这一列，继续往右
+            else if (col.equals(range)) { used.add(col); break; } // 范围条件：用上这一列，右边的列失效
+            else break;                                           // 中间断了：右边全部用不上
+        }
+        if (used.isEmpty()) return String.format("%-40s type=ALL  key=NULL  （没有命中最左列）", sql);
+        // 要查的列都在索引里（加上主键 id），就不用回表，Extra 显示 Using index
+        Set<String> inIndex = new HashSet<>(IDX);
+        inIndex.add("id");
+        String extra = inIndex.containsAll(selectCols) ? "Using index（覆盖索引）" : "需要回表";
+        String type = range != null && used.contains(range) ? "range" : "ref";
+        return String.format("%-40s type=%-5s key=idx 用到%s  %s", sql, type, used, extra);
+    }
 ```
 
-#### 第 5 段 · 原文件第 24～29 行
+#### 第 5 段 · 原文件第 26～30 行
 
-```python
-    def release_if_owner(self, key: str, token: str) -> bool:
-        # 对应 Lua：if get(key) == token then del(key)；Redis 单线程执行整段脚本，是原子的
-        if self._get(key) == token:
-            del self.kv[key]
-            return True
-        return False
+```java
+    public static void main(String[] args) {
+        // 造 10 万行数据，city 循环取 5 个值，age 在 18～67 之间
+        String[] cities = {"北京", "上海", "深圳", "杭州", "成都"};
+        List<User> table = new ArrayList<>();
+        for (int i = 1; i <= 100_000; i++) table.add(new User(i, cities[i % 5], 18 + i % 50, "u" + i));
 ```
 
-#### 第 6 段 · 原文件第 32～40 行
+#### 第 6 段 · 原文件第 32～35 行
 
-```python
-r = FakeRedis()
-KEY = "lock:run:r1"
-print("A 加锁:", r.set_nx_px(KEY, "token-A", px=3000))
-print("B 加锁:", r.set_nx_px(KEY, "token-B", px=3000))
-r.now_ms += 3500  # A 卡顿 3.5 秒（GC / 慢查询），锁已自动过期
-print("A 卡顿后 B 再加锁:", r.set_nx_px(KEY, "token-B", px=3000))
-print("A 用 Lua 释放:", r.release_if_owner(KEY, "token-A"), "当前持有者:", r._get(KEY))
-r.delete(KEY)  # 错误示范：A 直接 DEL，不看是谁的锁
-print("A 直接 DEL 后当前持有者:", r._get(KEY), "← B 的锁被误删了")
+```java
+        // 没索引：全表扫描，每一行都要看
+        int scanned = 0, found = 0;
+        for (User u : table) { scanned++; if (u.id() == 99_999) found++; }
+        System.out.println("全表扫描找 id=99999：检查 " + scanned + " 行，找到 " + found + " 行");
 ```
 
-#### 第 7 段 · 原文件第 43～44 行
+#### 第 7 段 · 原文件第 37～42 行
 
-```python
-class TokenBucket:
-    """容量 capacity，每秒补充 rate 个令牌；Redis 版用 Lua 把"算余量 + 扣减"做成原子操作"""
+```java
+        // 有索引：B+ 树是有序的，这里用 TreeMap（红黑树）模拟，按 key 直接定位
+        TreeMap<Integer, User> pk = new TreeMap<>();
+        table.forEach(u -> pk.put(u.id(), u));
+        int depth = (int) Math.ceil(Math.log(table.size()) / Math.log(2));
+        System.out.println("主键索引找 id=99999：找到 " + pk.get(99_999).name() + "，二叉树约比较 " + depth + " 次，B+ 树只要 3 层");
+        System.out.println("范围查询 id BETWEEN 100 AND 104：" + pk.subMap(100, true, 104, true).keySet());
 ```
 
-#### 第 8 段 · 原文件第 46～48 行
+#### 第 8 段 · 原文件第 44～53 行
 
-```python
-    def __init__(self, capacity: int, rate: float) -> None:
-        self.capacity, self.rate = capacity, rate
-        self.buckets: dict[str, tuple[float, float]] = {}  # key -> (剩余令牌, 上次时间)
-```
-
-#### 第 9 段 · 原文件第 50～55 行
-
-```python
-    def allow(self, key: str, now: float) -> bool:
-        tokens, last = self.buckets.get(key, (self.capacity, now))
-        tokens = min(self.capacity, tokens + (now - last) * self.rate)  # 按经过的时间补令牌
-        ok = tokens >= 1
-        self.buckets[key] = (tokens - 1 if ok else tokens, now)
-        return ok
-```
-
-#### 第 10 段 · 原文件第 58～63 行
-
-```python
-login = TokenBucket(capacity=5, rate=5 / 60)  # 登录：每分钟 5 次
-codes = ["200" if login.allow("login:1.2.3.4", now=0) else "429" for _ in range(7)]
-print("第 0 秒连发 7 次:", " ".join(codes))
-print("第 6 秒:", "200" if login.allow("login:1.2.3.4", now=6) else "429")
-print("第 12 秒:", "200" if login.allow("login:1.2.3.4", now=12) else "429")
-print("另一个 IP:", "200" if login.allow("login:5.6.7.8", now=12) else "429")
+```java
+        System.out.println("---- 联合索引 idx(city, age, name) ----");
+        Set<String> all = Set.of("*", "id", "city", "age", "name", "phone");
+        System.out.println(explain("WHERE city=? AND age=? AND name=?", Set.of("city", "age", "name"), null, false, all));
+        System.out.println(explain("WHERE city=? AND age>? AND name=?", Set.of("city", "name"), "age", false, all));
+        System.out.println(explain("WHERE age=? AND name=?", Set.of("age", "name"), null, false, all));
+        System.out.println(explain("WHERE city=? AND name=?", Set.of("city", "name"), null, false, all));
+        System.out.println(explain("SELECT id,age WHERE city=?", Set.of("city"), null, false, Set.of("id", "age")));
+        System.out.println(explain("WHERE LEFT(city,1)='北'", Set.of(), null, true, all));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-A 加锁: True
-B 加锁: False
-A 卡顿后 B 再加锁: True
-A 用 Lua 释放: False 当前持有者: token-B
-A 直接 DEL 后当前持有者: None ← B 的锁被误删了
-第 0 秒连发 7 次: 200 200 200 200 200 429 429
-第 6 秒: 429
-第 12 秒: 200
-另一个 IP: 200
+全表扫描找 id=99999：检查 100000 行，找到 1 行
+主键索引找 id=99999：找到 u99999，二叉树约比较 17 次，B+ 树只要 3 层
+范围查询 id BETWEEN 100 AND 104：[100, 101, 102, 103, 104]
+---- 联合索引 idx(city, age, name) ----
+WHERE city=? AND age=? AND name=?        type=ref   key=idx 用到[city, age, name]  需要回表
+WHERE city=? AND age>? AND name=?        type=range key=idx 用到[city, age]  需要回表
+WHERE age=? AND name=?                   type=ALL  key=NULL  （没有命中最左列）
+WHERE city=? AND name=?                  type=ref   key=idx 用到[city]  需要回表
+SELECT id,age WHERE city=?               type=ref   key=idx 用到[city]  Using index（覆盖索引）
+WHERE LEFT(city,1)='北'                   type=ALL  key=NULL  （列上用了函数，索引失效）
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# A 的锁已过期，B 刚拿到锁
-r.release_if_owner(KEY, "token-A")
-print(r._get(KEY))
-```
+联合索引 idx(a, b, c)，哪个条件能用上索引？
 
-- A. None
-- B. token-A
-- C. token-B
+- A. WHERE b = 1 AND c = 2
+- B. WHERE a = 1 AND c = 2
+- C. WHERE c = 2
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。Lua 版释放先比对 token，A 的 token 对不上，不删，锁还是 B 的。
+**正确答案：B**。a = 1 满足最左前缀，能用上 a 这一列（c 因为跳过了 b 不参与定位，但查询仍然用上了索引）；另外两个都缺少最左列 a，完全用不上。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-# 容量 5、每秒补 5/60 个令牌，第 0 秒连发 7 次
-["200" if login.allow(ip, now=0) else "429" for _ in range(7)]
+phone 是 VARCHAR 并且有索引：
+SELECT * FROM user WHERE phone = 13812345678;
 ```
 
-- A. 7 个 200
-- B. 5 个 200，2 个 429
-- C. 1 个 200，6 个 429
+- A. 走索引
+- B. 索引失效
+- C. 报错
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。桶一开始是满的，有 5 个令牌，允许突发 5 次，之后没有令牌就返回 429。
+**正确答案：B**。字符串列和数字比较，MySQL 会把每行的 phone 转成数字再比，相当于列上用了函数，索引失效。要写成 '13812345678'。
 
 </details>
 
 ### 3. 先作答
 
-下面哪种加锁写法有问题？
+二级索引 idx(city)，执行 SELECT id, city FROM user WHERE city = '北京'，需要回表吗？
 
-- A. SET lock token NX PX 30000
-- B. SETNX lock 1 后再 EXPIRE lock 30
-- C. SET lock token NX EX 30
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。两条命令之间崩溃，锁就永远不会过期。另外两种都是一条命令原子完成。
-
-</details>
-
-### 4. 先作答
-
-固定窗口限流"每分钟 5 次"，最坏情况下 2 秒内能放过多少次请求？
-
-- A. 5 次
-- B. 10 次
-- C. 无限次
+- A. 需要
+- B. 不需要，覆盖索引
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 59 秒 5 次 + 下一分钟第 0 秒 5 次，窗口边界会放过 2 倍流量，这是固定窗口的缺陷。
+**正确答案：B**。二级索引的叶子节点本来就存了主键 id，city 和 id 都在索引里。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Redis 分布式锁怎么加、怎么释放？</summary>
+<details><summary>1. MySQL 为什么用 B+ 树做索引？</summary>
 
-加：SET key 随机token NX PX 毫秒，一条命令原子完成；释放：Lua 脚本先比对 token 再 DEL，防止误删别人的锁。
-
-</details>
-
-<details><summary>2. 锁过期了业务还没执行完怎么办？</summary>
-
-看门狗定时续期；关键写操作用 fencing token 或数据库条件更新兜底；强一致需求用 etcd / ZooKeeper。
+树矮（3 层存约 2000 万行，最多 3 次磁盘读）；非叶子节点不存数据能放更多 key；叶子有链表，范围查询快。
 
 </details>
 
-<details><summary>3. 令牌桶和固定窗口的区别？</summary>
+<details><summary>2. 什么是回表？怎么避免？</summary>
 
-固定窗口按时间段计数，边界可放过 2 倍流量；令牌桶按速率补令牌，允许有上限的突发，平均速率可控。
+二级索引只存主键，查其他列要拿主键去聚簇索引再查一次。让查询列都在索引里（覆盖索引）就不用回表。
+
+</details>
+
+<details><summary>3. 索引失效的常见情况？</summary>
+
+列上用函数或计算、隐式类型转换、LIKE 以 % 开头、不满足最左前缀、OR 有一边没索引、区分度太低。
 
 </details>
 
 ## 动手任务
 
-用 ZSet 的思路实现**滑动窗口日志**限流：用一个 list 存每次请求的时间戳（模拟 ZADD），每次请求先删掉 60 秒前的（模拟 ZREMRANGEBYSCORE），再看数量是否小于 5。用假时钟跑这组时间点：0、10、20、30、40、50、59、61、71，打印每次是 200 还是 429，并和固定窗口的结果对比，写一句话说明差别。交付：代码 + 两种算法的输出对比。
+在示例的 `explain` 里加两个判断：① `LIKE '%x'` 左模糊时返回 type=ALL；② 查询带 `ORDER BY` 时，如果排序列紧接在已用的等值列后面（比如 `city=? ORDER BY age`），Extra 不加 Using filesort，否则加上。写 3 条 SQL 测试并打印结果。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Redis 分布式锁和限流。请你出 3 道场景题考我：1) 一个定时任务部署了 3 个实例，怎么保证只执行一次；2) 锁的过期时间设多少、设短设长各有什么问题；3) 给大模型 API 按租户限流该用哪种算法。一次只问一题，我回答后你指出漏洞并追问一层，不要直接给答案。
+请扮演字节跳动的数据库面试官，围绕 MySQL 索引连续追问我：从"为什么用 B+ 树"开始，根据我的回答往下深挖（比如为什么不用红黑树、哈希、B 树，页大小，回表，索引下推）。一次只问一个问题，我答完你打分并追问，不要主动给标准答案。
 ```
 
 ## 完成标准（今天算学会的证据）

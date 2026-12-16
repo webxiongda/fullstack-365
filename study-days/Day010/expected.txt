@@ -1,15 +1,8 @@
-[3, 2, 1]
-调用后还没执行，类型： generator
-  [生成器开始执行]
-start 写周报
-step 1
-step 2
-end
-  [生成器执行完毕]
-第二次遍历： []
-[1, 2, 3, 4, 5]
-  [生成器开始执行]
-  [生成器执行完毕]
-['queued', 'start 查资料', 'step 1', 'end']
-generator 120
-10 15
+[短信] bear: 上线了
+[短信] panda: 上线了
+[邮件] boss: 日报
+UserDTO[id=1, name=Bear]
+true false
+Bear
+1
+name 不能为空

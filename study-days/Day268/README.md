@@ -1,21 +1,20 @@
-# Day 268 · Redis 持久化与集群
+# Day 268 · 并行工具调用与推测执行
 
-> 第 39 周 · 后端深度补强 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-07（周二） ｜ 类型：课程日
+> 第 39 周 · 性能与成本优化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-09-14（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能讲清 RDB 和 AOF 的原理、丢数据窗口和取舍，理解 AOF 重写，算出一个 key 在 Redis Cluster 里落在哪个槽位，并说出主从切换会丢什么
+**今天学完你要能做到**：能把模型一次返回的多个互不依赖的工具调用并行执行（带并发上限、结果按顺序回填），并在模型规划时对只读工具做推测执行，猜错就取消
 
-**为什么值得学**："Redis 挂了数据会丢吗""集群怎么分片"是后端面试的高频题；YokeAgent 用 Redis 做缓存、限流、分布式锁和任务队列，每种用途对丢数据的容忍度不同，要能说清怎么配
+**为什么值得学**：工具串行是 Agent 时延的第二大来源，"并行工具调用怎么做、哪些工具能并行、推测执行有什么风险"是 Agent Runtime 面试的高频题；M39 的"优化后数据"里有一块来自这里
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. RDB 和 AOF 怎么选？
-2. Redis Cluster 怎么分片？
-3. Redis 主从切换会丢数据吗？
+1. 并行工具调用怎么实现？
+2. 推测执行的前提和代价？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,58 +22,47 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| RDB 快照 | 定期把整个内存拍成一个二进制文件，恢复快，但会丢最后一次快照之后的写 |
-| AOF 追加日志 | 把每条写命令追加到文件末尾，重启时从头重放一遍 |
-| appendfsync | AOF 多久真正刷到磁盘：always 每条、everysec 每秒（默认）、no 交给操作系统 |
-| AOF 重写 | 按当前内存状态生成最短的命令集合，替换越来越长的旧 AOF |
-| fork + 写时复制 | 做快照或重写时，Redis fork 一个子进程，父子先共享内存页，谁改哪页才复制哪页 |
-| 哈希槽 slot | Redis Cluster 把 key 空间分成 16384 个槽，每个节点负责一段 |
-| hash tag | key 里的 {...} 部分，只用它算槽位，让相关的 key 落在同一个节点 |
-| Sentinel 哨兵 | 监控主从、主库挂了自动选新主的组件（不分片） |
+| 并行工具调用 | 模型在一条回复里给出多个 tool_calls，Runtime 同时执行，而不是一个等一个 |
+| 并发上限 | 同时最多跑几个，用 `asyncio.Semaphore` 控制，防止把下游服务或限流额度打爆 |
+| 推测执行 | 模型还在想的时候，先把"大概率会用到"的只读工具跑起来；猜对省时间，猜错取消 |
+| 只读 / 幂等 | 调用多少次都不会改变外部状态，只有这类工具能并行重试和推测执行 |
+| 虚拟时钟 | 今天代码里的假时间：sleep 不真的等，而是把时间直接跳到下一个定时器，所以耗时是算出来的 |
 
-**结论**：Redis 是内存数据库，持久化是"兜底"。**RDB 适合备份和快速重启，AOF 适合少丢数据**，生产一般两个都开（Redis 7 默认的 AOF 基础文件就是 RDB 格式）。集群用 **CRC16(key) mod 16384** 分片，主从是**异步复制**，切换时可能丢掉刚写成功的数据，所以 Redis 不能当唯一的"真账本"。
+**结论**：同一轮里**互不依赖**的工具调用一律并行，总耗时从"加起来"变成"取最慢的那个"；并发数要设上限。推测执行只对**只读工具**做，猜对能把工具时间藏进模型思考时间里，猜错不会更慢，但会多花一次调用的钱和下游资源。
 
-**1. RDB 和 AOF 对比**
-
-|  | RDB | AOF |
-| --- | --- | --- |
-| 存什么 | 某一时刻的全量内存 | 每条写命令 |
-| 宕机丢多少 | 最后一次快照之后的全部写（分钟级） | everysec 最多约 1 秒；always 几乎不丢但慢 |
-| 重启速度 | 快，直接加载 | 慢，要重放（重写后好很多） |
-| 文件大小 | 小，压缩的二进制 | 大，靠重写瘦身 |
-| 典型用途 | 定时备份、主从全量同步 | 需要少丢数据的场景 |
-
-今天的代码：30 次 INCRBY 扣配额加一对 SET/DEL，AOF 里 33 条命令；重写后只剩 1 条 `SET quota:t1 700`。**重写不读旧 AOF**，而是直接把当前内存写出来，所以中间那对 SET/DEL 完全消失。RDB 部分每 3 次写拍一次快照，宕机时第 7 次写丢了。
+**1. 模型怎么告诉你"可以并行"**：OpenAI 兼容接口里，模型的一条 assistant 消息可以带多个 `tool_calls`，每个有自己的 `id`。这说明模型认为它们可以同时做（第 18 周学过基础用法，今天讲 Runtime 层的时延和取舍）。Runtime 的做法：
 
 ```
-# redis.conf 常见生产配置（以 Redis 7 为准）
-appendonly yes
-appendfsync everysec          # 折中：每秒刷盘，最多丢约 1 秒
-aof-use-rdb-preamble yes      # 重写后的基础文件用 RDB 格式，加载快
-save 3600 1 300 100 60 10000  # RDB 触发条件：时间窗口内写次数
-# Redis 7 起 AOF 是多文件：appendonlydir/ 下有 base、incr 文件和 manifest
+results = await asyncio.gather(*(run_tool(c) for c in msg.tool_calls))
+for call, result in zip(msg.tool_calls, results):
+    messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
 ```
 
-**fork 的坑**：bgsave 和 AOF 重写都会 fork，内存越大 fork 越慢；写很频繁时写时复制会让内存短时间翻倍。所以 Redis 机器要留足内存余量，单实例不要太大（常见建议几 GB 到十几 GB）。
+`gather` 返回的结果顺序和传入顺序一致（今天输出三行结果都是 weather、calendar、search_kb 的顺序），用 `tool_call_id` 回填，模型就能对上号。部分 SDK 有 `parallel_tool_calls` 参数控制模型是否允许一次给多个调用，参数名以你用的 SDK 版本文档为准。
 
-**2. 高可用的三层**
+**2. 今天的三组数字**：三个工具分别要 400 / 300 / 600ms。串行 1300ms；并行不限并发 600ms（等于最慢的那个）；并发上限 2 时 900ms，因为 search_kb 要等 calendar 在 300ms 让出名额后才开始，300 + 600 = 900。上限越小越接近串行，上限要按下游的承受能力和模型 API 的限流额度来定。
 
-- **主从复制**：从库异步复制主库，读可以分流。
-- **Sentinel**：监控主库，挂了就把一个从库提升为主库，客户端通过 Sentinel 找当前主库。数据还是只有一份，不分片。
-- **Cluster**：数据按槽分到多个主节点，每个主节点带从节点，自动故障转移。
+**3. 哪些工具不能并行**：
 
-**3. Cluster 怎么分片（今天代码的第 3 部分）**
+- **有依赖**：先查订单号再按订单号退款，后一个的参数来自前一个的结果，只能串行。模型一般会分两轮给出。
+- **有副作用且互相影响**：两个写同一行数据的工具并行，可能产生竞争。保守做法：写操作串行执行，或者整轮里只要有写工具就整轮串行。
+- **失败处理**：一个工具失败不应该让其他已成功的结果丢掉。用 `gather(..., return_exceptions=True)`，把异常转成 `{"error": ...}` 回填给模型，让它决定重试还是换路；每个工具都要有自己的超时（第 30 周的 `asyncio.timeout`）。
 
-- 槽位 = `CRC16(key) % 16384`，代码里自己实现了 CRC16，`CRC16('123456789') = 0x31c3` 是这个算法的标准校验值。
-- 客户端连错节点会收到 `MOVED 槽号 正确节点`，智能客户端会缓存槽位表；迁移中的槽返回 `ASK`，只临时跳一次。
-- **多 key 操作**（MGET、事务、Lua 脚本）要求所有 key 在同一个槽，否则报 `CROSSSLOT`。解法是 hash tag：`{tenant:7}:quota` 和 `{tenant:7}:runs` 都只用 `tenant:7` 算槽，代码里两者都是 2624。代价是同一个租户的数据集中在一个节点，大租户会造成热点。
-- 为什么是 16384：节点之间心跳要带上"我负责哪些槽"的位图，16384 位只有 2KB；官方建议集群不超过 1000 个节点，这个数量够用。
+**4. 推测执行**：Agent 每轮都要先等模型规划（今天设为 800ms），再去调工具。如果从历史数据看，"问售后问题"的任务 90% 第一步都会调 `search_kb`，那就在发出模型请求的同时先把 search_kb 跑起来：
 
-**4. 主从切换会丢什么**：主库回复"OK"后还没同步给从库就挂了，从库被提升，这条写就没了。`WAIT 1 100` 可以等至少 1 个从库确认，降低但不能消除风险。所以**分布式锁**在切换时可能被两个人同时持有，涉及钱或副作用的操作要加 fencing token（递增版本号）在数据库层再校验一次。
+- 猜对：模型 800ms 后说要 search_kb，结果已经在路上，总耗时 800ms（不推测是 800 + 600 = 1400ms）。
+- 猜错：取消预跑的任务，再调模型真正要的工具，耗时和不推测一样是 1400ms，但多发了一次 get_weather。
+- 前提：只读、便宜、参数能提前确定（比如直接用用户原话做检索词）；要统计命中率，命中率太低就关掉。
 
-**在 YokeAgent 里按用途分配置**：缓存实例（Agent 详情、检索结果）可以不开 AOF、`maxmemory-policy allkeys-lru`；队列和限流实例开 AOF everysec、`noeviction`（宁可报错也不能悄悄删任务）；token 配额的**真实数字在 PostgreSQL**，Redis 只做计数加速，定期对账。前端类比：Redis 像 localStorage 里的缓存，后端数据库才是"真数据"。
+注意别和**推测解码（speculative decoding）**搞混，那是模型推理层的技术（小模型先草拟 token、大模型批量校验），由推理服务实现，和 Agent 层的推测执行不是一回事。
 
-**面试这样答：**Redis 有 RDB 和 AOF 两种持久化。RDB 是 fork 子进程定期做全量快照，文件小、恢复快，但会丢最后一次快照之后的数据；AOF 追加每条写命令，everysec 最多丢约 1 秒，文件会越来越大，靠重写按当前内存生成最短命令集。生产一般两者都开，Redis 7 的 AOF 基础文件就是 RDB 格式。集群把 key 按 CRC16 对 16384 取模分到槽，多 key 操作要用 hash tag 放在同一个槽。主从是异步复制，切换时可能丢已确认的写，所以我在 YokeAgent 里把配额的真实值放在 PostgreSQL，Redis 只做加速，锁也配合 fencing token。
+**5. 为什么用虚拟时钟**：并发示例如果用真的 `asyncio.sleep`，机器负载高时耗时会抖动，输出就不确定。今天的 `VirtualClock` 把所有 sleep 记成定时器，没有可运行的协程时直接把时间跳到最早的定时器。这和前端测试里 Jest / Vitest 的 `useFakeTimers` 是一个思路。
+
+**6. 前端类比**：串行 vs 并行就是 `for` 循环里逐个 `await` 和 `Promise.all` 的区别；并发上限像 `p-limit`；推测执行像鼠标悬停时预取路由数据（React Query 的 `prefetchQuery`、React / Taro 的 Link 预取），用户没点就丢掉，取消用 `AbortController`。
+
+**在 YokeAgent 里**：工具注册时声明 `read_only` 和 `max_concurrency`；Runtime 收到多个 tool_calls 时，只读工具并行、写工具串行；推测执行做成按 Agent 配置的开关，默认关，只对命中率超过阈值的检索类工具打开，浪费的调用单独记账。
+
+**面试这样答：**模型一次返回多个 tool_calls 时，我用 asyncio.gather 并行执行，加 Semaphore 控制并发上限，结果按顺序用 tool_call_id 回填；单个工具失败转成错误结果回填，不影响其他结果。有依赖的调用和写操作串行。另外对命中率高的只读检索工具做推测执行，在模型规划的同时预跑，猜对省掉一整段工具时间，猜错就取消，代价是多一次调用，所以要统计命中率和浪费的成本。
 
 ## 代码：一行一行敲
 
@@ -84,7 +72,7 @@ save 3600 1 300 100 60 10000  # RDB 触发条件：时间窗口内写次数
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day268_redis_persist.py` | **你的练习文件**，从空行开始自己敲 |
+| `day233_parallel_speculative.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -95,239 +83,244 @@ node study-days/day.js 268 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day268_redis_persist.py
+python day233_parallel_speculative.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 2 | `def apply()` |
-| 11 | `def replay()` |
-| 17 | `def rewrite()` |
-| 21 | `def crc16()` |
-| 30 | `def key_slot()` |
-| 38 | `# 1.` |
-| 46 | `# 2.` |
-| 55 | `# 3.` |
+| 7 | `class VirtualClock` |
+| 8 | `def __init__()` |
+| 13 | `def sleep()` |
+| 18 | `def run()` |
+| 36 | `def tool()` |
+| 42 | `def serial()` |
+| 46 | `def parallel()` |
+| 49 | `def one()` |
+| 55 | `def agent_turn()` |
+| 66 | `def main()` |
 
-### 分段参考（共 8 段，建议每段敲完保存一次）
+### 分段参考（共 12 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～9 行
+#### 第 1 段 · 原文件第 1～4 行
 
 ```python
-# Redis 持久化与集群原理模拟：AOF 追加与重放、AOF 重写、RDB 快照丢失窗口、Cluster 槽位计算
-def apply(db: dict[str, int], cmd: list[str]) -> None:
-    op, key, *rest = cmd
-    if op == "SET":
-        db[key] = int(rest[0])
-    elif op == "INCRBY":
-        db[key] = db.get(key, 0) + int(rest[0])
-    elif op == "DEL":
-        db.pop(key, None)
+# 并行工具调用与推测执行：用"虚拟时钟"跑 asyncio，耗时是算出来的，不受机器快慢影响
+import asyncio
+import heapq
+import itertools
 ```
 
-#### 第 2 段 · 原文件第 11～15 行
+#### 第 2 段 · 原文件第 7～11 行
 
 ```python
-def replay(aof: list[list[str]]) -> dict[str, int]:
-    db: dict[str, int] = {}  # 重启时从空库开始，逐条重放 AOF
-    for cmd in aof:
-        apply(db, cmd)
-    return db
+class VirtualClock:
+    def __init__(self) -> None:
+        self.now = 0
+        self._timers: list[tuple[int, int, asyncio.Future]] = []
+        self._seq = itertools.count()
 ```
 
-#### 第 3 段 · 原文件第 17～19 行
+#### 第 3 段 · 原文件第 13～16 行
 
 ```python
-def rewrite(db: dict[str, int]) -> list[list[str]]:
-    # AOF 重写：不读旧文件，直接把当前内存状态写成最少的命令
-    return [["SET", k, str(v)] for k, v in sorted(db.items())]
+    async def sleep(self, ms: int) -> None:
+        fut = asyncio.get_running_loop().create_future()
+        heapq.heappush(self._timers, (self.now + ms, next(self._seq), fut))
+        await fut
 ```
 
-#### 第 4 段 · 原文件第 21～28 行
+#### 第 4 段 · 原文件第 18～28 行
 
 ```python
-def crc16(data: bytes) -> int:  # Redis Cluster 用的 CRC16-XMODEM
-    crc = 0
-    for byte in data:
-        crc ^= byte << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) if crc & 0x8000 else crc << 1
-            crc &= 0xFFFF
-    return crc
+    async def run(self, coro) -> object:
+        self.now, self._timers = 0, []
+        task = asyncio.ensure_future(coro)
+        while not task.done():
+            for _ in range(20):
+                await asyncio.sleep(0)               # 让所有就绪的协程跑到下一个 sleep
+            if self._timers and not task.done():
+                self.now, _, fut = heapq.heappop(self._timers)   # 时间直接跳到最早的定时器
+                if not fut.done():                       # 被取消的协程，它的定时器直接丢掉
+                    fut.set_result(None)
+        return task.result()
 ```
 
-#### 第 5 段 · 原文件第 30～36 行
+#### 第 5 段 · 原文件第 31～33 行
 
 ```python
-def key_slot(key: str) -> int:
-    start = key.find("{")  # hash tag：只用 {} 里的内容算槽位
-    if start != -1:
-        end = key.find("}", start + 1)
-        if end > start + 1:
-            key = key[start + 1:end]
-    return crc16(key.encode()) % 16384
+clock = VirtualClock()
+LATENCY = {"get_weather": 400, "get_calendar": 300, "search_kb": 600}
+calls: list[str] = []
 ```
 
-#### 第 6 段 · 原文件第 38～44 行
+#### 第 6 段 · 原文件第 36～39 行
 
 ```python
-# 1. AOF：每条写命令追加到文件末尾，重启时重放
-aof = [["SET", "quota:t1", "1000"]]
-aof += [["INCRBY", "quota:t1", "-10"] for _ in range(30)]  # 30 次扣减 token 配额
-aof += [["SET", "tmp", "1"], ["DEL", "tmp"]]
-print("AOF 命令数:", len(aof), "重放结果:", replay(aof))
-small = rewrite(replay(aof))
-print("重写后命令数:", len(small), "内容:", small)
+async def tool(name: str) -> str:
+    calls.append(name)
+    await clock.sleep(LATENCY[name])
+    return f"{name}:ok"
 ```
 
-#### 第 7 段 · 原文件第 46～53 行
+#### 第 7 段 · 原文件第 42～43 行
 
 ```python
-# 2. RDB：每隔一段时间拍一次全量快照，宕机丢掉"最后一次快照之后"的写
-db: dict[str, int] = {}
-snapshot: dict[str, int] = {}
-for i in range(1, 8):
-    apply(db, ["INCRBY", "runs", "1"])
-    if i % 3 == 0:  # 假设每 3 次写触发一次 bgsave
-        snapshot = dict(db)
-print("宕机前 runs =", db["runs"], "RDB 恢复后 runs =", snapshot["runs"], "丢失", db["runs"] - snapshot["runs"], "次写入")
+async def serial(names: list[str]) -> list[str]:
+    return [await tool(n) for n in names]
 ```
 
-#### 第 8 段 · 原文件第 55～61 行
+#### 第 8 段 · 原文件第 46～47 行
 
 ```python
-# 3. Cluster：16384 个槽位，key 先算槽位再找节点
-nodes = [(0, 5460, "node-A"), (5461, 10922, "node-B"), (10923, 16383, "node-C")]
-print("CRC16('123456789') =", hex(crc16(b"123456789")))
-for key in ["run:1001", "run:1002", "{tenant:7}:quota", "{tenant:7}:runs"]:
-    slot = key_slot(key)
-    node = next(n for lo, hi, n in nodes if lo <= slot <= hi)
-    print(f"{key:<18} slot={slot:<5} -> {node}")
+async def parallel(names: list[str], limit: int) -> list[str]:
+    sem = asyncio.Semaphore(limit)                   # 并发上限：别把下游打爆，也受模型 API 限流约束
+```
+
+#### 第 9 段 · 原文件第 49～52 行
+
+```python
+    async def one(n: str) -> str:
+        async with sem:
+            return await tool(n)
+    return list(await asyncio.gather(*(one(n) for n in names)))   # 结果顺序和传入顺序一致
+```
+
+#### 第 10 段 · 原文件第 55～63 行
+
+```python
+async def agent_turn(speculate: str | None, model_wants: str) -> str:
+    # 模型规划要 800ms；推测执行：规划的同时先跑"大概率会用到"的只读工具
+    pre = asyncio.ensure_future(tool(speculate)) if speculate else None
+    await clock.sleep(800)                          # 假模型思考中，最后决定调用 model_wants
+    if pre and speculate == model_wants:
+        return await pre                              # 猜对了：结果可能已经好了
+    if pre:
+        pre.cancel()                                  # 猜错了：取消，浪费的调用要记账
+    return await tool(model_wants)
+```
+
+#### 第 11 段 · 原文件第 66～75 行
+
+```python
+async def main() -> None:
+    names = list(LATENCY)
+    for label, make in [("串行", lambda: serial(names)), ("并行 limit=3", lambda: parallel(names, 3)),
+                        ("并行 limit=2", lambda: parallel(names, 2))]:
+        result = await clock.run(make())
+        print(f"{label:<12} 耗时 {clock.now:>4}ms  结果 {result}")
+    for label, guess in [("不推测", None), ("推测对了", "search_kb"), ("推测错了", "get_weather")]:
+        calls.clear()
+        await clock.run(agent_turn(guess, "search_kb"))
+        print(f"{label:<8} 耗时 {clock.now:>4}ms  实际发起的调用 {calls}")
+```
+
+#### 第 12 段 · 原文件第 78 行
+
+```python
+asyncio.run(main())
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-AOF 命令数: 33 重放结果: {'quota:t1': 700}
-重写后命令数: 1 内容: [['SET', 'quota:t1', '700']]
-宕机前 runs = 7 RDB 恢复后 runs = 6 丢失 1 次写入
-CRC16('123456789') = 0x31c3
-run:1001           slot=11144 -> node-C
-run:1002           slot=7147  -> node-B
-{tenant:7}:quota   slot=2624  -> node-A
-{tenant:7}:runs    slot=2624  -> node-A
+串行           耗时 1300ms  结果 ['get_weather:ok', 'get_calendar:ok', 'search_kb:ok']
+并行 limit=3   耗时  600ms  结果 ['get_weather:ok', 'get_calendar:ok', 'search_kb:ok']
+并行 limit=2   耗时  900ms  结果 ['get_weather:ok', 'get_calendar:ok', 'search_kb:ok']
+不推测      耗时 1400ms  实际发起的调用 ['search_kb']
+推测对了     耗时  800ms  实际发起的调用 ['search_kb']
+推测错了     耗时 1400ms  实际发起的调用 ['get_weather', 'search_kb']
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# AOF 重写之后剩几条命令？
-```
+# 三个工具 400 / 300 / 600ms，并发上限 limit=2，今天代码输出的耗时是？
 
-- A. 33
-- B. 31
-- C. 1
+- A. 600ms
+- B. 900ms
+- C. 1300ms
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。重写按当前内存状态生成，只有 quota:t1=700 一个 key，tmp 已经被删掉，所以只剩 1 条 SET。
+**正确答案：B**。先跑 400 和 300；300ms 时 calendar 让出名额，search_kb 才开始，300 + 600 = 900ms。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# {tenant:7}:quota 和 {tenant:7}:runs 的槽位关系？
+```python
+results = await asyncio.gather(tool("a"), tool("b"), tool("c"))
+# results 的顺序由什么决定？
+```
 
-- A. 不同槽，可能在不同节点
-- B. 同一个槽 2624，都在 node-A
-- C. 取决于写入顺序
+- A. 谁先完成谁在前
+- B. 和传入参数的顺序一致
+- C. 随机
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。hash tag 只用 {} 里的 tenant:7 计算 CRC16，所以两个 key 一定同槽，可以一起用 MGET 或 Lua。
+**正确答案：B**。gather 按传入顺序返回结果，和完成先后无关，所以可以直接和 tool_calls zip 回填。
 
 </details>
 
 ### 3. 先作答
 
-appendfsync everysec 下 Redis 进程崩溃，最多大约丢多少数据？
+下面哪个工具适合做推测执行？
 
-- A. 不丢
-- B. 约 1 秒的写入
-- C. 最后一次 RDB 之后的全部写入
+- A. create_refund（发起退款）
+- B. send_email（发邮件）
+- C. search_kb（检索知识库）
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。每秒 fsync 一次，最坏丢掉还在缓冲区里约 1 秒的写。
+**正确答案：C**。推测执行只能用于只读、便宜的工具，猜错了取消也没有副作用。
 
 </details>
 
 ### 4. 先作答
 
-Redis Cluster 里执行 MGET user:1 user:2 报 CROSSSLOT，原因是？
+# 今天代码里"推测错了"和"不推测"比较，结果是？
 
-- A. 两个 key 不存在
-- B. 两个 key 落在不同槽位
-- C. 集群没开 AOF
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。多 key 命令要求同槽，用 {user}:1 这类 hash tag 或改成逐个 GET。
-
-</details>
-
-### 5. 先作答
-
-YokeAgent 的任务队列放在 Redis 里，maxmemory-policy 应该选？
-
-- A. allkeys-lru
-- B. noeviction
-- C. volatile-random
+- A. 更慢，耗时 2000ms
+- B. 一样 1400ms，但多发了一次 get_weather
+- C. 更快，耗时 800ms
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。队列数据不能被悄悄淘汰，内存满了宁可写入报错、触发告警；缓存实例才用 LRU。
+**正确答案：B**。猜错时取消预跑任务再调正确工具，耗时不变，代价是多一次调用。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. RDB 和 AOF 怎么选？</summary>
+<details><summary>1. 并行工具调用怎么实现？</summary>
 
-RDB 定期全量快照，恢复快但丢最后一段；AOF 追加写命令，everysec 最多丢约 1 秒，靠重写瘦身；生产一般都开，Redis 7 的 AOF 基础文件用 RDB 格式。
-
-</details>
-
-<details><summary>2. Redis Cluster 怎么分片？</summary>
-
-CRC16(key) mod 16384 得到槽位，每个主节点负责一段槽；连错节点返回 MOVED；多 key 操作要同槽，用 hash tag。
+模型一次返回多个 tool_calls，用 asyncio.gather 并行、Semaphore 限并发、按顺序用 tool_call_id 回填；失败转成错误结果；有依赖和写操作串行。
 
 </details>
 
-<details><summary>3. Redis 主从切换会丢数据吗？</summary>
+<details><summary>2. 推测执行的前提和代价？</summary>
 
-会，复制是异步的，主库确认后还没同步就挂会丢；WAIT 只能降低风险，关键数据以数据库为准，锁要配 fencing token。
+只对只读、便宜、参数可提前确定的工具做，在模型规划时预跑；猜对省时间，猜错取消，代价是多一次调用，要监控命中率。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 给 AOF 部分加一个"AOF 文件最后一条命令只写了一半"的情况（比如 `["INCRBY", "quota:t1"]` 缺参数），让 `replay()` 跳过并打印警告（对应 Redis 的 `aof-load-truncated yes`）；② 算出 `{run:1001}:steps`、`{run:1001}:events` 的槽位，验证同槽；③ 写一张表：YokeAgent 里 Redis 的 4 种用途（缓存、限流、锁、队列）分别用什么持久化和淘汰策略、丢了会怎样。交付：代码、输出和这张表。
+在今天代码上加两个功能：① 让 `get_calendar` 抛出异常，改用 `gather(..., return_exceptions=True)`，把异常转成 `"get_calendar:error"` 回填，确认另外两个结果仍然正常；② 给 `agent_turn` 加一个计数器，跑 10 轮（其中 7 轮模型要 search_kb、3 轮要 get_weather，推测固定猜 search_kb），打印总耗时和浪费的调用次数，和"不推测"对比。交付：代码 + 输出 + 一句话结论。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Redis 的 RDB、AOF、AOF 重写、主从、Sentinel 和 Cluster（粘贴我的代码和笔记）。请你扮演面试官，从"Redis 挂了数据会丢吗"开始连环追问：RDB 和 AOF 的原理和取舍、fork 和写时复制的影响、Cluster 槽位和 hash tag、主从切换丢数据和分布式锁的安全性。一次只问一个问题，我答完先点评再追问，不要直接给答案。
+我今天实现了并行工具调用（gather + Semaphore + 按 tool_call_id 回填）和只读工具的推测执行（代码粘贴在下面）。请你扮演 Agent Runtime 方向的面试官，问我：哪些工具不能并行、一个工具失败其他结果怎么处理、并发上限怎么定、推测执行在什么情况下应该关掉、它和推测解码有什么区别。一次一个问题，我答完后点评，只给提示，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 268 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

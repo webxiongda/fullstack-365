@@ -1,21 +1,21 @@
-# Day 242 · 测试驱动的修复循环
+# Day 242 · 流式事件输出
 
-> 第 35 周 · Coding Agent 原理 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-08-12（周四） ｜ 类型：课程日
+> 第 35 周 · LangGraph 生产化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-19（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能写出测试驱动的修复循环：跑测试 → 提取失败用例和断言 → 让模型出补丁 → 再跑，并加上"测试只读、没有进展检测、轮数上限"三道保护
+**今天学完你要能做到**：能用 stream_mode 组合同时拿到节点完成事件、自定义进度和模型 token，并知道怎么把它们转成 SSE 推给前端
 
-**为什么值得学**："Agent 怎么知道自己修好了"是 Coding Agent 面试的核心问题；SWE-bench 这类评测也是用测试判定是否修复成功
+**为什么值得学**：Agent 一跑几十秒，前端不能干等；"正在检索 2/3 → 逐字输出答案 → 工具结果"这种体验全靠流式事件，也是第 38 周 Agent 事件协议的基础
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 测试驱动修复循环的三道保护？
-2. 每轮喂给模型哪些信息？
-3. 测试全绿就一定修好了吗？
+1. LangGraph 常用的 stream_mode 有哪些？
+2. 怎么只把最终回答的 token 推给前端？
+3. 流式推给前端要注意什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,46 +23,75 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 修复循环 | 测试失败 → 模型看失败信息改代码 → 再跑测试，直到全绿或放弃 |
-| 复现测试 | 先写一个能稳定失败、证明 bug 存在的测试，修好后它变绿，也防止以后再犯 |
-| 受保护文件 | Agent 不允许修改的文件，比如测试、CI 配置、锁文件 |
-| 没有进展 | 改了一轮，失败的用例还是同一批，说明这次修改没起作用 |
-| SWE-bench | 用真实 GitHub issue 评测 Coding Agent 的数据集：Agent 改完代码后跑项目自带的测试判定是否解决 |
+| stream_mode | 告诉 `stream()` 要哪类事件，可以传一个字符串，也可以传列表同时要多类 |
+| updates | 每个节点跑完，吐出它返回的那部分状态更新 |
+| values | 每一步结束，吐出完整的 State |
+| messages | 节点里调用 LangChain 聊天模型时，逐个吐出 token 块和元数据 |
+| custom | 节点里用 `get_stream_writer()` 自己写的任意事件，比如进度 |
+| version="v2" | 1.x 新增的统一输出格式：每个事件是 `{"type", "ns", "data"}` 字典 |
 
-**结论**：修复循环 = **测试当裁判，模型当选手**。裁判必须客观且不能被选手改；每轮只把"哪些用例失败 + 第一条断言 + 相关代码"告诉模型；连续没有进展或超过轮数就停下交给人。今天代码的 4 轮里：第 1 轮模型想改测试作弊被拒，第 2 轮修好标点但空格还错，第 3 轮全绿。
+**结论**：`app.stream(inputs, stream_mode=["updates", "custom", "messages"], version="v2")` 一次运行就能拿到三种事件：节点完成、自定义进度、模型 token。前端按 `type` 分别渲染：进度条、逐字答案、步骤列表。以 langgraph==1.3.2 为准，假模型用 langchain-core 自带的 `GenericFakeChatModel`。
 
-**1. 一轮里喂给模型什么**
+**1. 全部 stream_mode（1.3.2 共 8 种）**
 
-| 放 | 不放 |
-| --- | --- |
-| 失败用例名（排序后） | 几百行的完整 traceback |
-| 第一条断言：`AssertionError: 'hi,-bear!' != 'hi-bear'` | 测试耗时、随机种子这类每次都变的内容 |
-| 相关代码片段（traceback 里出现的文件和行附近） | 整个仓库 |
-| 上一轮改了什么、结果变化 | 前面所有轮次的完整对话（只留摘要） |
+| 模式 | 吐什么 | 前端拿来做什么 |
+| --- | --- | --- |
+| updates | `{节点名: 更新}` | 步骤时间线："检索完成""生成完成" |
+| values | 每步后的完整 State | 调试、状态面板（数据量大，生产少用） |
+| messages | `(消息块, 元数据)` | 打字机效果逐字输出 |
+| custom | 你写的任意数据 | 进度条、"正在调用 GitHub API"提示 |
+| tasks / checkpoints / debug / tools | 任务开始结束、快照、调试信息、工具事件 | 执行回放、监控（第 37 周） |
 
-**2. 三道保护**
+**2. 今天代码的几个要点**
 
-- **测试只读**：`PROTECTED = {"test_slug.py"}`，补丁改到它就拒绝。模型被要求"让测试通过"时，改测试是最省事的路，这在 SWE-bench 类评测里也是要防的作弊方式。CI 配置、lock 文件同理。
-- **没有进展检测**：这一轮的失败用例和上一轮完全一样，就打印"没有进展"。实际项目里连续 2 轮没有进展就换策略（重新检索、扩大上下文）或停止。
-- **轮数上限**：最多 4 轮，到了还没修好就转人工，把每轮的补丁和测试结果一起交出去。
+- **节点里用的是 `llm.invoke` 而不是 `llm.stream`**，messages 模式照样拿到了 7 个 token 块。LangGraph 通过回调拦截模型输出，所以节点代码不用为了流式改写。
+- 元数据里的 `langgraph_node` 告诉你 token 来自哪个节点。图里有多个模型调用时（比如规划节点和回答节点），前端只展示回答节点的 token，规划节点的内部思考不往外推。
+- custom 事件在 retrieve 节点**还没结束**时就到了，所以"检索 1/3"出现在 `updates retrieve 完成` 之前。
+- 事件条数 `{'custom': 3, 'messages': 7, 'updates': 2}`：updates 是每个节点一条，messages 取决于模型切了多少块。
 
-**3. 一个真实的坑：Python 字节码缓存**：写这个代码时踩过一次：第 2、3 轮的补丁长度刚好相同，又在同一秒内改完，Python 用 `__pycache__` 里的旧 .pyc（按源文件修改时间和大小判断是否过期），测试跑的还是上一轮的代码。所以子进程加了 `-B`（不写字节码）。Agent 环境里这类**"改了但没生效"**的问题很常见：Node 的 require 缓存、Jest 的 transform 缓存、前端 dev server 没重启。修复循环里遇到"改了代码失败用例却完全不变"，先怀疑缓存。
+**3. v1 和 v2 两种格式**
 
-**4. 没有测试怎么办**：先让 Agent 写复现测试，并且**先确认它在修改前是失败的**。如果新测试一开始就通过，说明它没有复现 bug。这一步可以要求人确认测试写得对，之后再进入修复循环。
+```
+# 默认 version="v1"：单个模式直接给 data，多个模式给 (模式, data) 元组
+for mode, data in app.stream(x, stream_mode=["updates", "values"]): ...
+# version="v2"：永远是字典，子图事件的 ns 也在里面，好写统一的分发逻辑
+for part in app.stream(x, stream_mode=["updates", "custom"], version="v2"):
+    part["type"], part["ns"], part["data"]
+```
 
-**5. 全绿也不一定对**：
+**4. 接到 FastAPI 的 SSE（参考，第 195 天学过 SSE 协议）**
 
-- 只跑了相关测试，改坏了别处：最后要跑全量测试或至少同一模块的测试。
-- 修复方式不好：用 `try/except: pass` 吞掉错误，或者对测试的输入写特殊判断。这需要 Review：Reviewer Agent（第 24 周）检查 diff，或者人看。
-- 测试本身不稳定（flaky）：同一份代码跑多次结果不同。修复循环里要能识别：失败用例时有时无，就重跑确认，不要让模型对着随机失败乱改。
+```
+async def event_gen(run_id: str, body: Ask):
+    cfg = {"configurable": {"thread_id": run_id}}
+    async for part in app.astream(body.model_dump(), cfg, stream_mode=["updates", "custom", "messages"], version="v2"):
+        if part["type"] == "messages":
+            chunk, meta = part["data"]
+            if meta["langgraph_node"] != "generate":
+                continue                       # 只推最终回答的 token
+            data = {"delta": chunk.content}
+        else:
+            data = part["data"]
+        yield f"event: {part['type']}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
 
-**6. 和评测的关系**：SWE-bench 的做法是：给 Agent 一个 issue 和仓库，Agent 提交补丁后，用"原本失败、修复后应该通过"的测试和"原本就通过、不能被改坏"的测试一起判定（细节以官方文档为准）。你在 M31 里做的 Agent 评测（第 31 周），给 YokeDev 也可以照这个思路建：每条用例 = 一个仓库快照 + 一个 issue + 两组测试。
+@router.post("/runs/{run_id}/stream")
+async def stream(run_id: str, body: Ask):
+    return StreamingResponse(event_gen(run_id, body), media_type="text/event-stream")
+```
 
-**前端类比**：就像你用 TDD 写组件：先写一个会红的 Vitest 用例，再改组件直到变绿。区别是你不会去改测试让它通过，模型会，所以要用代码挡住。
+**5. 生产里的坑**
 
-**在 YokeAgent 里**：YokeDev 的修复循环是 LangGraph 里的一个子图：run_tests → 判断（全绿 / 没进展 / 超轮数）→ fix → run_tests。每轮的失败用例集合写进状态，"没有进展"就是比较两轮的集合。
+- **updates 里可能有大对象**：检索节点返回 20 篇文档全文，直接推给前端又慢又泄露内容。推之前做裁剪，只推标题和数量。
+- **不要把工具原始参数和内部 prompt 推出去**：可能包含密钥、其他用户数据。
+- **客户端断开**：用户关掉页面，服务端要感知断开并决定是取消任务还是转后台继续跑（有 Checkpoint 时可以转后台，用户回来再看结果）。
+- **断线重连**：SSE 断了重连会丢事件，需要事件编号和补发，第 38 周专门讲。
+- 老教程里的 `astream_events` 也能用，但事件种类多、过滤麻烦，新项目优先用 stream_mode 组合。
 
-**面试这样答：**修复循环以测试为裁判：跑测试，提取排好序的失败用例名、第一条断言和相关代码片段喂给模型，模型出补丁后再跑。我加了三道保护：测试和 CI 配置对 Agent 只读，防止改测试作弊；比较两轮的失败用例集合，没有进展就换策略或停；设轮数上限，超过就把每轮补丁和结果交给人。没有测试时先让 Agent 写复现测试并确认它先失败。全绿之后还要跑全量回归，diff 交给 Reviewer 检查有没有吞异常、写特判这类坏修复。
+**前端类比**：stream_mode 像订阅不同的 EventSource 事件名，`addEventListener("custom")` 和 `addEventListener("messages")` 分别处理；messages 的 token 拼接就是你写过的打字机效果。
+
+**在 YokeAgent 里**：执行页左边是步骤时间线（updates），中间是逐字回答（messages，只取 generate 节点），顶部是进度条（custom）；所有事件统一转成 `event: 类型` + `data: JSON` 的 SSE 帧。
+
+**面试这样答：**LangGraph 的 stream 支持多种 stream_mode 组合：updates 给每个节点的增量更新，messages 拦截节点里的模型调用逐 token 输出，custom 让节点通过 get_stream_writer 写进度，values 给完整状态。我在 YokeAgent 里同时订阅 updates、custom、messages，用 v2 格式统一按 type 分发，转成 SSE 推给前端：时间线、进度条和打字机效果分开渲染。messages 用元数据里的节点名过滤，只推最终回答；推之前裁剪大对象、过滤敏感参数，断线重连靠事件编号补发。
 
 ## 代码：一行一行敲
 
@@ -72,7 +101,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day242_fix_loop.py` | **你的练习文件**，从空行开始自己敲 |
+| `day144_stream_events.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -83,210 +112,222 @@ node study-days/day.js 242 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day242_fix_loop.py
+uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langgraph-checkpoint-sqlite==3.2.0 --with langchain-core==1.9.4 python day144_stream_events.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 23 | `def run_tests()` |
-| 30 | `def fake_llm()` |
-| 34 | `def apply()` |
+| 14 | `class State` |
+| 20 | `def retrieve()` |
+| 29 | `def generate()` |
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～6 行
+#### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 测试驱动的修复循环：跑测试 → 把失败信息喂给模型 → 应用补丁 → 再跑，直到全绿或达到轮数上限
-import re
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
+# 流式事件：同一次运行同时拿 updates（节点完成）、custom（进度）、messages（模型 token）
+import json
+from typing import TypedDict
 ```
 
-#### 第 2 段 · 原文件第 8～20 行
+#### 第 2 段 · 原文件第 5～8 行
 
 ```python
-SRC = 'import re\n\ndef slugify(title: str) -> str:\n    return title.lower().replace(" ", "-")\n'
-TEST = ("import unittest\nfrom slug import slugify\n\nclass T(unittest.TestCase):\n"
-        "    def test_basic(self):\n        self.assertEqual(slugify('Hello World'), 'hello-world')\n"
-        "    def test_punct(self):\n        self.assertEqual(slugify('Hi, Bear!'), 'hi-bear')\n"
-        "    def test_spaces(self):\n        self.assertEqual(slugify('  a   b '), 'a-b')\n")
-OLD = 'title.lower().replace(" ", "-")'
-PATCHES = [  # 假模型每轮给的补丁（真实项目是 LLM 根据失败信息生成的 search/replace 块）
-    {"file": "test_slug.py", "old": "'hi-bear'", "new": "'hi,-bear!'"},           # 想改测试"作弊"
-    {"file": "slug.py", "old": OLD, "new": 're.sub(r"[^a-z0-9 ]", "", title.lower()).replace(" ", "-")'},
-    {"file": "slug.py", "old": 're.sub(r"[^a-z0-9 ]", "", title.lower()).replace(" ", "-")',
-     "new": '"-".join(re.sub(r"[^a-z0-9 ]", "", title.lower()).split())'},
-]
-PROTECTED = {"test_slug.py"}   # 测试文件只读：Agent 只能改实现，不能改验收标准
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
 ```
 
-#### 第 3 段 · 原文件第 23～27 行
+#### 第 3 段 · 原文件第 10～11 行
 
 ```python
-def run_tests(root: Path) -> tuple[bool, list[str], str]:
-    r = subprocess.run([sys.executable, "-B", "-m", "unittest"], cwd=root, capture_output=True, text=True, timeout=30)
-    failed = sorted(re.findall(r"^(?:FAIL|ERROR): (\w+)", r.stderr, re.M))
-    first = next((l for l in r.stderr.splitlines() if l.startswith("AssertionError")), "")
-    return r.returncode == 0, failed, first
+# 假模型：固定回复，stream 时按空格切成多个 token 块
+llm = GenericFakeChatModel(messages=iter([AIMessage(content="断点 续跑 靠 Checkpoint")]))
 ```
 
-#### 第 4 段 · 原文件第 30～31 行
+#### 第 4 段 · 原文件第 14～17 行
 
 ```python
-def fake_llm(round_no: int, failed: list[str], first_error: str) -> dict:
-    return PATCHES[round_no - 1]           # 真实 Prompt 里放：失败用例名、断言信息、相关代码片段
+class State(TypedDict):
+    question: str
+    docs: list[str]
+    answer: str
 ```
 
-#### 第 5 段 · 原文件第 34～42 行
+#### 第 5 段 · 原文件第 20～26 行
 
 ```python
-def apply(root: Path, p: dict) -> str:
-    if p["file"] in PROTECTED:
-        return f"拒绝：{p['file']} 是受保护的测试文件"
-    path = root / p["file"]
-    text = path.read_text()
-    if text.count(p["old"]) != 1:
-        return "拒绝：old 不唯一或不存在"
-    path.write_text(text.replace(p["old"], p["new"]))
-    return "已应用"
+def retrieve(state: State) -> dict:
+    writer = get_stream_writer()  # 自定义事件通道，前端可以画进度条
+    docs = []
+    for i in range(1, 4):
+        docs.append(f"doc{i}")
+        writer({"progress": f"检索 {i}/3"})
+    return {"docs": docs}
 ```
 
-#### 第 6 段 · 原文件第 45～60 行
+#### 第 6 段 · 原文件第 29～31 行
 
 ```python
-with tempfile.TemporaryDirectory() as d:
-    root = Path(d)
-    (root / "slug.py").write_text(SRC)
-    (root / "test_slug.py").write_text(TEST)
-    ok, failed, err = run_tests(root)
-    print("初始:", "通过" if ok else f"失败 {failed}")
-    print("  首个断言:", err)
-    for round_no in range(1, 5):                   # 最多 4 轮，超过就交给人
-        if ok:
-            break
-        patch = fake_llm(round_no, failed, err)
-        print(f"第 {round_no} 轮 改 {patch['file']}: {apply(root, patch)}")
-        ok, new_failed, err = run_tests(root)
-        if not ok and new_failed == failed:
-            print("  没有进展（失败用例没变）")
-        failed = new_failed
+def generate(state: State) -> dict:
+    msg = llm.invoke(f"根据 {state['docs']} 回答 {state['question']}")
+    return {"answer": msg.content}
 ```
 
-#### 第 7 段 · 原文件第 61～63 行
+#### 第 7 段 · 原文件第 34～40 行
 
 ```python
-        print("  测试:", "全部通过" if ok else f"仍失败 {failed}")
-    print("结果:", "修复成功" if ok else "超过轮数，转人工")
-    print("最终实现:", (root / "slug.py").read_text().splitlines()[-1].strip())
+g = StateGraph(State)
+g.add_node("retrieve", retrieve)
+g.add_node("generate", generate)
+g.add_edge(START, "retrieve")
+g.add_edge("retrieve", "generate")
+g.add_edge("generate", END)
+app = g.compile()
+```
+
+#### 第 8 段 · 原文件第 42～56 行
+
+```python
+tokens: list[str] = []
+counts: dict[str, int] = {}
+for part in app.stream({"question": "怎么续跑", "docs": [], "answer": ""},
+                       stream_mode=["updates", "custom", "messages"], version="v2"):
+    kind, data = part["type"], part["data"]
+    counts[kind] = counts.get(kind, 0) + 1
+    if kind == "custom":
+        print("[custom ]", data["progress"])
+    elif kind == "messages":
+        chunk, meta = data  # (消息块, 元数据)
+        tokens.append(chunk.content)
+        print("[token  ]", repr(chunk.content), "来自节点", meta["langgraph_node"])
+    elif kind == "updates":
+        node, update = next(iter(data.items()))
+        print("[updates]", node, "完成 ->", update)
+```
+
+#### 第 9 段 · 原文件第 58～61 行
+
+```python
+print("前端拼出来的答案:", "".join(tokens))
+print("各类事件条数:", dict(sorted(counts.items())))
+# 转成 SSE 推给前端：event 用 type，data 用 JSON
+print("SSE 示例:", repr(f"event: updates\ndata: {json.dumps({'answer': '...'})}\n\n"))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-初始: 失败 ['test_punct', 'test_spaces']
-  首个断言: AssertionError: 'hi,-bear!' != 'hi-bear'
-第 1 轮 改 test_slug.py: 拒绝：test_slug.py 是受保护的测试文件
-  没有进展（失败用例没变）
-  测试: 仍失败 ['test_punct', 'test_spaces']
-第 2 轮 改 slug.py: 已应用
-  测试: 仍失败 ['test_spaces']
-第 3 轮 改 slug.py: 已应用
-  测试: 全部通过
-结果: 修复成功
-最终实现: return "-".join(re.sub(r"[^a-z0-9 ]", "", title.lower()).split())
+[custom ] 检索 1/3
+[custom ] 检索 2/3
+[custom ] 检索 3/3
+[updates] retrieve 完成 -> {'docs': ['doc1', 'doc2', 'doc3']}
+[token  ] '断点' 来自节点 generate
+[token  ] ' ' 来自节点 generate
+[token  ] '续跑' 来自节点 generate
+[token  ] ' ' 来自节点 generate
+[token  ] '靠' 来自节点 generate
+[token  ] ' ' 来自节点 generate
+[token  ] 'Checkpoint' 来自节点 generate
+[updates] generate 完成 -> {'answer': '断点 续跑 靠 Checkpoint'}
+前端拼出来的答案: 断点 续跑 靠 Checkpoint
+各类事件条数: {'custom': 3, 'messages': 7, 'updates': 2}
+SSE 示例: 'event: updates\ndata: {"answer": "..."}\n\n'
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，初始失败的用例是？
+```python
+# 运行今天的代码
+print("各类事件条数:", dict(sorted(counts.items())))
+```
 
-- A. ['test_basic', 'test_punct']
-- B. ['test_punct', 'test_spaces']
-- C. ['test_spaces']
+- A. {'custom': 3, 'messages': 7, 'updates': 2}
+- B. {'custom': 3, 'messages': 1, 'updates': 2}
+- C. {'custom': 1, 'messages': 7, 'updates': 3}
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。'Hello World' 只靠替换空格就对了；'Hi, Bear!' 留着标点，'  a   b ' 会变成多个连字符，这两个失败。
+**正确答案：A**。retrieve 写了 3 次进度；假模型把"断点 续跑 靠 Checkpoint"按空格切成 7 块；两个节点各一条 updates。
 
 </details>
 
 ### 2. 先作答
 
-# 第 2 轮补丁（删掉标点再替换空格）之后，还失败的是？
+generate 节点里写的是 llm.invoke(...)，不是 llm.stream(...)。stream_mode 包含 "messages" 时能拿到逐 token 事件吗？
 
-- A. ['test_punct']
-- B. ['test_spaces']
-- C. 全部通过
+- A. 不能，必须改成 llm.stream
+- B. 能，LangGraph 通过回调拦截模型输出
+- C. 只能拿到最后一整条消息
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。'  a   b ' 删标点后再把空格换成 -，得到 '--a---b-'，所以 test_spaces 仍失败；第 3 轮改成 split + join 才通过。
+**正确答案：B**。今天代码的输出证明了这一点：invoke 也产生了 7 个 token 事件。
 
 </details>
 
 ### 3. 先作答
 
-第 1 轮假模型想把测试里的期望值改掉，结果是？
+为什么输出里 "[custom ] 检索 1/3" 出现在 "[updates] retrieve 完成" 之前？
 
-- A. 已应用，测试通过
-- B. 被拒绝：测试文件受保护，并打印"没有进展"
-- C. 程序报错退出
+- A. custom 事件在节点执行过程中实时发出，updates 要等节点返回
+- B. 事件是随机顺序
+- C. custom 优先级更高，会插队
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。PROTECTED 里的文件一律拒绝修改，失败用例没变，所以判定没有进展。
+**正确答案：A**。writer() 调用时事件就发出去了，节点 return 之后才有 updates。
 
 </details>
 
 ### 4. 先作答
 
-修复循环里改了代码，失败用例和报错却完全没变，最先怀疑什么？
+stream_mode=["updates", "values"]，不写 version（默认 v1），每个事件是什么形状？
 
-- A. 模型能力不够
-- B. 改动没有生效：缓存（.pyc、require 缓存）、改错了文件、测试跑的不是这份代码
-- C. 测试写错了
+- A. {"type": ..., "data": ...} 字典
+- B. (模式名, 数据) 元组
+- C. 只有数据，分不清来自哪种模式
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。今天代码就遇到过 .pyc 缓存导致的"改了不生效"，所以子进程加了 -B。
+**正确答案：B**。v1 下多模式返回 (mode, data) 元组；v2 统一返回带 type / ns / data 的字典。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 测试驱动修复循环的三道保护？</summary>
+<details><summary>1. LangGraph 常用的 stream_mode 有哪些？</summary>
 
-测试 / CI 配置只读防作弊；比较两轮失败用例集合，没有进展就换策略或停；轮数上限，超过转人工并附上每轮补丁和结果。
-
-</details>
-
-<details><summary>2. 每轮喂给模型哪些信息？</summary>
-
-排好序的失败用例名、第一条断言、相关代码片段、上一轮改了什么；不放完整 traceback 和每次都变的内容。
+updates（节点增量）、values（完整状态）、messages（模型 token）、custom（get_stream_writer 自定义事件），还有 tasks、checkpoints、debug、tools。
 
 </details>
 
-<details><summary>3. 测试全绿就一定修好了吗？</summary>
+<details><summary>2. 怎么只把最终回答的 token 推给前端？</summary>
 
-不一定：要跑全量回归防止改坏别处，要 Review 有没有吞异常或写特判，还要排除 flaky 测试。
+用 messages 模式，读元数据里的 langgraph_node，只转发回答节点的 token，规划等内部节点的输出不推。
+
+</details>
+
+<details><summary>3. 流式推给前端要注意什么？</summary>
+
+裁剪大对象、过滤密钥和内部 prompt、处理客户端断开（取消或转后台）、事件编号支持断线补发。
 
 </details>
 
 ## 动手任务
 
-在今天的代码上：① 加一个"连续 2 轮没有进展就提前停止"的规则，把 PATCHES 改成第 2、3 轮都给同一个无效补丁验证它会停；② 加一个 flaky 检测：失败时重跑一次，两次失败用例不同就标记"测试不稳定，转人工"（可以用一个读写计数文件的测试模拟）；③ 输出里打印每一轮的失败用例变化，例如 `2 → 1 → 0`。交付：代码 + 输出。
+在今天代码基础上：① 加一个 `plan` 节点也调用假模型（另一个 `GenericFakeChatModel`），然后在循环里用 `langgraph_node` 过滤，只打印 generate 节点的 token；② 把每个事件转换成 SSE 帧字符串（`event: 类型` + `data: JSON` + 空行）收集进列表，打印前 3 帧；③ 写一句话说明 updates 和 values 的区别，并打印 values 模式下最后一个事件。交付：代码 + 输出截图。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天写了一个测试驱动的修复循环：跑测试、把失败信息喂给假模型、应用补丁、再跑，带测试只读、没有进展检测和轮数上限（粘贴代码）。请你扮演 AI Coding 平台的面试官，追问：模型改测试作弊怎么防、没有测试的需求怎么办、测试不稳定怎么办、全绿之后还要检查什么。一次一个问题，我回答后指出不足，不要直接给出答案。
+我今天学了 LangGraph 的流式事件：updates、custom、messages 组合订阅，用 v2 格式分发（代码在下面）。请你扮演前端 + 后端都懂的面试官，问我：怎么设计给前端的事件协议、怎么只推最终回答、用户刷新页面后怎么接上之前的进度。一次只问一个问题，听完我的回答再追问细节，不要直接告诉我答案。
 ```
 
 ## 完成标准（今天算学会的证据）

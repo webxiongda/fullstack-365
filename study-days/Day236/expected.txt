@@ -1,12 +1,10 @@
-第 1 步 用 large 输入 2000 token  累计 12.80 分
-第 2 步 用 large 输入 3500 token  累计 31.60 分
-第 3 步 用 large 输入 5000 token  累计 56.40 分
-第 4 步 用 small 输入 6500 token  累计 58.71 分
-预算不足：已花 58.71 分 / 上限 60.0 分，停止并通知负责人
-t=    0ms 调用失败  状态 closed -> closed
-t= 4000ms 调用失败  状态 closed -> closed
-t= 8000ms 调用失败  状态 closed -> open
-t=12000ms 熔断中，直接走 fallback 模型，不打上游
-t=16000ms 熔断中，直接走 fallback 模型，不打上游
-t=20000ms 调用成功  状态 half_open -> closed
-t=24000ms 调用成功  状态 closed -> closed
+== 部署 v1.4.2 ==
+第 1 次: 503 starting
+第 2 次: 503 starting
+第 3 次: 200 {'status': 'ok', 'db': True, 'redis': True, 'version': 'v1.4.2'}
+结果: 部署成功
+== 部署 v1.5.0（新容器没起来，旧版本还在跑）==
+第 1 次: 版本不对 v1.4.2
+第 2 次: 版本不对 v1.4.2
+第 3 次: 版本不对 v1.4.2
+结果: 部署失败，回滚到上一个镜像

@@ -1,72 +1,63 @@
-# Repo Map：用 ast 抽出每个文件的类 / 函数签名，统计"谁被引用得多"，按问题挑最相关的文件塞进上下文
-import ast
+# Human-in-the-loop：危险工具执行前 interrupt 暂停，人审批后用 Command(resume=...) 恢复
+import sqlite3
 import tempfile
-from collections import Counter
 from pathlib import Path
+from typing import TypedDict
 
-REPO = {
-    "yoke/store.py": "class RunStore:\n    def save(self, run_id: str, state: dict) -> None:\n"
-                     "        '''保存运行状态'''\n    def load(self, run_id: str) -> dict:\n        return {}\n",
-    "yoke/tools.py": "def run_tool(name: str, args: dict, timeout: float = 30) -> str:\n"
-                     "    '''执行工具，超时抛错'''\n    return ''\n",
-    "yoke/runner.py": "from yoke.store import RunStore\nfrom yoke.tools import run_tool\n\n"
-                      "class Runner:\n    def __init__(self) -> None:\n        self.store = RunStore()\n"
-                      "    def step(self, run_id: str) -> None:\n        state = self.store.load(run_id)\n"
-                      "        run_tool('search', state)\n        self.store.save(run_id, state)\n",
-    "yoke/api.py": "from yoke.runner import Runner\n\ndef resume(run_id: str) -> None:\n"
-                   "    Runner().step(run_id)\n",
-}
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 
-def sig(f: ast.FunctionDef) -> str:
-    ret = f" -> {ast.unparse(f.returns)}" if f.returns else ""
-    doc = ast.get_docstring(f)
-    return f"def {f.name}({ast.unparse(f.args)}){ret}" + (f"  # {doc}" if doc else "")
+class State(TypedDict):
+    tool: str
+    args: dict
+    result: str
 
 
-def outline(tree: ast.Module) -> list[str]:
-    # 只留"签名 + 文档首行"，函数体全部丢掉：上下文能省一大半
-    out = []
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            out.append(f"class {node.name}:")
-            out += ["    " + sig(f) for f in node.body if isinstance(f, ast.FunctionDef)]
-        elif isinstance(node, ast.FunctionDef):
-            out.append(sig(node))
-    return out
+ENTER = {"approve": 0}  # 记录审批节点被进入了几次
 
 
-def used_names(tree: ast.Module) -> set[str]:
-    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-    return names | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+def fake_llm(state: State) -> dict:
+    # 假模型：固定决定调用危险工具 drop_table
+    return {"tool": "drop_table", "args": {"table": "orders_2023"}}
 
 
-with tempfile.TemporaryDirectory() as d:
-    root = Path(d)
-    for rel, src in REPO.items():
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text(src)
-    trees = {p.relative_to(root).as_posix(): ast.parse(p.read_text()) for p in sorted(root.rglob("*.py"))}
+def approve(state: State) -> Command:
+    ENTER["approve"] += 1  # 注意：恢复时这个节点会从头再跑一遍
+    decision = interrupt({"question": "允许执行危险工具吗？", "tool": state["tool"], "args": state["args"]})
+    if decision["approved"]:
+        return Command(goto="run_tool")
+    return Command(goto=END, update={"result": f"已拒绝：{decision['reason']}"})
 
-defines = {}                                           # 符号 -> 定义它的文件
-for rel, t in trees.items():
-    for n in ast.walk(t):
-        if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and not n.name.startswith("_"):
-            defines.setdefault(n.name, rel)
-refs = Counter()                                       # 文件被其他文件引用的次数
-for rel, t in trees.items():
-    for name in used_names(t):
-        if name in defines and defines[name] != rel:
-            refs[defines[name]] += 1
-print("引用次数:", sorted(refs.items(), key=lambda kv: (-kv[1], kv[0])))
 
-query = "断点续跑时 load 状态失败"
-keywords = ["load", "resume", "state"]                 # 真实项目由模型或分词从 query 里抽
-score = {rel: refs[rel] + 2 * sum(k in "\n".join(outline(t)) for k in keywords) for rel, t in trees.items()}
-ranked = sorted(score, key=lambda r: (-score[r], r))
-print("相关度:", [(r, score[r]) for r in ranked])
-print(f"--- Repo Map（问题：{query}，只放前 2 个文件）---")
-for rel in ranked[:2]:
-    print(rel)
-    for line in outline(trees[rel]):
-        print("  " + line)
+def run_tool(state: State) -> dict:
+    return {"result": f"已执行 {state['tool']}({state['args']['table']})"}
+
+
+g = StateGraph(State)
+g.add_node("llm", fake_llm)
+g.add_node("approve", approve, destinations=("run_tool", END))
+g.add_node("run_tool", run_tool)
+g.add_edge(START, "llm")
+g.add_edge("llm", "approve")
+g.add_edge("run_tool", END)
+
+db = Path(tempfile.mkdtemp()) / "hitl.sqlite"
+conn = sqlite3.connect(db, check_same_thread=False)
+app = g.compile(checkpointer=SqliteSaver(conn))
+
+for tid in ["t-yes", "t-no"]:
+    out = app.invoke({"tool": "", "args": {}, "result": ""}, {"configurable": {"thread_id": tid}})
+    intr = out["__interrupt__"][0]
+    print(tid, "暂停，等待审批:", intr.value["tool"], intr.value["args"])
+    print(tid, "next =", app.get_state({"configurable": {"thread_id": tid}}).next)
+
+# 审批人第二天才点按钮：重新编译图（模拟重启），同一个 thread_id 恢复
+app2 = g.compile(checkpointer=SqliteSaver(conn))
+yes = app2.invoke(Command(resume={"approved": True}), {"configurable": {"thread_id": "t-yes"}})
+no = app2.invoke(Command(resume={"approved": False, "reason": "生产表不能删"}), {"configurable": {"thread_id": "t-no"}})
+print("t-yes 结果:", yes["result"])
+print("t-no 结果:", no["result"])
+print("approve 节点进入次数:", ENTER["approve"])
+conn.close()

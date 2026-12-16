@@ -1,4 +1,8 @@
-[正常完成] completed: steps=3 tokens=1900 elapsed=6s partial=2 answer=找到 3 篇相关文档，结论是……
-[步数上限] max_steps: steps=8 tokens=6400 elapsed=16s partial=8 answer=None
-[token 预算] token_budget: steps=3 tokens=2400 elapsed=6s partial=3 answer=None
-[总超时] timeout: steps=5 tokens=3200 elapsed=30s partial=4 answer=None
+原始历史：7 条，68 tokens，预算 60
+  [system] 你是简历助手
+  [system] 早期对话摘要：我叫张小明；我做了7年前端
+  [user] 目标是大厂AI应用岗
+  [assistant] 那项目要突出RAG和Agent
+  [user] 帮我改一下项目经历
+压缩后：5 条，60 tokens
+名字还在上下文里：true

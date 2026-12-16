@@ -1,21 +1,21 @@
-# Day 183 · 长任务的问题：崩溃、重启与超时
+# Day 183 · uv、虚拟环境与第一个 Python 项目
 
-> 第 27 周 · 持久化执行 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-06-14（周一） ｜ 类型：课程日
+> 第 27 周 · Python 速通（对照 TS） ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-06-21（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 Agent 长任务会遇到的三类问题（进程崩溃、重启从头跑、请求超时），并用"异步化 + 每步落库 + 副作用幂等"给出解决思路
+**今天学完你要能做到**：装好 uv 和 Python 3.12，建出第一个 Python 项目，说清 uv / .venv / pyproject.toml 分别对应前端的什么
 
-**为什么值得学**：Agent 一个任务动辄几分钟到几天（多轮模型调用、等人工审批），Demo 里一个 async 函数跑到底，上线后发版重启一次就全丢；这是 YokeAgent 从 Demo 变成平台的第一道坎，也是 Agent 平台岗必问的"持久化执行"
+**为什么值得学**：YokeAgent 整个后端都跑在 uv 管理的项目里；面试问"Python 依赖怎么管、虚拟环境是什么"，答得出 uv 和锁文件就说明你真写过 Python 项目
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Agent 长任务的三类问题是什么？
-2. 长任务的解决四件套？
-3. 怎么保证工具"只执行一次"？
+1. uv、.venv、pyproject.toml 分别对应前端的什么？
+2. 装了包却报 ModuleNotFoundError，最常见原因？
+3. .venv 和 node_modules 最大的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,44 +23,75 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 长任务 | 跑的时间远超一次 HTTP 请求的任务，Agent 里常见：多轮模型调用、批量工具、等人审批 |
-| 持久化执行 Durable Execution | 任务的进度存在数据库里而不是内存里，进程死了换一个进程能接着跑 |
-| 检查点 Checkpoint | 每完成一步就把"做到哪了、结果是什么"写进数据库 |
-| 副作用 | 会改变外部世界的操作：发邮件、扣款、写别人的数据库、提交 PR，做了就收不回 |
-| 至少一次 / 至多一次 | 崩溃后重做可能重复（至少一次），不重做可能漏做（至多一次），两者只能选一个再补救 |
+| uv | Rust 写的 Python 包管理器，一个工具干完 pip + venv + pyenv + pipx 的活，约等于 pnpm + nvm 合体 |
+| 解释器 interpreter | 真正执行 .py 文件的程序（python3.12），相当于 node 可执行文件 |
+| 虚拟环境 .venv | 项目私有的一份 Python + 依赖目录，相当于 node_modules，但里面还带着解释器 |
+| site-packages | .venv 里真正放第三方包的目录，import 时从这里找 |
+| pyproject.toml | 项目配置文件，相当于 package.json，格式是 TOML 不是 JSON |
+| uv.lock | 锁定每个依赖的精确版本，相当于 pnpm-lock.yaml，要提交 Git |
+| PyPI | Python 官方包仓库，相当于 npm registry |
 
-**结论**：长任务一定会遇到"中途进程没了"。Demo 阶段的写法是 `await agent.run(task)` 一口气跑完，进度全在内存里，进程一死就只能从头再来：浪费 token，更糟的是**已经发出去的邮件会再发一遍**。解决办法有四件套：**异步化**（接口立即返回 run_id）、**每步落库**（重启后从断点继续）、**副作用幂等**（重做也不重复）、**状态机 + 租约**（知道谁在跑、跑的人挂了没有）。本周就是把这四件套做出来。
+**结论**：Python 项目的三件套是 **uv（工具）+ .venv（依赖装在哪）+ pyproject.toml（依赖写在哪）**。前端怎么用 pnpm，这里就怎么用 uv。
 
-**1. 为什么 Agent 任务特别"长"**
+#### 1. 工具对照：uv 一个顶前端好几个
 
-- 一次 Run 通常要 5～30 轮模型调用，每轮几秒到几十秒；
-- 工具可能很慢：跑测试、爬网页、执行代码；
-- 中间可能要**等人**：审批发邮件、确认删除，可能等一晚上（第 142 天的 interrupt）。
-
-**2. 三类问题**
-
-| 问题 | 什么时候发生 | 后果 |
+| 要做的事 | 前端 | Python（uv） |
 | --- | --- | --- |
-| 进程崩溃 | OOM、`kill -9`、发版滚动重启、K8s 驱逐 Pod、云主机被回收 | 内存里的进度全丢 |
-| 重启从头跑 | 崩溃后用户点"重试"，或者队列自动重投 | 前面的模型调用白花钱；副作用重复执行（今天代码里邮件发了 2 封） |
-| 超时 | Nginx `proxy_read_timeout` 默认 60 秒、负载均衡空闲超时、Serverless 执行上限、浏览器断网 | 任务还在后台跑，前端已经报错；或者连接一断任务也被取消 |
+| 装运行时版本 | `nvm install 24` | `uv python install 3.12` |
+| 锁定项目用哪个版本 | `.nvmrc` | `uv python pin 3.12` → 生成 `.python-version` |
+| 新建项目 | `pnpm init` | `uv init --package yoke-agent` |
+| 加依赖 | `pnpm add httpx` | `uv add httpx` |
+| 加开发依赖 | `pnpm add -D vitest` | `uv add --dev pytest` |
+| 按锁文件安装 | `pnpm install --frozen-lockfile` | `uv sync --locked` |
+| 在项目环境里跑命令 | `pnpm exec vitest` | `uv run pytest` |
+| 临时跑一个工具不安装 | `npx` / `pnpm dlx` | `uvx ruff check` |
 
-**3. 解决思路**
+注意一个差别：**uv（截至 0.13 版）没有 npm scripts 那样的任务表**，pyproject.toml 里没有 "scripts": {"dev": ...}。日常直接敲 `uv run pytest`，命令多了再加 Makefile 或 justfile。
 
-- **异步化**：`POST /runs` 只负责写一条 pending 记录，返回 `202 + run_id`；真正执行交给 Worker（下周讲 Worker 池）。前端用轮询或 SSE 订阅进度（第 9 周的流式输出）。
-- **每步落库**：每做完一步就提交事务，记下 `next_step` 和这一步的结果。重启后先读进度，从断点开始。今天代码场景 2：崩溃时数据库里是 `next_step=3`，重启后只补做 2 步，总共 5 次、邮件 1 封。
-- **副作用幂等**：落库也有缝隙。"邮件刚发出去、检查点还没写"的瞬间崩溃，重启后这一步还会再做一次。所以副作用工具要带幂等键（第 185 天）。
-- **状态机 + 租约**：记录 Run 处于什么状态、被哪个 Worker 领走、租约到什么时候，Worker 挂了别人才敢接手（第 184、188 天）。
+#### 2. .venv 和 node_modules：像，但有三处关键不同
 
-**4. 投递语义要先想清楚**：先执行再记检查点，崩溃后会重做，叫**至少一次**；先记检查点再执行，崩溃后会漏做，叫**至多一次**。真正的"恰好一次"在分布式系统里做不到，工程上的做法是**至少一次 + 幂等 = 效果上的一次**。面试被问"怎么保证工具只执行一次"，标准答案就是这句。
+- **找包的方式不同**：Node 从当前文件往上逐级找 node_modules，天然"就近"。Python 没有这个机制，它只看**当前运行的是哪个解释器**，再去这个解释器的 site-packages 找。所以用错解释器（系统自带的 python3）就会 `ModuleNotFoundError`，哪怕 .venv 里明明装了。
+- **.venv 里带着解释器**：`.venv/bin/python` 是指向 uv 管理的 3.12 的链接，`pyvenv.cfg` 记录它来自哪。以前要 `source .venv/bin/activate` 把它放进 PATH；用 uv 就不用激活，`uv run` 自动用项目的 .venv。
+- **同一个包只能装一个版本**：node_modules 可以嵌套，A 依赖 lodash@3、B 依赖 lodash@4 能共存。Python 一个环境里每个包只能有一个版本，冲突了就装不上。这也是 Python 的依赖解析比 npm 严格的原因。
 
-**5. 前端类比**：这和**大文件分片上传 + 断点续传**一模一样。每传完一片，服务端记下已收到的分片；网断了重新上传时先问"你已经有哪些片"，只传缺的；每一片带上 `文件 hash + 分片序号`，重复上传同一片服务端直接忽略，这就是幂等键。
+.venv 里有绝对路径，换台机器就不能用，所以**不提交 Git**，靠 `uv.lock` 在任何机器上 `uv sync` 重建，和 node_modules 一样。
 
-**6. 超时那一段代码说明什么**：五步加起来 101 秒，而一个 HTTP 请求通常 60 秒就会被网关切断。所以"在接口里 await 整个 Agent"在线上一定会出问题，哪怕进程不崩溃。
+#### 3. pyproject.toml 对照 package.json
 
-**在 YokeAgent 里**：M2 定下的 Run / Step 模型这周要升级：Run 加上 status、owner、lease_until、next_step；Step 记录每一步的输入、输出和幂等键；周六的 M27 把它们串成"Worker 挂了别人接手、副作用不重复"的闭环。
+```
+[project]                          # ≈ package.json 顶层
+name = "yoke-agent"                # name（包名用 -，导入名用 _：yoke_agent）
+version = "0.1.0"                  # version
+requires-python = ">=3.12"        # engines.node
+dependencies = ["httpx>=0.29"]    # dependencies（数组，不是对象）
 
-**面试这样答：**Agent 任务时间长，会遇到进程崩溃、重启后从头跑、请求超时三类问题。我的做法是：接口只创建 Run 并立即返回 run_id，执行交给后台 Worker；每完成一步就把进度和结果写进数据库，重启后从断点继续；有副作用的工具带幂等键，崩溃窗口里重做也不会重复发邮件或扣款；再用状态机和租约管理谁在执行。整体是至少一次执行加幂等，达到效果上的恰好一次。
+[project.scripts]                  # bin
+yoke = "yoke_agent.cli:main"       # 命令名 = "模块路径:函数名"
+
+[dependency-groups]                # devDependencies
+dev = ["pytest>=9.2", "ruff>=0.17"]
+
+[tool.ruff]                        # ≈ 写在 package.json 里的 eslintConfig
+line-length = 120
+
+[build-system]                     # 怎么打包成 wheel，前端没有直接对应
+requires = ["uv_build>=0.13.0,<0.14.0"]
+build-backend = "uv_build"
+```
+
+- 版本写法不一样：Python 没有 `^`，用 `>=0.29`（下限）、`~=0.29.0`（≈ ~0.29.0，即 >=0.29.0,<0.30）、`==0.29.0`（精确）。
+- `uv init --package` 会生成 **src 布局**：代码放在 `src/yoke_agent/`，好处是测试时只能 import 安装后的包，不会误用当前目录的同名文件。
+
+#### 4. 第一个脚本的两个习惯
+
+- Python 不用编译，`python hello.py` 直接执行。会顺手生成 `__pycache__/*.pyc` 缓存，加进 .gitignore（uv init 已经帮你加了）。
+- 文件末尾写 `if __name__ == "__main__": main()`：直接运行时 `__name__` 是 `"__main__"`，被别人 import 时是模块名，main 不会执行。等价于 Node 的 `require.main === module`。
+
+#### 在 YokeAgent 里用在哪
+
+第 188 天的项目日就是用 `uv init --package` 建 YokeAgent 仓库；第 34 周的 Dockerfile 里用 `uv sync --locked` 安装依赖，CI 也一样，保证线上和本地版本完全一致。
+
+**面试这样答：**我用 uv 管理 Python 项目，它同时负责 Python 版本、虚拟环境和依赖，类似 pnpm 加 nvm。依赖写在 pyproject.toml，精确版本锁在 uv.lock 并提交 Git；.venv 是项目私有环境，不提交。和 node_modules 最大的区别是一个环境里每个包只能有一个版本，而且 Python 按"当前解释器"找包，所以命令统一用 uv run 执行，避免用错解释器。
 
 ## 代码：一行一行敲
 
@@ -70,7 +101,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day183_long_task.py` | **你的练习文件**，从空行开始自己敲 |
+| `day01_hello.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -81,214 +112,213 @@ node study-days/day.js 183 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day183_long_task.py
+python day01_hello.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 8 | `class Crash` |
-| 12 | `def run_in_memory()` |
-| 21 | `def run_with_checkpoint()` |
-| 35 | `def report()` |
+| 34 | `def summarize()` |
+| 46 | `def main()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～2 行
+#### 第 1 段 · 原文件第 1～4 行
 
 ```python
-# 长任务的三个问题：进程崩溃、重启从头跑、超时 —— 对比"只放内存"和"每步落库"两种跑法
-import sqlite3
+# 第 1 天：第一个 Python 脚本，顺便读懂 pyproject.toml
+import json
+import sys
+import tomllib  # 3.11+ 标准库自带，只能读不能写
 ```
 
-#### 第 2 段 · 原文件第 4～5 行
+#### 第 2 段 · 原文件第 6～12 行
 
 ```python
-STEPS = ["检索资料", "调用模型写草稿", "发送审批邮件", "调用模型润色", "生成报告"]
-SIDE_EFFECT = {"发送审批邮件"}  # 有副作用的步骤：真实世界里发出去就收不回
+# 一份最小的 pyproject.toml（相当于 package.json）
+PYPROJECT = """
+[project]
+name = "yoke-agent"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.29"]
 ```
 
-#### 第 3 段 · 原文件第 8～9 行
+#### 第 3 段 · 原文件第 14～15 行
 
 ```python
-class Crash(Exception):
-    """模拟 kill -9 / OOM / 发版重启：进程直接没了"""
+[project.scripts]
+yoke = "yoke_agent.cli:main"
 ```
 
-#### 第 4 段 · 原文件第 12～18 行
+#### 第 4 段 · 原文件第 17～19 行
 
 ```python
-def run_in_memory(crash_at: int | None, log: list[str]) -> None:
-    done = 0  # 进度只在内存里，进程一死就没了
-    for i, name in enumerate(STEPS):
-        if i == crash_at:
-            raise Crash(name)
-        log.append(name)
-        done += 1
+[dependency-groups]
+dev = ["pytest>=9.2", "ruff>=0.17"]
+"""
 ```
 
-#### 第 5 段 · 原文件第 21～32 行
+#### 第 5 段 · 原文件第 21～31 行
 
 ```python
-def run_with_checkpoint(db: sqlite3.Connection, run_id: str, crash_at: int | None, log: list[str]) -> None:
-    row = db.execute("SELECT next_step FROM runs WHERE id = ?", (run_id,)).fetchone()
-    start = row[0] if row else 0  # 从数据库读进度：重启后接着跑
-    if row is None:
-        db.execute("INSERT INTO runs VALUES (?, 0)", (run_id,))
-    for i in range(start, len(STEPS)):
-        if i == crash_at:
-            raise Crash(STEPS[i])
-        log.append(STEPS[i])
-        # 每做完一步立刻提交，这一步就"算数"了
-        db.execute("UPDATE runs SET next_step = ? WHERE id = ?", (i + 1, run_id))
-        db.commit()
+# 同样的信息，用 package.json 的写法表达
+PACKAGE_JSON = """
+{
+  "name": "yoke-agent",
+  "version": "0.1.0",
+  "engines": {"node": ">=24"},
+  "dependencies": {"httpx": "^0.29"},
+  "bin": {"yoke": "./dist/cli.js"},
+  "devDependencies": {"pytest": "^9.2", "ruff": "^0.17"}
+}
+"""
 ```
 
-#### 第 6 段 · 原文件第 35～37 行
+#### 第 6 段 · 原文件第 34～43 行
 
 ```python
-def report(title: str, log: list[str]) -> None:
-    mails = sum(1 for s in log if s in SIDE_EFFECT)
-    print(f"{title}: 执行步骤 {len(log)} 次，邮件发了 {mails} 封")
+def summarize(py: dict, pkg: dict) -> list[str]:
+    """把两份配置的同一个概念摆在一起对照"""
+    project = py["project"]
+    return [
+        f"名字      {project['name']:<20} | {pkg['name']}",
+        f"运行时    {project['requires-python']:<20} | node {pkg['engines']['node']}",
+        f"依赖      {project['dependencies'][0]:<20} | httpx {pkg['dependencies']['httpx']}",
+        f"命令入口  {project['scripts']['yoke']:<20} | {pkg['bin']['yoke']}",
+        f"开发依赖  {len(py['dependency-groups']['dev'])} 个{'':<17}| {len(pkg['devDependencies'])} 个",
+    ]
 ```
 
-#### 第 7 段 · 原文件第 40～47 行
+#### 第 7 段 · 原文件第 46～52 行
 
 ```python
-# 场景 1：只放内存，第 4 步（润色）时进程崩溃，重启后从头再来
-log: list[str] = []
-try:
-    run_in_memory(crash_at=3, log=log)
-except Crash as e:
-    print(f"[内存] 崩溃在：{e}，已做 {len(log)} 步全部丢失")
-run_in_memory(crash_at=None, log=log)
-report("[内存] 重启后", log)
+def main() -> None:
+    print("Python 版本够新吗？", sys.version_info >= (3, 12))
+    py = tomllib.loads(PYPROJECT)  # TOML 字符串 -> dict
+    pkg = json.loads(PACKAGE_JSON)  # JSON 字符串 -> dict
+    print("两边解析出来都是：", type(py).__name__, type(pkg).__name__)
+    for line in summarize(py, pkg):
+        print(line)
 ```
 
-#### 第 8 段 · 原文件第 49～59 行
+#### 第 8 段 · 原文件第 55～57 行
 
 ```python
-# 场景 2：每步落库，同样位置崩溃，重启后从 next_step 继续
-db = sqlite3.connect(":memory:")
-db.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, next_step INTEGER)")
-log = []
-try:
-    run_with_checkpoint(db, "run-1", crash_at=3, log=log)
-except Crash as e:
-    nxt = db.execute("SELECT next_step FROM runs").fetchone()[0]
-    print(f"[落库] 崩溃在：{e}，数据库记录 next_step={nxt}")
-run_with_checkpoint(db, "run-1", crash_at=None, log=log)
-report("[落库] 重启后", log)
-```
-
-#### 第 9 段 · 原文件第 61～65 行
-
-```python
-# 场景 3：超时。假时钟：每步耗时（秒），网关对单个请求 60 秒超时
-cost = {"检索资料": 5, "调用模型写草稿": 40, "发送审批邮件": 1, "调用模型润色": 35, "生成报告": 20}
-total = sum(cost.values())
-print(f"整个任务 {total} 秒，单个 HTTP 请求最长 60 秒 -> 放在请求里同步跑会超时：{total > 60}")
-print("结论：长任务要异步化（立即返回 run_id）+ 每步落库 + 副作用步骤要幂等")
+# 只有直接运行这个文件时才执行 main()，被 import 时不执行
+if __name__ == "__main__":
+    main()
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-[内存] 崩溃在：调用模型润色，已做 3 步全部丢失
-[内存] 重启后: 执行步骤 8 次，邮件发了 2 封
-[落库] 崩溃在：调用模型润色，数据库记录 next_step=3
-[落库] 重启后: 执行步骤 5 次，邮件发了 1 封
-整个任务 101 秒，单个 HTTP 请求最长 60 秒 -> 放在请求里同步跑会超时：True
-结论：长任务要异步化（立即返回 run_id）+ 每步落库 + 副作用步骤要幂等
+Python 版本够新吗？ True
+两边解析出来都是： dict dict
+名字      yoke-agent           | yoke-agent
+运行时    >=3.12               | node >=24
+依赖      httpx>=0.29          | httpx ^0.29
+命令入口  yoke_agent.cli:main  | ./dist/cli.js
+开发依赖  2 个                 | 2 个
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-# 运行今天的代码，场景 1（只放内存）重启后打印什么？
+刚 git clone 一个 uv 项目（有 pyproject.toml 和 uv.lock），第一条命令应该敲什么？
 
-- A. [内存] 重启后: 执行步骤 5 次，邮件发了 1 封
-- B. [内存] 重启后: 执行步骤 8 次，邮件发了 2 封
-- C. [内存] 重启后: 执行步骤 3 次，邮件发了 1 封
+- A. pip install -r requirements.txt
+- B. uv sync
+- C. uv init
+- D. source .venv/bin/activate
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。崩溃前做了 3 步（含发邮件），进度没存下来，重启后 5 步全部重做，一共 8 次，邮件 2 封。
+**正确答案：B**。uv sync 按 uv.lock 创建 .venv 并装好依赖，相当于 pnpm install。uv init 是新建项目；.venv 还不存在，没东西可激活。
 
 </details>
 
 ### 2. 先作答
 
-# 场景 2（每步落库）在"调用模型润色"崩溃，数据库里 next_step 是多少？
+项目 A 的依赖要 pydantic 1.x，依赖 B 要 pydantic 2.x，在同一个 .venv 里会怎样？
 
-- A. 0
-- B. 3
-- C. 4
+- A. 像 node_modules 一样嵌套共存
+- B. 解析失败，装不上，必须统一版本
+- C. 自动装两个，按 import 顺序选
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。前 3 步（下标 0～2）都提交了，next_step=3，正好指向崩溃的那一步，重启后从它开始。
+**正确答案：B**。Python 一个环境里每个包只能有一个版本，uv 解析依赖时会直接报冲突。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-每步落库以后，下面哪种情况仍然会让邮件发两封？
+```python
+# a.py
+print(__name__)
 
-- A. 在"检索资料"这一步崩溃
-- B. 邮件已经发出、检查点还没提交时崩溃
-- C. 所有步骤都完成后再重启
+# b.py
+import a
+
+运行 python b.py，输出？
+```
+
+- A. __main__
+- B. a
+- C. b
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。副作用和写检查点不是一个原子操作，中间有一个崩溃窗口，所以还需要幂等键（第 185 天）。
+**正确答案：B**。被 import 的模块 __name__ 是模块名 a；只有直接运行的文件才是 __main__。
 
 </details>
 
 ### 4. 先作答
 
-下面哪个说法是对的？
+.venv 和 uv.lock 哪个要提交到 Git？
 
-- A. 分布式系统里可以做到严格的恰好一次执行
-- B. 工程上用"至少一次 + 幂等"达到效果上的一次
-- C. 先记检查点再执行副作用就不会有任何问题
+- A. 都提交
+- B. 只提交 uv.lock
+- C. 只提交 .venv
+- D. 都不提交
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。先记检查点再执行是至多一次，崩溃时会漏做；业界通用做法是至少一次加幂等。
+**正确答案：B**。.venv 里有绝对路径，换机器不能用；uv.lock 记录精确版本，用来在任何机器重建环境。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 长任务的三类问题是什么？</summary>
+<details><summary>1. uv、.venv、pyproject.toml 分别对应前端的什么？</summary>
 
-进程崩溃丢进度、重启后从头跑（浪费 token、副作用重复）、超过网关或请求超时。
-
-</details>
-
-<details><summary>2. 长任务的解决四件套？</summary>
-
-接口异步化返回 run_id、每步落库断点续跑、副作用幂等、状态机加租约管理执行者。
+uv ≈ pnpm + nvm；.venv ≈ node_modules（但带解释器）；pyproject.toml ≈ package.json，uv.lock ≈ pnpm-lock.yaml。
 
 </details>
 
-<details><summary>3. 怎么保证工具"只执行一次"？</summary>
+<details><summary>2. 装了包却报 ModuleNotFoundError，最常见原因？</summary>
 
-做不到严格的恰好一次；先执行再记检查点（至少一次），副作用用幂等键去重，效果上等于一次。
+用错了解释器（比如系统 python3），没用项目 .venv 里的。用 uv run 执行就不会错。
+
+</details>
+
+<details><summary>3. .venv 和 node_modules 最大的区别？</summary>
+
+Python 按当前解释器的 site-packages 找包，不会逐级向上找；一个环境里每个包只能有一个版本。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 给 `runs` 表加一列 `results TEXT`（JSON），每一步把结果也存进去，重启后打印"从第几步继续、前面步骤的结果是什么"；② 把崩溃位置改成"发送审批邮件"之后、提交之前（在 `log.append` 之后 raise），观察邮件封数变成几封，并用一句话写出原因。交付：代码 + 两次运行输出 + 一句结论。
+① 装 uv（`brew install uv`），执行 `uv python install 3.12`。② `uv init --package hello-py`，进目录后 `uv add httpx`，打开 pyproject.toml 和 uv.lock 看看多了什么，`ls .venv/bin` 找到 python。③ 把今天的 `day01_hello.py` 放进去，用 `uv run python day01_hello.py` 跑通。④ 在 README 里写一张 5 行的表：uv 命令 ↔ pnpm 命令。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Agent 长任务的问题：崩溃、重启和超时，写了一个"内存执行 vs 每步落库"的对比脚本（粘贴）。请你扮演后端架构师考我：为什么不能在 HTTP 接口里直接 await 整个 Agent、至少一次和至多一次怎么选、崩溃窗口在哪里。每次只问一个问题，等我回答后指出漏洞，不要直接给答案。
+我是 7 年前端，今天第一次用 uv 建 Python 项目。请你扮演面试官，一次只问一个问题，考我 uv、虚拟环境、pyproject.toml、uv.lock 的理解（可以让我和 pnpm / node_modules 对比）。我回答后你点评哪里说错或说得不完整，给一点提示让我再答一次，不要直接给标准答案。答完 4 题后总结我的薄弱点。
 ```
 
 ## 完成标准（今天算学会的证据）

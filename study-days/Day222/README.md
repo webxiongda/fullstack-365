@@ -1,21 +1,21 @@
-# Day 222 · 人工审批交互设计
+# Day 222 · Alembic 迁移与事务
 
-> 第 32 周 · 实时通信与前端 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-23（周五） ｜ 类型：课程日
+> 第 32 周 · PostgreSQL 与 ORM ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-30（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能设计 Agent 人工审批的完整交互：审批卡片展示什么、批准 / 拒绝 / 修改后批准、高风险二次确认、超时策略，后端用乐观锁 + 幂等键防并发和连点，结果通过事件同步到所有页面
+**今天学完你要能做到**：理解 Alembic 迁移的 upgrade / downgrade 机制，会用事务和保存点保证多步写入的原子性
 
-**为什么值得学**：企业 Agent 碰到退款、删数据、发外部邮件都要人点头，审批做不好要么误操作、要么流程卡死；面试官很爱问"两个人同时点批准怎么办""用户连点两次怎么办"，M32 验收标准里也有"审批按钮操作后状态实时更新"
+**为什么值得学**：M32 验收要求"Alembic 迁移可以 upgrade / downgrade"；线上改表和事务回滚出错就是数据事故，面试必问 ACID 和大表加列
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 两个人同时点审批怎么办？
-2. 用户连点或网络重试怎么办？
-3. 审批卡片要展示什么？
+1. Alembic 怎么知道该执行哪些迁移？
+2. 线上大表加一个 NOT NULL 列怎么做？
+3. 保存点有什么用？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,56 +23,71 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| HITL（Human-in-the-loop） | 让人参与 Agent 的关键决策，Agent 跑到某一步停下等人点头 |
-| 乐观锁 | 提交时带上"我看到的版本号"，版本不一致就拒绝，不用真的加锁。前端类比：表单提交带 ETag / If-Match |
-| 幂等键（Idempotency-Key） | 前端为一次点击生成一个唯一 key，后端见过这个 key 就直接返回上次的结果，不重复执行 |
-| 二次确认 | 高风险操作要求手输一段确认文字，像 GitHub 删仓库要输入仓库名 |
-| 超时策略 | 审批过了期限没人处理时怎么办：自动拒绝、升级给上级，或者通知后继续等 |
+| 迁移 migration | 一份记录"表结构怎么变"的脚本，可以前进也可以后退 |
+| revision | 每个迁移的版本号，Alembic 用它串成一条链 |
+| alembic_version | 数据库里的一张小表，记录当前处在哪个版本 |
+| autogenerate | 对比模型和数据库，自动生成迁移草稿 |
+| 事务 | 一组操作要么全部成功，要么全部撤销 |
+| 保存点 SAVEPOINT | 事务里的"存档点"，可以只撤销存档之后的部分 |
 
-**结论**：审批是**前后端一起**的事。前端负责让人**看得懂、点得准**（影响说清楚、高风险二次确认、按钮防连点）；后端负责**无论前端怎么点都不出错**（幂等键防重复、乐观锁防并发、过期判断、权限校验），处理结果作为 `approval.resolved` 事件推给所有打开着的页面。**按钮禁用只是体验，幂等才是保证**。
+**先说结论**：Alembic 就是数据库的 Git：每个迁移文件有 upgrade 和 downgrade 两个函数，数据库里的 alembic_version 记住当前版本，`upgrade head` 按顺序执行没跑过的 upgrade，`downgrade -1` 倒着执行一个 downgrade。事务保证"创建 Run + 写第一个 Step"这种多步写入不会只成功一半。
 
-**1. 审批卡片上要有什么**
-
-| 内容 | 例子 | 为什么 |
-| --- | --- | --- |
-| 要做什么 | 退款 4999 元给订单 #42 | 用业务语言，不要只显示 `refund({"id":42})` |
-| 为什么 | 用户说商品破损，附图已核实 | Agent 的推理摘要，审批人才能判断 |
-| 影响 / 风险 | 高风险：不可撤销，金额超过 1000 元 | 颜色和图标区分风险等级 |
-| 参数可改 | 金额改成 2000 元后批准 | 比"拒绝后让 Agent 重来"省事 |
-| 倒计时 | 23 分钟后自动拒绝 | 让人知道不处理会怎样 |
-| 拒绝原因 | 必填，会反馈给 Agent | Agent 能据此换方案，而不是直接失败 |
-
-**2. 后端判定顺序（今天代码的 5 个场景）**
-
-| 场景 | 判定 | 返回 |
-| --- | --- | --- |
-| ① 高风险没输确认文字 | risk=high 且 confirm_text 不对 | 422 |
-| ② 正常批准 | 版本对得上，状态 pending | 200，version 变成 2，发 approval.resolved 事件 |
-| ③ 网络重试 / 连点（同一个幂等键） | 幂等键见过 | 200，原样返回第一次的结果，不重复执行 |
-| ④ 另一个标签页拿旧版本点拒绝 | 版本 1 ≠ 当前 2 | 409，告诉他已被谁处理成什么 |
-| ⑤ 审批已过期 | expires_at < 当前时间 | 410，Agent 已按超时策略处理 |
-
-注意顺序：**幂等检查放在最前面**，否则 ③ 会因为"版本已经变成 2"被误判成 409，用户明明成功了却看到报错。真实项目里幂等键存 Redis 并设 TTL（比如 24 小时），乐观锁用 SQL 一句完成：
+#### Alembic 日常命令
 
 ```
-UPDATE approvals SET status = 'approved', version = version + 1, decided_by = :uid
-WHERE id = :id AND version = :version AND status = 'pending' AND expires_at > now()
--- 影响行数为 0 → 再查一次当前状态，决定返回 409 还是 410
+uv add alembic
+alembic init -t async migrations         # 生成异步模板，env.py 用 async engine
+# env.py 里：target_metadata = Base.metadata；数据库 URL 从环境变量读
+alembic revision --autogenerate -m "create runs and steps"
+# 打开 migrations/versions/xxxx_create_runs_and_steps.py 人工检查！
+alembic upgrade head                     # 升到最新
+alembic downgrade -1                     # 回退一个版本
+alembic current                          # 当前版本
+alembic history                          # 版本链
 ```
 
-**3. 前端状态机**
+今天的代码没有用命令行和 env.py，而是直接调用 Alembic 底层的 `Operations`（迁移文件里的 `op.create_table`、`op.add_column` 就是它），自己维护 alembic_version 表，演示的就是 `alembic upgrade` / `downgrade` 内部做的事：读当前版本 → 按顺序执行 → 更新版本号。
 
-按钮有 `idle → submitting → approved / rejected / conflict / expired` 几个状态。点击时生成 `crypto.randomUUID()` 作为幂等键并禁用按钮；请求超时自动重试时**用同一个 key**。收到 409 时不要弹"出错了"，而是显示"已被张三批准"并刷新卡片。另一个页面通过 SSE 收到 `approval.resolved` 后，卡片直接变成已处理状态，不用手动刷新。
+#### autogenerate 不是万能的
 
-**4. Agent 这一侧**
+| 情况 | autogenerate 的结果 | 要做什么 |
+| --- | --- | --- |
+| 改列名 | 识别成"删旧列 + 加新列"，**数据会丢** | 手动改成 op.alter_column(new_column_name=...) |
+| 改 server_default、Enum 值 | 经常检测不到 | 手写 |
+| 数据迁移（回填字段） | 不会生成 | 手写 op.execute(...) |
 
-- Agent 跑到需要审批的步骤：写入审批记录（pending、version=1、expires_at），发 `approval.requested` 事件，Run 状态变成 `waiting_approval`，**释放 worker**，不要占着线程干等。LangGraph 里就是 `interrupt()` 加 checkpoint。
-- 审批完成：发 `approval.resolved`，用 `Command(resume=决定)` 从 checkpoint 恢复执行；拒绝原因作为工具结果交给模型。
-- 超时：定时任务把过期审批标记为 expired，按策略恢复 Run（通常当作拒绝）。
+规则：**生成后一定读一遍**，并且在本地跑一次 upgrade → downgrade → upgrade，确认能来回。
 
-**5. 安全**：审批人要做权限校验（按角色、金额分级，发起人不能批自己的高风险请求）；每次决定写审计日志（谁、什么时候、看到的版本、改了哪些参数）。
+#### 线上大表改结构
 
-**面试这样答：**审批我分前后端两层做。前端卡片用业务语言说明要做什么、为什么、风险多大，参数可以改后批准，高风险要手输确认文字，按钮点击后禁用。后端不信任前端：每次点击带幂等键，见过就返回第一次的结果，所以重试和连点不会执行两次；带版本号做乐观锁，两个人同时处理只有一个成功，另一个拿到 409 并看到被谁处理了；过期返回 410。处理结果发 approval.resolved 事件推给所有页面，Agent 那边通过 checkpoint 恢复执行。
+- **加非空列**：先加可空列 → 分批回填数据 → 再加 NOT NULL，分成 2～3 个迁移，避免长时间锁表。
+- **加索引**：`CREATE INDEX CONCURRENTLY`，它不能在事务里执行，Alembic 里要用 `with op.get_context().autocommit_block():`。
+- **PG 支持事务性 DDL**：迁移中途失败，建表、加列会一起回滚；MySQL 的 DDL 会隐式提交，失败了只能手动收拾。
+- SQLite 不支持大部分 ALTER，所以今天的 downgrade 用了 `batch_alter_table`（复制一张新表再改名）。
+
+#### 事务和保存点
+
+| ACID | 人话 |
+| --- | --- |
+| 原子性 A | 要么全做，要么全不做（今天的"回滚后行数: 0"） |
+| 一致性 C | 事务前后约束都成立 |
+| 隔离性 I | 并发事务互不干扰的程度，PG 默认 Read Committed |
+| 持久性 D | 提交了就不会丢，靠 WAL 日志 |
+
+```
+async with session.begin():              # 块内全部成功才提交，异常自动回滚
+    session.add(run)
+    try:
+        async with session.begin_nested():   # SAVEPOINT
+            session.add(Step(...))           # 工具步骤失败只撤销这一步
+            await call_tool()
+    except ToolError:
+        run.status = "failed"            # 外层事务继续，记录失败状态
+```
+
+坑：事务里不要调用大模型这种慢的外部请求，事务开着时会一直占着连接和行锁。先调完外部服务，再开短事务写库。
+
+**面试这样答：**我用 Alembic 管理表结构，每个迁移有 upgrade 和 downgrade，数据库里的 alembic_version 记录当前版本。autogenerate 只是草稿，改列名会被识别成删列加列，所以生成后必须人工检查，并在本地验证 upgrade 和 downgrade 都能跑。线上大表加非空列分成加可空列、回填、加约束三步，建索引用 CONCURRENTLY。多步写入放在一个事务里保证原子性，局部可失败的步骤用 SAVEPOINT，事务里不放慢的外部调用。
 
 ## 代码：一行一行敲
 
@@ -82,7 +97,7 @@ WHERE id = :id AND version = :version AND status = 'pending' AND expires_at > no
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day222_approval_api.py` | **你的练习文件**，从空行开始自己敲 |
+| `day40_migrate_tx.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -93,209 +108,242 @@ node study-days/day.js 222 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 --with pydantic==2.14.4 python day222_approval_api.py
+uv run --no-project --python 3.12 --with sqlalchemy==2.1.10 --with alembic==1.20.1 python day40_migrate_tx.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 16 | `class Decision` |
-| 24 | `def decide()` |
-| 42 | `def call()` |
+| 10 | `def v1_up()` |
+| 15 | `def v1_down()` |
+| 19 | `def v2_up()` |
+| 23 | `def v2_down()` |
+| 31 | `def migrate()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～2 行
+#### 第 1 段 · 原文件第 1～4 行
 
 ```python
-# 人工审批接口：乐观锁防并发、幂等键防重复点击、过期、高风险二次确认，结果作为事件推给所有页面
-from typing import Literal
+"""Alembic 迁移原理（用 alembic.operations 手动跑 upgrade / downgrade）+ 事务与保存点"""
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 ```
 
-#### 第 2 段 · 原文件第 4～6 行
+#### 第 2 段 · 原文件第 6 行
 
 ```python
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.testclient import TestClient
-from pydantic import BaseModel
+engine = sa.create_engine("sqlite://")
 ```
 
-#### 第 3 段 · 原文件第 8～14 行
+#### 第 3 段 · 原文件第 9～12 行
 
 ```python
-NOW = 100                                               # 固定的"当前时间"，保证输出确定
-APPROVALS = {
-    "a1": {"status": "pending", "version": 1, "risk": "high", "action": "退款 4999 元", "expires_at": 200},
-    "a2": {"status": "pending", "version": 1, "risk": "low", "action": "发送邮件", "expires_at": 90},
-}
-IDEMPOTENT: dict[str, dict] = {}                        # 幂等键 -> 第一次的响应（真实项目放 Redis，设 TTL）
-EVENTS: list[dict] = []                                 # 要通过 SSE 推出去的事件
+# 每个迁移 = 版本号 + upgrade + downgrade，和 alembic/versions/*.py 里的结构一样
+def v1_up(op: Operations) -> None:
+    op.create_table("agents", sa.Column("id", sa.Integer, primary_key=True),
+                    sa.Column("name", sa.String(50), nullable=False))
 ```
 
-#### 第 4 段 · 原文件第 16～19 行
+#### 第 4 段 · 原文件第 15～16 行
 
 ```python
-class Decision(BaseModel):
-    decision: Literal["approve", "reject"]
-    version: int                                        # 前端看到的版本号，用来做乐观锁
-    confirm_text: str = ""                              # 高风险操作要手输确认文字
+def v1_down(op: Operations) -> None:
+    op.drop_table("agents")
 ```
 
-#### 第 5 段 · 原文件第 21 行
+#### 第 5 段 · 原文件第 19～20 行
 
 ```python
-app = FastAPI()
+def v2_up(op: Operations) -> None:
+    op.add_column("agents", sa.Column("model", sa.String(50), server_default="deepseek-chat"))
 ```
 
-#### 第 6 段 · 原文件第 23～38 行
+#### 第 6 段 · 原文件第 23～25 行
 
 ```python
-@app.post("/approvals/{aid}/decision")
-def decide(aid: str, body: Decision, idempotency_key: str = Header()) -> dict:
-    if idempotency_key in IDEMPOTENT:
-        return IDEMPOTENT[idempotency_key]              # 同一次点击重放：返回第一次的结果，不重复执行
-    a = APPROVALS[aid]
-    if a["status"] == "pending" and a["expires_at"] < NOW:
-        a["status"] = "expired"
-    if a["status"] == "expired":
-        raise HTTPException(410, "审批已过期，Agent 已按超时策略处理")
-    if a["version"] != body.version or a["status"] != "pending":
-        raise HTTPException(409, f"已被处理：{a['status']}（v{a['version']}），请刷新")
-    if a["risk"] == "high" and body.decision == "approve" and body.confirm_text != a["action"]:
-        raise HTTPException(422, f"高风险操作请输入「{a['action']}」确认")
-    a.update(status="approved" if body.decision == "approve" else "rejected", version=a["version"] + 1)
-    EVENTS.append({"type": "approval.resolved", "approval_id": aid, "status": a["status"]})
-    IDEMPOTENT[idempotency_key] = resp = {"approval_id": aid, "status": a["status"], "version": a["version"]}
+def v2_down(op: Operations) -> None:
+    with op.batch_alter_table("agents") as batch:  # SQLite 改表要用 batch 模式
+        batch.drop_column("model")
 ```
 
-#### 第 7 段 · 原文件第 39 行
+#### 第 7 段 · 原文件第 28 行
 
 ```python
-    return resp
+MIGRATIONS = [("a1_create_agents", v1_up, v1_down), ("b2_add_model", v2_up, v2_down)]
 ```
 
-#### 第 8 段 · 原文件第 41～44 行
+#### 第 8 段 · 原文件第 31～45 行
 
 ```python
-client = TestClient(app)
-def call(label: str, aid: str, key: str, **body) -> None:
-    r = client.post(f"/approvals/{aid}/decision", json=body, headers={"Idempotency-Key": key})
-    print(f"{label}: {r.status_code} {r.json()}")
+def migrate(conn: sa.Connection, target: int) -> None:
+    """target = 要升到 / 降到第几个版本（0 表示全部撤销）"""
+    conn.execute(sa.text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32))"))
+    row = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar()
+    current = [m[0] for m in MIGRATIONS].index(row) + 1 if row else 0
+    op = Operations(MigrationContext.configure(conn))
+    for i in range(current, target):  # 升级：按顺序执行 upgrade
+        MIGRATIONS[i][1](op)
+    for i in range(current - 1, target - 1, -1):  # 降级：倒序执行 downgrade
+        MIGRATIONS[i][2](op)
+    conn.execute(sa.text("DELETE FROM alembic_version"))
+    if target:
+        conn.execute(sa.text("INSERT INTO alembic_version VALUES (:v)"), {"v": MIGRATIONS[target - 1][0]})
+    cols = [c["name"] for c in sa.inspect(conn).get_columns("agents")] if target else []
+    print(f"迁移到 {target}: version={MIGRATIONS[target - 1][0] if target else None} 列={cols}")
 ```
 
-#### 第 9 段 · 原文件第 46～51 行
+#### 第 9 段 · 原文件第 48～51 行
 
 ```python
-call("① 没输确认文字", "a1", "k0", decision="approve", version=1)
-call("② 输对确认文字", "a1", "k1", decision="approve", version=1, confirm_text="退款 4999 元")
-call("③ 连点两次（同一幂等键）", "a1", "k1", decision="approve", version=1, confirm_text="退款 4999 元")
-call("④ 另一个标签页点了拒绝", "a1", "k2", decision="reject", version=1)
-call("⑤ 处理已过期的审批", "a2", "k3", decision="approve", version=1)
-print("推给前端的事件:", EVENTS)
+with engine.begin() as conn:  # begin()：块内全部成功才提交
+    migrate(conn, 2)
+    migrate(conn, 1)
+    migrate(conn, 2)
+```
+
+#### 第 10 段 · 原文件第 53～62 行
+
+```python
+insert = sa.text("INSERT INTO agents (name) VALUES (:n)")
+count = sa.text("SELECT count(*) FROM agents")
+try:
+    with engine.begin() as conn:
+        conn.execute(insert, {"n": "planner"})
+        conn.execute(insert, {"n": None})  # 违反 NOT NULL，整个事务回滚
+except sa.exc.IntegrityError:
+    print("事务失败已回滚")
+with engine.connect() as conn:
+    print("回滚后行数:", conn.execute(count).scalar())
+```
+
+#### 第 11 段 · 原文件第 64～75 行
+
+```python
+with engine.begin() as conn:
+    conn.execute(insert, {"n": "planner"})
+    try:
+        with conn.begin_nested():  # SAVEPOINT：只撤销这一小段
+            conn.execute(insert, {"n": "coder"})
+            raise ValueError("工具调用失败")
+    except ValueError:
+        print("保存点回滚，外层事务继续")
+    print("提交前行数:", conn.execute(count).scalar())
+with engine.connect() as conn:
+    rows = conn.execute(sa.text("SELECT name, model FROM agents")).all()
+    print("最终数据:", rows)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-① 没输确认文字: 422 {'detail': '高风险操作请输入「退款 4999 元」确认'}
-② 输对确认文字: 200 {'approval_id': 'a1', 'status': 'approved', 'version': 2}
-③ 连点两次（同一幂等键）: 200 {'approval_id': 'a1', 'status': 'approved', 'version': 2}
-④ 另一个标签页点了拒绝: 409 {'detail': '已被处理：approved（v2），请刷新'}
-⑤ 处理已过期的审批: 410 {'detail': '审批已过期，Agent 已按超时策略处理'}
-推给前端的事件: [{'type': 'approval.resolved', 'approval_id': 'a1', 'status': 'approved'}]
+迁移到 2: version=b2_add_model 列=['id', 'name', 'model']
+迁移到 1: version=a1_create_agents 列=['id', 'name']
+迁移到 2: version=b2_add_model 列=['id', 'name', 'model']
+事务失败已回滚
+回滚后行数: 0
+保存点回滚，外层事务继续
+提交前行数: 1
+最终数据: [('planner', 'deepseek-chat')]
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 今天代码的场景 ③：同一个 Idempotency-Key 再提交一次批准，返回什么？
+```python
+with engine.begin() as conn:
+    插入 planner
+    插入 name=None（违反 NOT NULL）
+之后表里有几行？
+```
 
-- A. 409 已被处理
-- B. 200，和第一次完全一样的结果
-- C. 422
-- D. 500
+- A. 1 行
+- B. 0 行
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。幂等检查在最前面，见过这个 key 直接返回缓存的第一次响应。
+**正确答案：B**。同一个事务里第二条失败，整个事务回滚，planner 也没了。今天的输出"回滚后行数: 0"。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-如果把幂等检查挪到乐观锁检查之后，场景 ③ 会怎样？
+```python
+外层事务插入 planner；保存点里插入 coder 后抛异常并被捕获。
+外层提交后表里有？
+```
 
-- A. 不受影响
-- B. 版本已经是 2，会返回 409，用户明明成功了却看到报错
-- C. 会重复退款
-- D. 返回 410
+- A. planner 和 coder
+- B. 只有 planner
+- C. 都没有
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。这就是为什么幂等检查必须放在最前面。
+**正确答案：B**。SAVEPOINT 只撤销存档点之后的 coder，外层事务继续提交。今天的输出"最终数据: [('planner', 'deepseek-chat')]"。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-前端已经在点击后禁用了按钮，为什么后端还要幂等键？
+```python
+模型里把 name 列改名为 title，跑 alembic revision --autogenerate，
+生成的迁移通常是？
+```
 
-- A. 不需要
-- B. 网络超时重试、多标签页、脚本调用都能绕过按钮，后端必须自己保证不重复执行
-- C. 为了好看
-- D. 浏览器要求
+- A. alter_column 改名
+- B. drop_column(name) + add_column(title)
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。按钮禁用是体验，幂等才是正确性保证。
+**正确答案：B**。autogenerate 无法区分改名和删加，直接执行会丢数据，要手动改成 alter_column。
 
 </details>
 
 ### 4. 先作答
 
-Agent 在等审批时，正确的做法是？
+当前版本是 b2_add_model，执行 alembic downgrade -1 会执行哪个函数？
 
-- A. worker 线程 sleep 轮询审批结果
-- B. 保存 checkpoint、Run 状态改为 waiting_approval、释放 worker，审批后再恢复
-- C. 直接执行，事后再审批
-- D. 把 SSE 连接断开
+- A. b2 的 downgrade
+- B. a1 的 downgrade
+- C. a1 的 upgrade
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。审批可能要几小时，占着 worker 干等会耗尽资源。
+**正确答案：A**。回退一个版本就是执行当前版本的 downgrade，版本号变回 a1。今天的输出"迁移到 1: ... 列=['id', 'name']"。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 两个人同时点审批怎么办？</summary>
+<details><summary>1. Alembic 怎么知道该执行哪些迁移？</summary>
 
-提交带版本号做乐观锁（UPDATE ... WHERE version = ?），只有一个成功，另一个返回 409 并显示已被谁处理。
-
-</details>
-
-<details><summary>2. 用户连点或网络重试怎么办？</summary>
-
-前端每次点击生成幂等键，重试用同一个；后端最先检查幂等键，见过就返回第一次的结果，不重复执行。
+数据库里的 alembic_version 表记着当前版本，迁移文件靠 down_revision 串成链，upgrade 执行当前版本之后的所有 upgrade。
 
 </details>
 
-<details><summary>3. 审批卡片要展示什么？</summary>
+<details><summary>2. 线上大表加一个 NOT NULL 列怎么做？</summary>
 
-要做什么（业务语言）、为什么（Agent 推理摘要）、风险等级、可修改的参数、倒计时，拒绝时必填原因反馈给 Agent。
+先加可空列，分批回填数据，再加 NOT NULL 约束；索引用 CREATE INDEX CONCURRENTLY。
+
+</details>
+
+<details><summary>3. 保存点有什么用？</summary>
+
+在事务里设存档点，失败时只回滚存档点之后的操作，外层事务可以继续，比如单个工具步骤失败但 Run 仍要记录状态。
 
 </details>
 
 ## 动手任务
 
-在今天的代码里加两个功能：① 支持 `decision="edit"`：带 `params`（比如改金额）后批准，事件里记录改了什么；② 加审批人权限：请求头带 `X-User`，发起人不能批准自己的高风险审批，返回 403。每个新功能各补一次 `call(...)` 并打印结果。再画一张前端按钮的状态图（idle / submitting / approved / rejected / conflict / expired）。
+在 YokeAgent 里 `alembic init -t async migrations`：① env.py 接上 `Base.metadata`，URL 从环境变量 `DATABASE_URL` 读；② autogenerate 出 agents / tasks 表的第一个迁移，人工检查后提交；③ 再加一个迁移给 agents 加 `description` 列；④ 本地执行 upgrade head → downgrade -1 → upgrade head，三次都成功。交付：两个迁移文件 + 三条命令的输出截图。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在设计 Agent 的人工审批功能（下面粘贴审批接口代码和前端卡片的设计）。请你扮演一个挑剔的产品经理 + 安全工程师，轮流从"审批人看不懂 / 点错""并发与重复提交""超时没人管""越权审批""审计追溯"这几个角度给我出场景题，每次一个，问我系统会怎么表现，我答完再指出漏洞的方向，不要直接给方案。
+我在学 Alembic 迁移和数据库事务。请你给我 3 个线上场景，让我说出迁移和事务方案：比如"给 1000 万行的 steps 表加一个非空列"、"一次 Agent 运行要写 run 和多个 step，中间某个工具失败"、"autogenerate 生成了 drop_column"。一次一个，听完我的方案后指出风险并追问，不要直接给标准方案。
 ```
 
 ## 完成标准（今天算学会的证据）

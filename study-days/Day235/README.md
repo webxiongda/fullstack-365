@@ -1,20 +1,21 @@
-# Day 235 · 小模型路由
+# Day 235 · Linux 常用命令与 Nginx 反向代理
 
-> 第 34 周 · 性能与成本 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-08-05（周四） ｜ 类型：课程日
+> 第 34 周 · 异步任务与部署 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-12（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能在评测集上比较"全用大模型 / 全用小模型 / 规则路由 / 级联"四种策略的成功率、成本和时延，并说清级联靠什么校验决定要不要升级到大模型
+**今天学完你要能做到**：能用常用 Linux 命令在服务器上排查问题，写出支持 HTTPS 和 SSE 的 Nginx 反向代理配置，分清 502 和 504
 
-**为什么值得学**：成本优化里收益最大的一招就是"简单步骤交给小模型"，面试官会追问"怎么判断简单、路由错了怎么办"；M34 的验收项"简单步骤路由到小模型"就是今天的内容
+**为什么值得学**：上线后出问题第一反应是上服务器看进程、端口、日志；Nginx 是所有流量的入口，SSE 流式输出被 Nginx 缓冲住是 AI 应用最常见的部署坑
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 四种路由策略怎么取舍？
-2. 级联的校验要满足什么？
+1. 线上接口不通，排查顺序？
+2. Nginx 代理 SSE 要注意什么？
+3. 502 和 504 的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,47 +23,91 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 模型路由 | 每个任务或每一步，先决定交给哪个模型做 |
-| 规则路由 | 按任务类型写死：FAQ、抽取、闲聊走小模型，其他走大模型 |
-| 分类器路由 | 用一个便宜的分类模型（或 Embedding + 小分类器）预测任务难度，再选模型 |
-| 级联 cascade | 先让小模型做，结果过校验就用，不过就升级给大模型重做 |
-| 确定性校验 | 不靠模型自己说"我有把握"，而是用 JSON Schema、参数校验、规则检查这类结果确定的方法判断 |
+| 反向代理 | 用户只访问 Nginx，Nginx 再把请求转给后面的应用，用户不知道后面有谁 |
+| upstream | Nginx 里定义的一组后端地址，可以做负载均衡 |
+| location | 按 URL 路径匹配规则，决定这个请求怎么处理 |
+| proxy_buffering | Nginx 是否先把后端响应攒起来再发给客户端，流式输出必须关掉 |
+| 502 / 504 | 502 是后端连不上或挂了；504 是后端太慢、超过了等待时间 |
+| systemd / journalctl | Linux 管理常驻服务的工具和看它日志的命令，类似 pm2 和 pm2 logs |
 
-**结论**：小模型通常便宜一个数量级、也更快，但只能稳定处理简单任务。**规则路由**最省，但"类型简单不等于题目简单"，会翻车；**级联**加上确定性校验最稳，代价是被升级的任务要付两次钱、等两次时间。生产里常见的组合是：规则先分流明显的简单任务，再用级联兜底，最后在评测集上用数字证明成功率没掉。
+**结论**：线上排查按"**进程在不在 → 端口通不通 → 日志说了什么 → 资源够不够**"的顺序。Nginx 负责 HTTPS、静态文件、反向代理和限流；配置 AI 接口时记住三件事：**传真实 IP、关缓冲、调大超时**。
 
-**1. 今天的四组数字**（10 个评测任务，假价格：小模型 0.3 分 / 次、大模型 4.0 分 / 次）：
+**1. 排查必备命令**
 
-| 策略 | 成功 | 总成本 | 平均时延 | 说明 |
-| --- | --- | --- | --- | --- |
-| all_large | 10/10 | 40.0 分 | 1800ms | 基线，最贵 |
-| all_small | 5/10 | 3.0 分 | 400ms | 便宜但一半做错 |
-| rule | 9/10 | 21.5 分 | 1100ms | "提取地址"被当成简单任务，翻车 |
-| cascade | 10/10 | 23.0 分 | 1300ms | 成功率不掉，成本降 42.5% |
+| 想知道什么 | 命令 |
+| --- | --- |
+| 进程在不在 | `ps aux \| grep uvicorn`、`docker compose ps`、`systemctl status nginx` |
+| 端口谁在监听 | `ss -lntp \| grep 8000`、`lsof -i :8000` |
+| 接口通不通 | `curl -i http://127.0.0.1:8000/health`（先在服务器本机测，再从外网测） |
+| 看日志 | `tail -f /var/log/nginx/error.log`、`docker compose logs -f --tail 100 api`、`journalctl -u nginx -f` |
+| 资源够不够 | `top` / `htop`（CPU）、`free -h`（内存）、`df -h`（磁盘）、`du -sh /var/lib/docker` |
+| 日志统计 | `awk '{print $9}' access.log \| sort \| uniq -c \| sort -rn`（按状态码计数，今天的 Python 代码做的就是这件事） |
+| 搜关键字 | `grep -n "Traceback" app.log \| tail`、`grep -c " 502 " access.log` |
+| 权限 | `chmod 600 .env`（只有自己能读写）、`chown -R app:app /opt/yoke` |
 
-级联比规则路由多花 1.5 分：有 5 个任务小模型校验没过，升级时先付了一次小模型的钱（5 × 0.3 = 1.5）。这笔"试错费"换来了零翻车。
+磁盘满是最隐蔽的故障：日志写不进去、数据库起不来。Docker 日志默认不轮转，要在 compose 里给服务配 `logging: { options: { max-size: "10m", max-file: "3" } }`。
 
-**2. 级联的关键是校验**：校验必须**便宜而且可靠**，否则就失去意义。常见做法：
+**2. YokeAgent 的 Nginx 配置**
 
-- **结构校验**：输出必须符合 JSON Schema（第 3 周的 Pydantic），工具参数必须通过类型和枚举检查。今天的假模型用 `valid_json` 模拟这一步。
-- **规则校验**：抽取出来的订单号要匹配正则、金额不能超过订单总额、引用的文档 ID 必须在检索结果里。
-- **评分校验**：用小的打分模型或 logprobs 判断置信度，成本高一些，也不够确定，只在没有结构校验时用。
+```
+upstream yoke_api {
+    server 127.0.0.1:8000;          # compose 里 Nginx 也是容器时写 api:8000
+    keepalive 32;
+}
+server {
+    listen 80;
+    server_name yoke.example.com;
+    return 301 https://$host$request_uri;          # HTTP 全部跳 HTTPS
+}
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name yoke.example.com;
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    client_max_body_size 20m;                      # 允许上传 20MB 的文档
 
-最危险的情况是"小模型做错了但校验通过"。今天的例子里这种情况不存在，所以 cascade 是 10/10；真实项目要在评测集上统计**校验漏判率**，漏判多就收紧校验或者把那类任务直接路由到大模型。
+    location = /health { proxy_pass http://yoke_api; access_log off; }
 
-**3. 在 Agent 里按"步骤"路由，而不只是按"任务"**：一个复杂任务里也有大量简单步骤。比如规划和最终回答用大模型，"从工具结果里抽出字段""把检索结果压缩成摘要""判断用户意图类别"交给小模型。M34 的验收标准写的就是"简单步骤路由到小模型"。
+    location /api/ {
+        proxy_pass http://yoke_api;                # 不带结尾斜杠：/api/agents 原样转发
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;   # 不传的话，应用里看到的 IP 全是 Nginx 的
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+    }
+    location /api/runs/ {                          # SSE 流式事件
+        proxy_pass http://yoke_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;                       # 关缓冲，否则前端要等全部生成完才一次性收到
+        proxy_cache off;
+        proxy_read_timeout 3600s;                  # 长连接，默认 60 秒会被断开 → 504
+    }
+    location / { root /var/www/yoke; try_files $uri /index.html; }   # 前端 SPA
+}
+```
 
-**4. 路由不能只看省钱**：
+改完先 `nginx -t` 检查语法，再 `nginx -s reload` 平滑重载。后端也可以在响应头里加 `X-Accel-Buffering: no`，单独关掉某个响应的缓冲。证书用 certbot / acme.sh 申请 Let's Encrypt，或者阿里云免费证书。
 
-- 门禁：路由策略本身也是一份配置，要走第 33 周的版本 + 评测 + 灰度流程，成功率下降超过阈值就不能上线。
-- 时延：级联升级的任务时延是"小 + 大"（今天是 400 + 1800ms），对实时对话场景可能不可接受，可以给这类入口直接走大模型。
-- 降级链：路由和模型网关（第 11 周）的 fallback 是两件事。路由是"按难度选"，fallback 是"模型挂了换一个"，代码里分开写，日志里分开记。
-- 线上看不到"难度"：今天评测集里的难度是人工标注的，线上只能看到类型和校验结果，所以线上路由的依据只能是类型、分类器和校验。
+**3. location 匹配规则（面试常考）**：`=` 精确匹配优先级最高；然后找最长的前缀，如果它带 `^~` 就直接用；否则按书写顺序试正则 `~` / `~*`，第一个命中的胜出；都不命中才用最长前缀。今天代码第二部分模拟了这套规则。
 
-**5. 前端类比**：级联很像 CDN 的边缘节点和回源：边缘能处理就直接返回，处理不了再回源站，回源的请求多走一段路。规则路由像按文件后缀决定缓存策略，大部分时候对，遇到特殊文件就会出问题。
+**4. proxy_pass 结尾斜杠**：`location /api/ { proxy_pass http://up; }` 转发 `/api/agents`；写成 `proxy_pass http://up/;` 会把 `/api/` 替换成 `/`，后端收到 `/agents`。很多 404 都是这个斜杠造成的。
 
-**在 YokeAgent 里**：每个步骤类型（plan / extract / summarize / answer）在 Agent 配置里写默认模型和是否启用级联；级联的校验函数和工具 Schema 复用同一套 Pydantic 模型；每次调用在 Span 上记录 `route.strategy`、`route.escalated`，仪表盘能看到小模型占比和升级率。
+**5. 502 和 504 怎么查**
 
-**面试这样答：**我按步骤做模型路由。明显简单的步骤，比如意图分类、字段抽取、结果摘要，用规则直接给小模型；拿不准的走级联，小模型先做，输出过 JSON Schema 和业务规则校验就采用，不过就升级大模型重做。在我们 10 条评测集上，全用大模型成本 40 分，级联 23 分，成功率都是 10/10；纯规则路由 21.5 分，但有一条"提取地址"翻车。路由策略本身也走版本、评测和灰度，同时监控升级率和校验漏判率。
+| 状态码 | 意思 | 先查什么 |
+| --- | --- | --- |
+| 502 Bad Gateway | Nginx 连不上后端，或后端连接被重置 | 后端进程挂了没有、端口对不对、容器是不是在重启（`docker compose ps`） |
+| 504 Gateway Timeout | 后端连上了但超过 proxy_read_timeout 还没响应 | 慢查询、调大模型太久、SSE 没调大超时 |
+| 499 | 客户端自己先断开了（Nginx 特有） | 前端超时太短、用户点了停止 |
+
+FastAPI 在 Nginx 后面时，用 `uvicorn --proxy-headers --forwarded-allow-ips="*"`（或只填 Nginx 的 IP），`request.client.host` 才是用户真实 IP，否则 M33 的登录限流会把所有人当成同一个 IP。
+
+**面试这样答：**线上排查我按进程、端口、日志、资源的顺序：ps 或 docker compose ps 看进程，ss -lntp 看端口，curl 在本机测接口，tail 和 docker logs 看日志，top、free、df 看资源。Nginx 做 HTTPS 终止和反向代理，要传 X-Real-IP 和 X-Forwarded-For，SSE 接口关掉 proxy_buffering 并调大 proxy_read_timeout。502 是后端连不上，先看进程和端口；504 是后端超时，先看慢请求和超时配置。
 
 ## 代码：一行一行敲
 
@@ -72,7 +117,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day235_model_routing.py` | **你的练习文件**，从空行开始自己敲 |
+| `day53_nginx_log.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -83,182 +128,205 @@ node study-days/day.js 235 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day235_model_routing.py
+python day53_nginx_log.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 11 | `def fake_model()` |
-| 17 | `def by_rule()` |
-| 21 | `def solve()` |
+| 39 | `def match()` |
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
+### 分段参考（共 6 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 小模型路由：全用大模型 / 全用小模型 / 规则路由 / 级联（小模型先做，校验不过再升级），比较成功率和成本
-PRICE = {"small": 0.3, "large": 4.0}                   # 每次调用的假价格（分）
-LATENCY = {"small": 400, "large": 1800}                # 每次调用的假耗时（ms）
+# ① 分析 Nginx access.log（等价于 awk / sort / uniq 那套命令）② 模拟 location 匹配规则
+import re
+from collections import Counter
 ```
 
-#### 第 2 段 · 原文件第 5～8 行
+#### 第 2 段 · 原文件第 5～17 行
 
 ```python
-# 评测任务：(名字, 类型, 难度 1～3)。真实项目里类型由意图分类给出，难度是评测集标注，线上看不到
-TASKS = [("问营业时间", "faq", 1), ("问退货政策", "faq", 1), ("提取订单号", "extract", 1), ("提取地址", "extract", 2),
-         ("闲聊问候", "chitchat", 1), ("总结工单", "summary", 2), ("多步退款", "agent", 3), ("对比套餐", "reason", 3),
-         ("改写邮件", "summary", 1), ("排查报错", "agent", 3)]
+# log_format 里加了 $request_time（秒），排查慢请求必备
+LOG = """\
+1.2.3.4 - - [12/Dec/2026:10:00:01 +0800] "GET /api/agents HTTP/1.1" 200 512 0.031
+1.2.3.4 - - [12/Dec/2026:10:00:02 +0800] "POST /api/login HTTP/1.1" 401 64 0.120
+5.6.7.8 - - [12/Dec/2026:10:00:02 +0800] "GET /api/agents/a1 HTTP/1.1" 200 256 0.012
+1.2.3.4 - - [12/Dec/2026:10:00:03 +0800] "POST /api/login HTTP/1.1" 429 48 0.002
+9.9.9.9 - - [12/Dec/2026:10:00:04 +0800] "POST /api/runs HTTP/1.1" 502 157 0.001
+5.6.7.8 - - [12/Dec/2026:10:00:05 +0800] "GET /api/runs/r1/events HTTP/1.1" 504 157 60.002
+1.2.3.4 - - [12/Dec/2026:10:00:06 +0800] "GET /health HTTP/1.1" 200 15 0.001
+5.6.7.8 - - [12/Dec/2026:10:00:07 +0800] "GET /api/agents HTTP/1.1" 200 512 0.045
+"""
+PAT = re.compile(r'(\S+) .*?"(\w+) (\S+) [^"]+" (\d{3}) \d+ ([\d.]+)')
+rows = [PAT.match(line).groups() for line in LOG.splitlines()]
 ```
 
-#### 第 3 段 · 原文件第 11～14 行
+#### 第 3 段 · 原文件第 19～25 行
 
 ```python
-def fake_model(model: str, difficulty: int) -> dict:
-    # 假模型：小模型只能稳定做难度 1；大模型都能做。输出带 JSON 是否合法，用来做确定性校验
-    ok = difficulty <= (3 if model == "large" else 1)
-    return {"ok": ok, "valid_json": ok or model == "large"}
+status = Counter(r[3] for r in rows)
+print("状态码:", dict(sorted(status.items())))
+print("请求最多的 IP:", Counter(r[0] for r in rows).most_common(1))
+print("5xx:", [(r[2], r[3]) for r in rows if r[3].startswith("5")])
+times = sorted(float(r[4]) for r in rows)
+p95 = times[min(len(times) - 1, int(len(times) * 0.95))]
+print("最慢请求:", max(rows, key=lambda r: float(r[4]))[2], "p95 耗时:", p95)
 ```
 
-#### 第 4 段 · 原文件第 17～18 行
+#### 第 4 段 · 原文件第 28～36 行
 
 ```python
-def by_rule(kind: str) -> str:
-    return "small" if kind in {"faq", "extract", "chitchat"} else "large"   # 简单类型走小模型
+# Nginx location 选择规则：= 精确 > ^~ 最长前缀 > 正则（按书写顺序）> 普通最长前缀
+LOCATIONS = [
+    ("=", "/health"),
+    ("^~", "/static/"),
+    ("~", r"\.(png|jpg)$"),
+    ("", "/api/"),
+    ("", "/api/runs/"),
+    ("", "/"),
+]
 ```
 
-#### 第 5 段 · 原文件第 21～29 行
+#### 第 5 段 · 原文件第 39～50 行
 
 ```python
-def solve(strategy: str, kind: str, difficulty: int) -> tuple[bool, float, int, list[str]]:
-    if strategy == "cascade":
-        first = fake_model("small", difficulty)
-        if first["valid_json"]:                    # 校验通过（Schema / 规则 / 打分）就直接用
-            return first["ok"], PRICE["small"], LATENCY["small"], ["small"]
-        second = fake_model("large", difficulty)   # 校验失败：升级到大模型重做
-        return second["ok"], PRICE["small"] + PRICE["large"], LATENCY["small"] + LATENCY["large"], ["small", "large"]
-    model = {"all_large": "large", "all_small": "small"}.get(strategy) or by_rule(kind)
-    return fake_model(model, difficulty)["ok"], PRICE[model], LATENCY[model], [model]
+def match(uri: str) -> str:
+    for mod, p in LOCATIONS:
+        if mod == "=" and uri == p:
+            return f"= {p}"
+    prefixes = [(mod, p) for mod, p in LOCATIONS if mod in ("", "^~") and uri.startswith(p)]
+    longest = max(prefixes, key=lambda x: len(x[1]))
+    if longest[0] == "^~":
+        return f"^~ {longest[1]}"  # 命中 ^~ 就不再看正则
+    for mod, p in LOCATIONS:
+        if mod == "~" and re.search(p, uri):
+            return f"~ {p}"
+    return longest[1]
 ```
 
-#### 第 6 段 · 原文件第 32～39 行
+#### 第 6 段 · 原文件第 53～54 行
 
 ```python
-print(f"{'策略':<10}{'成功':>6}{'总成本(分)':>12}{'平均时延':>10}{'小模型占比':>10}")
-for strategy in ["all_large", "all_small", "rule", "cascade"]:
-    rows = [solve(strategy, kind, d) for _, kind, d in TASKS]
-    ok = sum(r[0] for r in rows)
-    cost = sum(r[1] for r in rows)
-    lat = sum(r[2] for r in rows) // len(rows)
-    small_only = sum(r[3] == ["small"] for r in rows)
-    print(f"{strategy:<12}{ok:>4}/10{cost:>12.1f}{lat:>10}ms{small_only:>10}/10")
-```
-
-#### 第 7 段 · 原文件第 41～42 行
-
-```python
-wrong = [name for name, kind, d in TASKS if by_rule(kind) == "small" and not fake_model("small", d)["ok"]]
-print("规则路由翻车的任务:", wrong, "→ 类型简单不等于题目简单，需要校验兜底")
+for uri in ["/health", "/static/logo.png", "/api/avatar.png", "/api/runs/r1/events", "/api/agents", "/about"]:
+    print(f"{uri:<22} -> location {match(uri)}")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-策略            成功      总成本(分)      平均时延     小模型占比
-all_large     10/10        40.0      1800ms         0/10
-all_small      5/10         3.0       400ms        10/10
-rule           9/10        21.5      1100ms         5/10
-cascade       10/10        23.0      1300ms         5/10
-规则路由翻车的任务: ['提取地址'] → 类型简单不等于题目简单，需要校验兜底
+状态码: {'200': 4, '401': 1, '429': 1, '502': 1, '504': 1}
+请求最多的 IP: [('1.2.3.4', 4)]
+5xx: [('/api/runs', '502'), ('/api/runs/r1/events', '504')]
+最慢请求: /api/runs/r1/events p95 耗时: 60.002
+/health                -> location = /health
+/static/logo.png       -> location ^~ /static/
+/api/avatar.png        -> location ~ \.(png|jpg)$
+/api/runs/r1/events    -> location /api/runs/
+/api/agents            -> location /api/
+/about                 -> location /
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 今天代码里 cascade 的总成本（23.0）为什么比 rule（21.5）高？
+```python
+# 按今天代码里的 location 配置
+match("/api/avatar.png")
+```
 
-- A. cascade 用了更多大模型
-- B. 被升级的 5 个任务先付了一次小模型的钱，5 × 0.3 = 1.5
-- C. cascade 的大模型更贵
+- A. location /api/
+- B. location ~ \.(png|jpg)$
+- C. location /
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。两种策略都有 5 个任务最终用大模型，但级联的升级任务多付了一次小模型调用。
+**正确答案：B**。最长前缀 /api/ 不带 ^~，所以还要试正则，正则命中就用正则。
 
 </details>
 
 ### 2. 先作答
 
-# 规则路由翻车的是哪个任务？为什么？
+前端 SSE 流式输出，本地正常，部署到 Nginx 后变成等很久一次性全部出现，最可能的原因？
 
-- A. 多步退款，因为类型是 agent
-- B. 提取地址，类型是 extract（简单）但难度是 2
-- C. 闲聊问候，因为小模型不会闲聊
+- A. 后端代码有 bug
+- B. Nginx 默认开着 proxy_buffering，把响应攒起来了
+- C. 浏览器不支持 SSE
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。规则只看类型，类型简单不等于题目简单，所以需要校验兜底。
+**正确答案：B**。要在 SSE 的 location 里关掉 proxy_buffering，或后端返回 X-Accel-Buffering: no。
 
 </details>
 
 ### 3. 先作答
 
-级联里决定"要不要升级到大模型"，最好用哪种校验？
+访问日志里一条 SSE 请求耗时 60.002 秒、状态码 504，原因是？
 
-- A. 让小模型自己说有没有把握
-- B. JSON Schema、参数校验、业务规则这类确定性检查
-- C. 随机抽一半升级
+- A. 后端进程挂了
+- B. 超过了默认 60 秒的 proxy_read_timeout
+- C. 客户端主动断开
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。校验要便宜且结果确定，模型自评不可靠。
+**正确答案：B**。504 是后端在超时时间内没有响应；SSE 长连接要把 proxy_read_timeout 调大。后端挂了是 502。
 
 </details>
 
-### 4. 先作答
+### 4. 看代码，猜输出
 
-# all_small 的成功数是？
+```python
+location /api/ { proxy_pass http://up/; }
+请求 /api/agents，后端收到的路径是？
+```
 
-- A. 5/10
-- B. 9/10
-- C. 10/10
+- A. /api/agents
+- B. /agents
+- C. /api/
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。小模型只能稳定做难度 1 的任务，10 个里有 5 个是难度 1。
+**正确答案：B**。proxy_pass 带了 URI（结尾斜杠），匹配到的 /api/ 会被替换成 /。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 四种路由策略怎么取舍？</summary>
+<details><summary>1. 线上接口不通，排查顺序？</summary>
 
-全大最稳最贵，全小最省但掉成功率；规则路由省但会把难的简单类型任务做错；级联 + 确定性校验成功率不掉，代价是升级任务付两次钱和两段时延。
+进程在不在（ps / docker compose ps）→ 端口有没有监听（ss -lntp）→ 本机 curl → 看日志 → 看 CPU、内存、磁盘。
 
 </details>
 
-<details><summary>2. 级联的校验要满足什么？</summary>
+<details><summary>2. Nginx 代理 SSE 要注意什么？</summary>
 
-便宜、结果确定，比如 JSON Schema、参数和业务规则检查；要在评测集上统计校验漏判率。
+关 proxy_buffering 和 proxy_cache，HTTP/1.1 + 清空 Connection 头，proxy_read_timeout 调大，传真实 IP。
+
+</details>
+
+<details><summary>3. 502 和 504 的区别？</summary>
+
+502 是 Nginx 连不上后端或连接被重置，先查进程和端口；504 是后端超过超时时间没响应，先查慢请求和超时配置。
 
 </details>
 
 ## 动手任务
 
-在今天代码上加一个"规则 + 级联"的混合策略 `hybrid`：faq / chitchat 直接用小模型，agent / reason 直接用大模型，其他类型走级联。打印它的成功数、总成本、平均时延，和四种策略放在同一张表里。再写两句话：hybrid 比 cascade 省在哪、在什么情况下会比 cascade 差。交付：代码 + 输出 + 结论。
+① 在本机或 ECS 上用 `ss -lntp`、`lsof -i` 找出你的 FastAPI 和 Redis 监听在哪个端口，截图；② 给今天的日志分析脚本加两个统计：每个路径的平均耗时、耗时超过 1 秒的请求列表；③ 在 `LOCATIONS` 里加一条 `("~*", r"\.(css|js)$")`（不区分大小写），让 `/static/APP.JS` 和 `/assets/APP.JS` 分别匹配到正确的 location，写出你的判断依据。交付：截图 + 代码 + 输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天比较了全大模型、全小模型、规则路由和级联四种模型路由策略的成功率、成本和时延（代码和输出粘贴在下面）。请你扮演 Agent 平台的面试官追问我：怎么判断一个步骤"简单"、级联的校验怎么设计、校验通过但结果是错的怎么发现、路由和模型 fallback 有什么区别、路由策略上线前怎么证明不掉成功率。一次一个问题，我答完后点评，给提示，不要直接给答案。
+我刚学了 Linux 排查命令和 Nginx 反向代理。请你模拟一次线上故障演练：你描述现象（比如"用户反馈页面打开报 502"），我说我会执行什么命令，你告诉我命令的输出，我再决定下一步，直到我找到根因。一次只给一步信息，不要提前透露根因。演练结束后点评我的排查顺序。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 235 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

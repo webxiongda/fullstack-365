@@ -1,6 +1,20 @@
-[普通调用] 建议看看天气预报再决定。 | 调用次数 1
-[写死流程] 明天小雨 12 度，建议改期。 | 调用次数 2
-[Agent]
-  第 1 步 -> list_events({'date': '明天'}) = [{'time': '15:00', 'title': '户外团建'}]
-  第 2 步 -> get_weather({'city': '武汉'}) = {'city': '武汉', 'weather': '小雨', 'temp': 12}
-[Agent] 明天 15:00 有户外团建，但武汉小雨 12 度，建议改到室内或改期。 | 调用次数 3
+== maxSteps = 6 ==
+[1] Thought: 要比较两地，先查深圳气温
+    Action: weather(深圳)
+    Observation: 28
+[2] Thought: 再查北京气温
+    Action: weather(北京)
+    Observation: 12
+[3] Thought: 两个数都有了，算差值
+    Action: calc(28 - 12)
+    Observation: 16
+[4] Thought: 信息够了，直接回答
+Final: 深圳比北京高 16 度
+== maxSteps = 2 ==
+[1] Thought: 要比较两地，先查深圳气温
+    Action: weather(深圳)
+    Observation: 28
+[2] Thought: 再查北京气温
+    Action: weather(北京)
+    Observation: 12
+Final: 超过最大步数 2，停止并返回已知信息

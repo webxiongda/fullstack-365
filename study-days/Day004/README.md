@@ -1,21 +1,21 @@
-# Day 004 · 函数：默认参数陷阱、*args / **kwargs、作用域
+# Day 004 · 控制流、数组与方法值传递
 
-> 第 1 周 · Python 速通（对照 TS） ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2026-12-17（周四） ｜ 类型：课程日
+> 第 1 周 · Java 语法速通（对照 TS） ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2026-12-24（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会写带默认值、*args / **kwargs、仅关键字参数的函数，能解释默认参数陷阱和 LEGB 作用域规则
+**今天学完你要能做到**：理解包装类、自动装箱 / 拆箱，避开 Integer 缓存和拆箱 NPE 两个坑
 
-**为什么值得学**：Agent 的工具函数签名、装饰器、框架回调都建立在函数参数机制上；"可变默认参数"是 Python 面试出现频率最高的坑题
+**为什么值得学**：集合里只能放包装类；Long 类型 ID 用 == 比较、Map.get 拆箱 NPE 都是真实线上 bug
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 为什么不能用可变对象做默认参数？
-2. *args 和 **kwargs 分别是什么类型？
-3. 什么时候会出现 UnboundLocalError？
+1. int 和 Integer 的区别？
+2. Integer a=128, b=128; a==b？
+3. 自动拆箱有什么坑？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,68 +23,25 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 位置参数 | 按顺序传的参数：f(1, 2) |
-| 关键字参数 | 按名字传的参数：f(a=1, b=2)，顺序随意，JS 只能靠传对象模拟 |
-| *args | 把多出来的位置参数收集成 tuple，相当于 JS 的 ...rest |
-| **kwargs | 把多出来的关键字参数收集成 dict |
-| 作用域 LEGB | 找变量的顺序：Local 本函数 → Enclosing 外层函数 → Global 模块 → Built-in 内置 |
-| nonlocal / global | 声明"我要改的是外层 / 模块级的那个变量" |
-| 一等公民 | 函数可以赋值、当参数、当返回值，和 JS 一样 |
+| import java.util.* | 导入 java.util 包下所有类，类似 import * from，java.lang 包不用导 |
+| List`<Integer>` | 尖括号是泛型，表示"装 Integer 的列表"，同 TS 的 Array`<number>` |
+| ArrayList | 可变长数组，最接近 JS 的数组；第 15 天细讲 |
+| Map / HashMap | 键值对容器，Map 是接口，HashMap 是实现，类似 JS 的 Map |
+| try / catch | 捕获异常，和 JS 的 try/catch 一样；第 22 天细讲 |
 
-**结论**：Python 函数的参数比 JS 灵活（关键字参数、仅位置 / 仅关键字），但有一个和 JS 正好相反的规则：**默认值只在定义函数时计算一次**。
+#### 核心讲解
 
-#### 1. 默认参数陷阱（必考）
+每个基本类型都有对应的包装类：`int→Integer`、`long→Long`、`double→Double`、`boolean→Boolean`、`char→Character`。
 
-```
-def add_step(step, history=[]):   # [] 在 def 执行时就创建好了
-    history.append(step)
-    return history
+- **自动装箱**：`Integer x = 5;` 实际是 `Integer.valueOf(5)`。
+- **自动拆箱**：`int y = x;` 实际是 `x.intValue()`，x 为 null 时抛 NPE。
+- **缓存**：Integer / Long 对 -128～127 缓存，范围内 == 为 true，超出为 false。
+- `Long.equals(Integer)` 为 false：类型不同，equals 直接返回 false。注意 `1000` 不带 L 是 int 字面量，传给 equals 时被装箱成 **Integer**，所以 `id.equals(1000)` 也是 false，要写 `id.equals(1000L)`。
+- `list.remove(1)` 按下标删；`list.remove(Integer.valueOf(1))` 按值删。原因：List 有 `remove(int index)` 和 `remove(Object o)` 两个重载，传 int 能精确匹配 remove(int)，编译器不会去装箱。
 
-add_step("plan")   # ['plan']
-add_step("act")    # ['plan', 'act']  ← 上次的还在
-```
+结论：**包装类比较一律用 equals**；从 Map 取数用 `getOrDefault`。
 
-- **原因**：`def` 是一条执行语句，执行时把默认值算好存在函数对象的 `__defaults__` 里。之后每次调用不传 history，用的都是这同一个列表。
-- **和 JS 相反**：JS 的 `function f(h = [])` 每次调用都会重新求值，得到新数组。所以前端转 Python 特别容易踩。
-- **正确写法**：用 `None` 当哨兵，`history: list[str] | None = None`，函数里 `if history is None: history = []`。
-- dict、set、自定义对象做默认值同理。ruff 的 B006 规则会直接报出来，第 3 周接上 ruff 后就不会漏。
-
-#### 2. 参数的五种形态
-
-```
-def run(task, /, model="gpt", *tools, max_steps=5, **extra):
-#       ↑仅位置  ↑普通          ↑收集位置  ↑仅关键字     ↑收集关键字
-```
-
-| 写法 | 含义 | 用途 |
-| --- | --- | --- |
-| `/` 之前 | 只能按位置传 | 参数名以后想改也不影响调用方 |
-| `*args` | 多余位置参数 → tuple | 不定数量的输入，如 `print(*values)` |
-| 单独一个 `*` 或 *args 之后 | 只能按关键字传 | 布尔开关、配置项，强制写 `dry_run=True`，可读性高 |
-| `**kwargs` | 多余关键字参数 → dict | 透传参数，装饰器里最常用 |
-
-- 调用时 `*` / `**` 反过来是**展开**：`f(*[1, 2], **{"mode": "fast"})`，相当于 JS 的 `f(...arr)`，而 `**` 展开 dict 在 JS 里没有直接对应。
-- 规则顺序：位置参数必须在关键字参数前面，`f(a=1, 2)` 是语法错误。
-- 传参方式和 JS 一样是"传对象引用"：函数里给参数重新赋值不影响外面，但修改参数指向的 list 会影响外面。
-
-#### 3. 作用域：LEGB 和 UnboundLocalError
-
-- 读变量按 L → E → G → B 的顺序找，所以函数里可以直接读全局变量。
-- **关键规则**：只要函数体里**对某个名字赋值**（包括 `+=`），Python 在编译时就把它当成局部变量。于是 `total += 1` 会先读局部的 total，此时还没赋值，抛 `UnboundLocalError`。JS 里对应的是 let 的暂时性死区。
-- 要改模块级变量写 `global total`，要改外层函数的变量写 `nonlocal count`。实际项目里尽量少用 global，把状态放进对象或参数里。
-- **if / for / while 不会创建新作用域**（函数、类、推导式才会）：for 循环结束后循环变量还能访问，行为像 JS 的 var，不像 let。
-
-#### 4. 函数是对象
-
-- 可以放进 dict 做分发表：`handlers = {"search": search, "read": read}`，然后 `handlers[name](arg)`，这就是最简单的工具路由。
-- `lambda` 只能写**一个表达式**，不能有语句和多行，比 JS 箭头函数弱很多；逻辑稍复杂就用 def。
-- 函数第一行的字符串是 **docstring**，通过 `fn.__doc__` 读取。后面做工具调用时，工具的描述就从 docstring 和类型注解自动生成。
-
-#### 在 YokeAgent 里用在哪
-
-工具函数签名统一写成 `def tool(query: str, *, limit: int = 5) -> str`：业务参数按位置，配置项强制关键字。执行器透传参数时用 `**kwargs`；记录调用历史的 list 绝不能当默认参数，否则不同用户的运行会串数据。
-
-**面试这样答：**默认参数在 def 执行时只求值一次，保存在函数对象上，所以可变默认值会在多次调用之间共享，正确做法是用 None 做默认值再在函数内新建。*args 收集多余位置参数为 tuple，**kwargs 收集多余关键字参数为 dict，单独的星号之后是仅关键字参数。变量查找按 LEGB，函数里对变量赋值会让它成为局部变量，要改外层变量需要 nonlocal 或 global。
+**面试这样答：**int 是基本类型，默认 0；Integer 是包装类，默认 null，能放进集合。自动装箱调用 valueOf，Integer 缓存了 -128～127，所以包装类比较必须用 equals。自动拆箱时如果是 null 会抛 NullPointerException，常见于 Map.get 和数据库可空字段。
 
 ## 代码：一行一行敲
 
@@ -93,8 +50,8 @@ def run(task, /, model="gpt", *tools, max_steps=5, **extra):
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day04_functions.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Boxing.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -105,180 +62,66 @@ node study-days/day.js 4 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day04_functions.py
+java Boxing.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 4 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 5 | `# 1.` |
-| 6 | `def add_step_bad()` |
-| 15 | `def add_step()` |
-| 25 | `# 2.` |
-| 26 | `def call_tool()` |
-| 38 | `# 3.` |
-| 39 | `def run_agent()` |
-| 49 | `# 4.` |
-| 53 | `def bump_bad()` |
-| 63 | `def make_counter()` |
-| 66 | `def inc()` |
-| 77 | `# 5.` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 18 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 第 4 天：函数——默认参数陷阱、*args / **kwargs、作用域
-from collections.abc import Callable
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 5～8 行
+#### 第 2 段 · 原文件第 3～10 行
 
-```python
-# 1. 默认参数陷阱：默认值在 def 执行时只算一次，所有调用共用同一个 list
-def add_step_bad(step: str, history: list[str] = []) -> list[str]:
-    history.append(step)
-    return history
+```java
+public class Boxing {
+    public static void main(String[] args) {
+        Long a = 127L, b = 127L;
+        Long c = 1000L, d = 1000L;
+        System.out.println(a == b);
+        System.out.println(c == d);
+        System.out.println(c.equals(d));
+        System.out.println(c.equals(1000));
 ```
 
-#### 第 3 段 · 原文件第 11 行
+#### 第 3 段 · 原文件第 12～16 行
 
-```python
-print(add_step_bad("plan"), add_step_bad("act"))
+```java
+        List<Integer> list = new ArrayList<>(List.of(10, 20, 30));
+        list.remove(1);
+        System.out.println(list);
+        list.remove(Integer.valueOf(10));
+        System.out.println(list);
 ```
 
-#### 第 4 段 · 原文件第 14～19 行
+#### 第 4 段 · 原文件第 18～27 行
 
-```python
-# 正确写法：用 None 做哨兵，函数里再新建
-def add_step(step: str, history: list[str] | None = None) -> list[str]:
-    if history is None:
-        history = []
-    history.append(step)
-    return history
-```
-
-#### 第 5 段 · 原文件第 22 行
-
-```python
-print(add_step("plan"), add_step("act"))
-```
-
-#### 第 6 段 · 原文件第 25～27 行
-
-```python
-# 2. *args 收集多余的位置参数（tuple），**kwargs 收集多余的关键字参数（dict）
-def call_tool(name: str, *args: int, **kwargs: str) -> str:
-    return f"{name} args={args} kwargs={kwargs}"
-```
-
-#### 第 7 段 · 原文件第 30 行
-
-```python
-print(call_tool("add", 1, 2, mode="fast"))
-```
-
-#### 第 8 段 · 原文件第 32～35 行
-
-```python
-# 调用时 * 和 ** 反过来是"展开"，类似 JS 的 ...
-nums = [3, 4]
-opts = {"mode": "safe"}
-print(call_tool("add", *nums, **opts))
-```
-
-#### 第 9 段 · 原文件第 38～40 行
-
-```python
-# 3. / 之前只能按位置传，* 之后只能按关键字传
-def run_agent(task: str, /, *, max_steps: int = 5, dry_run: bool = False) -> str:
-    return f"{task}: max_steps={max_steps}, dry_run={dry_run}"
-```
-
-#### 第 10 段 · 原文件第 43～47 行
-
-```python
-print(run_agent("写周报", max_steps=3))
-try:
-    run_agent("写周报", 3)  # 第二个参数只能写 max_steps=3
-except TypeError as e:
-    print("TypeError:", e)
-```
-
-#### 第 11 段 · 原文件第 49～50 行
-
-```python
-# 4. 作用域 LEGB：Local -> Enclosing -> Global -> Built-in
-total = 0
-```
-
-#### 第 12 段 · 原文件第 53～57 行
-
-```python
-def bump_bad() -> None:
-    try:
-        total += 1  # 函数里有赋值，total 就被当成局部变量
-    except UnboundLocalError as e:
-        print("UnboundLocalError:", e)
-```
-
-#### 第 13 段 · 原文件第 60 行
-
-```python
-bump_bad()
-```
-
-#### 第 14 段 · 原文件第 63～64 行
-
-```python
-def make_counter() -> Callable[[], int]:
-    count = 0
-```
-
-#### 第 15 段 · 原文件第 66～69 行
-
-```python
-    def inc() -> int:
-        nonlocal count  # 改外层函数的变量要声明 nonlocal
-        count += 1
-        return count
-```
-
-#### 第 16 段 · 原文件第 71 行
-
-```python
-    return inc
-```
-
-#### 第 17 段 · 原文件第 74～75 行
-
-```python
-counter = make_counter()
-print(counter(), counter(), counter())
-```
-
-#### 第 18 段 · 原文件第 77～79 行
-
-```python
-# 5. 函数是一等公民：可以当参数、放进 dict
-handlers = {"double": lambda x: x * 2, "square": lambda x: x**2}
-print({name: fn(5) for name, fn in handlers.items()})
+```java
+        Map<String, Integer> stock = new HashMap<>();
+        try {
+            int n = stock.get("apple");
+        } catch (NullPointerException e) {
+            System.out.println("NPE: 拆箱 null");
+        }
+        int safe = stock.getOrDefault("apple", 0);
+        System.out.println(safe);
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-['plan', 'act'] ['plan', 'act']
-['plan'] ['act']
-add args=(1, 2) kwargs={'mode': 'fast'}
-add args=(3, 4) kwargs={'mode': 'safe'}
-写周报: max_steps=3, dry_run=False
-TypeError: run_agent() takes 1 positional argument but 2 were given
-UnboundLocalError: cannot access local variable 'total' where it is not associated with a value
-1 2 3
-{'double': 10, 'square': 25}
+true
+false
+true
+false
+[10, 30]
+[30]
+NPE: 拆箱 null
+0
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -286,107 +129,81 @@ UnboundLocalError: cannot access local variable 'total' where it is not associat
 ### 1. 看代码，猜输出
 
 ```python
-def f(a, b=[]):
-    b.append(a)
-    return len(b)
-
-print(f(1), f(2), f(3, []))
+Integer x = 128, y = 128;
+System.out.println(x == y);
 ```
 
-- A. 1 1 1
-- B. 1 2 1
-- C. 1 2 3
+- A. true
+- B. false
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。前两次共用同一个默认列表；第三次传了新列表，所以是 1。
+**正确答案：B**。超出 -128～127 缓存范围，是两个不同对象。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-def h(*args, **kw):
-    return len(args), sorted(kw)
-
-print(h(1, 2, a=3, b=4))
+Integer v = null;
+int w = v;
 ```
 
-- A. (4, [])
-- B. (2, ['a', 'b'])
-- C. (2, [3, 4])
+- A. w = 0
+- B. w = null
+- C. NullPointerException
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。1、2 进 args；a、b 进 kw，sorted(dict) 排序的是键。
+**正确答案：C**。拆箱会调用 v.intValue()。
 
 </details>
 
 ### 3. 看代码，猜输出
 
 ```python
-total = 0
-def bump():
-    total += 1
-bump()
+Long id = 1000L;
+System.out.println(id.equals(1000));
 ```
 
-- A. total 变成 1
-- B. UnboundLocalError
-- C. 什么都不发生
+- A. true
+- B. false
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。函数里对 total 赋值，它被当成局部变量；+= 要先读它，此时还没赋值。需要 global total。
-
-</details>
-
-### 4. 看代码，猜输出
-
-```python
-def run(task, *, dry_run=False): ...
-
-下面哪个调用合法？
-```
-
-- A. run("a", True)
-- B. run("a", dry_run=True)
-- C. run(task="a", True)
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。* 之后的参数只能按关键字传；位置参数也不能写在关键字参数后面。
+**正确答案：B**。1000 被装箱成 Integer，Long.equals 类型不同直接返回 false。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 为什么不能用可变对象做默认参数？</summary>
+<details><summary>1. int 和 Integer 的区别？</summary>
 
-默认值在 def 执行时只算一次，存在函数对象上，多次调用共用同一个对象；用 None 做哨兵，函数里再新建。
-
-</details>
-
-<details><summary>2. *args 和 **kwargs 分别是什么类型？</summary>
-
-*args 是 tuple，收集多余位置参数；**kwargs 是 dict，收集多余关键字参数。调用时 * / ** 表示展开。
+int 是基本类型，默认 0，不能为 null；Integer 是对象，默认 null，能放进集合。
 
 </details>
 
-<details><summary>3. 什么时候会出现 UnboundLocalError？</summary>
+<details><summary>2. Integer a=128, b=128; a==b？</summary>
 
-函数里对一个名字赋值，它就成了局部变量；赋值前先读它就报错。改外层变量要 nonlocal / global。
+false。缓存范围只有 -128～127。
+
+</details>
+
+<details><summary>3. 自动拆箱有什么坑？</summary>
+
+包装类为 null 时拆箱抛 NPE，常见于 Map.get、数据库可空字段。
 
 </details>
 
 ## 动手任务
 
-写 `tool_call.py`：① 定义 `def call_tool(name: str, /, *args: str, timeout: float = 10, **options: str) -> str`，返回一段描述调用的字符串。② 用一个 dict 做分发表，注册 `upper` 和 `reverse` 两个工具函数，`call_tool` 按名字查表执行。③ 写一个 `make_history()` 闭包，每次调用 `record(step)` 返回当前全部记录，验证两个 history 之间互不影响。④ 故意写一个可变默认参数的版本，用 `uvx ruff check --select B006` 看它能不能被检查出来。
+写 `Stock.java`：用 `Map` 存库存，实现 `static int take(Map m, String sku, int n)`，库存不足或商品不存在时返回 -1，成功返回剩余库存。不允许出现 NPE。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Python 函数参数和作用域。请出 4 道题考我：默认参数陷阱、*args/**kwargs 展开、仅关键字参数、UnboundLocalError，每题先让我预测输出，再让我解释原因。我答错时给提示让我重新推理，不要直接说答案。最后问我一个"Python 和 JS 默认参数有什么区别"的面试题并点评我的回答。
+我写了一段 Java 代码，请只指出可能的 bug 位置和原因，不要直接给修复后的代码：
+（把你的 Stock.java 粘贴在这里）
 ```
 
 ## 完成标准（今天算学会的证据）

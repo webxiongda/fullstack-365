@@ -1,21 +1,20 @@
-# Day 270 · 分布式：CAP、一致性与分布式事务
+# Day 270 · 小模型路由
 
-> 第 39 周 · 后端深度补强 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-09（周四） ｜ 类型：课程日
+> 第 39 周 · 性能与成本优化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-09-16（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用自己的话讲清 CAP、常见一致性模型，对比 2PC、TCC、Saga、本地消息表四种分布式事务方案，并用代码实现带补偿重试和幂等的 Saga
+**今天学完你要能做到**：能在评测集上比较"全用大模型 / 全用小模型 / 规则路由 / 级联"四种策略的成功率、成本和时延，并说清级联靠什么校验决定要不要升级到大模型
 
-**为什么值得学**："跨服务怎么保证一致性"是系统设计和后端面试的压轴题；Agent 执行一串有副作用的工具（冻结配额、建沙箱、部署、发通知）本质上就是一个 Saga，失败了要能撤回
+**为什么值得学**：成本优化里收益最大的一招就是"简单步骤交给小模型"，面试官会追问"怎么判断简单、路由错了怎么办"；M39 的验收项"简单步骤路由到小模型"就是今天的内容
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 2PC、TCC、Saga 怎么选？
-2. Saga 补偿有什么要求？
-3. CAP 怎么理解？
+1. 四种路由策略怎么取舍？
+2. 级联的校验要满足什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,53 +22,47 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| CAP | 网络分区（P）发生时，一致性（C）和可用性（A）只能保一个 |
-| 强一致 / 线性一致 | 写成功后，任何人马上读都是新值，像只有一份数据 |
-| 最终一致 | 短时间内不同地方读到的可能不同，但不再写的话最终会一样 |
-| 2PC 两阶段提交 | 协调者先问所有参与者"能提交吗"，都说能才统一提交 |
-| TCC | Try 预留资源、Confirm 确认、Cancel 释放，三个接口都由业务自己写 |
-| Saga | 把长事务拆成一串本地事务，每步配一个补偿动作，失败时倒着补偿 |
-| 补偿 compensation | 用一个新操作抵消之前操作的效果（退款、释放、关闭），而不是数据库回滚 |
-| Raft / 多数派 | 写入超过半数节点才算成功，etcd、Kafka KRaft 都用它保证强一致 |
+| 模型路由 | 每个任务或每一步，先决定交给哪个模型做 |
+| 规则路由 | 按任务类型写死：FAQ、抽取、闲聊走小模型，其他走大模型 |
+| 分类器路由 | 用一个便宜的分类模型（或 Embedding + 小分类器）预测任务难度，再选模型 |
+| 级联 cascade | 先让小模型做，结果过校验就用，不过就升级给大模型重做 |
+| 确定性校验 | 不靠模型自己说"我有把握"，而是用 JSON Schema、参数校验、规则检查这类结果确定的方法判断 |
 
-**结论**：分布式系统里网络一定会出问题，所以 CAP 实际是在问"**出问题时你选报错还是选返回可能旧的数据**"。跨服务事务基本不用 2PC 这种强一致方案，互联网业务主流是**最终一致**：本地消息表 / Outbox + MQ + 幂等，或者 Saga 补偿；资金类强要求用 TCC。
+**结论**：小模型通常便宜一个数量级、也更快，但只能稳定处理简单任务。**规则路由**最省，但"类型简单不等于题目简单"，会翻车；**级联**加上确定性校验最稳，代价是被升级的任务要付两次钱、等两次时间。生产里常见的组合是：规则先分流明显的简单任务，再用级联兜底，最后在评测集上用数字证明成功率没掉。
 
-**1. CAP 和一致性模型**
+**1. 今天的四组数字**（10 个评测任务，假价格：小模型 0.3 分 / 次、大模型 4.0 分 / 次）：
 
-- CP：分区时宁可不可用也不返回错的数据，比如 etcd、ZooKeeper，写入要多数派确认。
-- AP：分区时继续服务，数据之后再对齐，比如 Redis 主从（异步复制）、DNS、CDN。
-- PACELC 补充：没有分区时（E），还要在**延迟（L）和一致性（C）**之间取舍，同步复制更一致但更慢。
-- 常用的中间档：**读己之写**（用户自己刚改的必须马上看到，别人可以晚一点），实现方法是写完一段时间内读主库。前端类比：乐观更新 UI 先显示新值，就是在给用户"读己之写"的体验。
-
-**2. 四种分布式事务方案**
-
-| 方案 | 怎么做 | 一致性 | 问题 | 适合 |
+| 策略 | 成功 | 总成本 | 平均时延 | 说明 |
 | --- | --- | --- | --- | --- |
-| 2PC / XA | prepare 全部成功再 commit | 强一致 | 同步阻塞；协调者挂了参与者一直锁着资源 | 同一个团队控制的少数数据库 |
-| TCC | Try 冻结 → Confirm 扣减 / Cancel 解冻 | 最终一致，隔离性好（资源已预留） | 每个业务写三个接口；要处理空回滚、悬挂、幂等 | 资金、库存、额度 |
-| Saga | 依次执行本地事务，失败倒序补偿 | 最终一致，**没有隔离**（中间状态别人看得见） | 补偿要幂等、要能重试；有些操作补偿不了 | 长流程、跨多个服务 |
-| 本地消息表 / Outbox | 业务和消息同事务写，异步投递，下游幂等 | 最终一致 | 下游失败要重试到成功，不能回滚上游 | "上游成功了下游一定要跟上"的场景 |
+| all_large | 10/10 | 40.0 分 | 1800ms | 基线，最贵 |
+| all_small | 5/10 | 3.0 分 | 400ms | 便宜但一半做错 |
+| rule | 9/10 | 21.5 分 | 1100ms | "提取地址"被当成简单任务，翻车 |
+| cascade | 10/10 | 23.0 分 | 1300ms | 成功率不掉，成本降 42.5% |
 
-PostgreSQL 支持 `PREPARE TRANSACTION` 做 2PC 参与者，但默认 `max_prepared_transactions = 0` 是关的，官方也提醒悬挂的 prepared 事务会一直持有锁。
+级联比规则路由多花 1.5 分：有 5 个任务小模型校验没过，升级时先付了一次小模型的钱（5 × 0.3 = 1.5）。这笔"试错费"换来了零翻车。
 
-**3. Saga 的两种写法**
+**2. 级联的关键是校验**：校验必须**便宜而且可靠**，否则就失去意义。常见做法：
 
-- **编排（orchestration）**：一个协调者按顺序调各个服务、记录进度、决定补偿。今天的代码就是这种，流程集中、好排查。
-- **协同（choreography）**：每个服务听上一个的事件自己做下一步，没有中心，服务多了很难看清全局。
+- **结构校验**：输出必须符合 JSON Schema（第 29 周的 Pydantic），工具参数必须通过类型和枚举检查。今天的假模型用 `valid_json` 模拟这一步。
+- **规则校验**：抽取出来的订单号要匹配正则、金额不能超过订单总额、引用的文档 ID 必须在检索结果里。
+- **评分校验**：用小的打分模型或 logprobs 判断置信度，成本高一些，也不够确定，只在没有结构校验时用。
 
-**4. 今天代码里的三个要点**
+最危险的情况是"小模型做错了但校验通过"。今天的例子里这种情况不存在，所以 cascade 是 10/10；真实项目要在评测集上统计**校验漏判率**，漏判多就收紧校验或者把那类任务直接路由到大模型。
 
-1. **倒序补偿**：deploy 失败后，先释放沙箱，再解冻配额，和执行顺序相反。
-2. **补偿必须重试到成功**：释放沙箱第 1 次超时，第 2 次成功。补偿不能"失败就算了"，重试多次仍失败要告警转人工。
-3. **补偿要幂等**：补偿消息可能被重复投递，`unfreeze_quota` 先查 Saga 日志，已经补偿过就跳过，所以重复补偿后配额还是 800。
+**3. 在 Agent 里按"步骤"路由，而不只是按"任务"**：一个复杂任务里也有大量简单步骤。比如规划和最终回答用大模型，"从工具结果里抽出字段""把检索结果压缩成摘要""判断用户意图类别"交给小模型。M39 的验收标准写的就是"简单步骤路由到小模型"。
 
-Saga 日志在生产里要**落库**：协调者崩溃重启后，读日志就知道做到哪一步、该继续还是该补偿，这和 LangGraph 的 Checkpoint 是同一个思路。
+**4. 路由不能只看省钱**：
 
-**5. TCC 的三个坑**：**空回滚**（Try 没执行就收到 Cancel，要能识别并直接返回成功）、**悬挂**（Cancel 先到、Try 后到，Try 要检查已取消就拒绝）、**幂等**（Confirm / Cancel 都可能重复调用）。Java 生态的 Seata 封装了 AT、TCC、Saga 模式，Python 生态一般自己实现。
+- 门禁：路由策略本身也是一份配置，要走第 33 周的版本 + 评测 + 灰度流程，成功率下降超过阈值就不能上线。
+- 时延：级联升级的任务时延是"小 + 大"（今天是 400 + 1800ms），对实时对话场景可能不可接受，可以给这类入口直接走大模型。
+- 降级链：路由和模型网关（第 19 周）的 fallback 是两件事。路由是"按难度选"，fallback 是"模型挂了换一个"，代码里分开写，日志里分开记。
+- 线上看不到"难度"：今天评测集里的难度是人工标注的，线上只能看到类型和校验结果，所以线上路由的依据只能是类型、分类器和校验。
 
-**在 YokeAgent 里**：一次 Run 调用多个有副作用的工具，就是 Saga。每个危险工具在 Tool Registry 里登记补偿动作（创建 PR ↔ 关闭 PR，发布 ↔ 回滚到上个版本，冻结配额 ↔ 解冻）；发邮件这种**补偿不了的操作**放在流程最后，并在执行前走人工审批（M18、M21）。Run 的每一步写入 steps 表，就是 Saga 日志。
+**5. 前端类比**：级联很像 CDN 的边缘节点和回源：边缘能处理就直接返回，处理不了再回源站，回源的请求多走一段路。规则路由像按文件后缀决定缓存策略，大部分时候对，遇到特殊文件就会出问题。
 
-**面试这样答：**CAP 说的是网络分区时一致性和可用性只能选一个，实际系统多数选最终一致，再对关键路径做读己之写。分布式事务我会按场景选：2PC 强一致但同步阻塞、协调者是单点，很少用在跨服务；资金和额度用 TCC，Try 先冻结资源，要处理空回滚、悬挂和幂等；长流程用 Saga，每步配补偿，失败倒序补偿，补偿必须幂等、重试到成功，Saga 日志落库支持崩溃后继续；"上游成功下游必须跟上"用 Outbox 加 MQ 加幂等。YokeAgent 里一串有副作用的工具调用就是按 Saga 设计的，补偿不了的操作放最后并要求人工审批。
+**在 YokeAgent 里**：每个步骤类型（plan / extract / summarize / answer）在 Agent 配置里写默认模型和是否启用级联；级联的校验函数和工具 Schema 复用同一套 Pydantic 模型；每次调用在 Span 上记录 `route.strategy`、`route.escalated`，仪表盘能看到小模型占比和升级率。
+
+**面试这样答：**我按步骤做模型路由。明显简单的步骤，比如意图分类、字段抽取、结果摘要，用规则直接给小模型；拿不准的走级联，小模型先做，输出过 JSON Schema 和业务规则校验就采用，不过就升级大模型重做。在我们 10 条评测集上，全用大模型成本 40 分，级联 23 分，成功率都是 10/10；纯规则路由 21.5 分，但有一条"提取地址"翻车。路由策略本身也走版本、评测和灰度，同时监控升级率和校验漏判率。
 
 ## 代码：一行一行敲
 
@@ -79,7 +72,7 @@ Saga 日志在生产里要**落库**：协调者崩溃重启后，读日志就�
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day270_saga.py` | **你的练习文件**，从空行开始自己敲 |
+| `day235_model_routing.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -90,274 +83,182 @@ node study-days/day.js 270 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day270_saga.py
+python day235_model_routing.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 10 | `class Step` |
-| 15 | `def freeze_quota()` |
-| 18 | `def unfreeze_quota()` |
-| 23 | `def create_sandbox()` |
-| 26 | `def release_sandbox()` |
-| 32 | `def deploy()` |
-| 37 | `def undo_deploy()` |
-| 44 | `def run_saga()` |
+| 11 | `def fake_model()` |
+| 17 | `def by_rule()` |
+| 21 | `def solve()` |
 
-### 分段参考（共 13 段，建议每段敲完保存一次）
+### 分段参考（共 7 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# Saga 编排模拟：每一步都有补偿动作，失败时按相反顺序补偿；补偿要幂等、可重试
-from collections.abc import Callable
-from dataclasses import dataclass
+# 小模型路由：全用大模型 / 全用小模型 / 规则路由 / 级联（小模型先做，校验不过再升级），比较成功率和成本
+PRICE = {"small": 0.3, "large": 4.0}                   # 每次调用的假价格（分）
+LATENCY = {"small": 400, "large": 1800}                # 每次调用的假耗时（ms）
 ```
 
-#### 第 2 段 · 原文件第 5～7 行
+#### 第 2 段 · 原文件第 5～8 行
 
 ```python
-state = {"quota": 1000, "sandboxes": set(), "deployed": []}  # 三个"服务"各自的数据
-log: list[str] = []  # Saga 日志：生产里落库，崩溃后靠它继续补偿
-flaky = {"release_sandbox": 1}  # 让"释放沙箱"第一次失败，演示补偿重试
+# 评测任务：(名字, 类型, 难度 1～3)。真实项目里类型由意图分类给出，难度是评测集标注，线上看不到
+TASKS = [("问营业时间", "faq", 1), ("问退货政策", "faq", 1), ("提取订单号", "extract", 1), ("提取地址", "extract", 2),
+         ("闲聊问候", "chitchat", 1), ("总结工单", "summary", 2), ("多步退款", "agent", 3), ("对比套餐", "reason", 3),
+         ("改写邮件", "summary", 1), ("排查报错", "agent", 3)]
 ```
 
-#### 第 3 段 · 原文件第 9～13 行
+#### 第 3 段 · 原文件第 11～14 行
 
 ```python
-@dataclass
-class Step:
-    name: str
-    action: Callable[[str], None]
-    compensate: Callable[[str], None]
+def fake_model(model: str, difficulty: int) -> dict:
+    # 假模型：小模型只能稳定做难度 1；大模型都能做。输出带 JSON 是否合法，用来做确定性校验
+    ok = difficulty <= (3 if model == "large" else 1)
+    return {"ok": ok, "valid_json": ok or model == "large"}
 ```
 
-#### 第 4 段 · 原文件第 15～16 行
+#### 第 4 段 · 原文件第 17～18 行
 
 ```python
-def freeze_quota(run: str) -> None:
-    state["quota"] -= 200
+def by_rule(kind: str) -> str:
+    return "small" if kind in {"faq", "extract", "chitchat"} else "large"   # 简单类型走小模型
 ```
 
-#### 第 5 段 · 原文件第 18～21 行
+#### 第 5 段 · 原文件第 21～29 行
 
 ```python
-def unfreeze_quota(run: str) -> None:
-    if f"comp_freeze_quota:{run}" in log:  # 幂等：已经补偿过就不再加一次
-        return
-    state["quota"] += 200
+def solve(strategy: str, kind: str, difficulty: int) -> tuple[bool, float, int, list[str]]:
+    if strategy == "cascade":
+        first = fake_model("small", difficulty)
+        if first["valid_json"]:                    # 校验通过（Schema / 规则 / 打分）就直接用
+            return first["ok"], PRICE["small"], LATENCY["small"], ["small"]
+        second = fake_model("large", difficulty)   # 校验失败：升级到大模型重做
+        return second["ok"], PRICE["small"] + PRICE["large"], LATENCY["small"] + LATENCY["large"], ["small", "large"]
+    model = {"all_large": "large", "all_small": "small"}.get(strategy) or by_rule(kind)
+    return fake_model(model, difficulty)["ok"], PRICE[model], LATENCY[model], [model]
 ```
 
-#### 第 6 段 · 原文件第 23～24 行
+#### 第 6 段 · 原文件第 32～39 行
 
 ```python
-def create_sandbox(run: str) -> None:
-    state["sandboxes"].add(run)
+print(f"{'策略':<10}{'成功':>6}{'总成本(分)':>12}{'平均时延':>10}{'小模型占比':>10}")
+for strategy in ["all_large", "all_small", "rule", "cascade"]:
+    rows = [solve(strategy, kind, d) for _, kind, d in TASKS]
+    ok = sum(r[0] for r in rows)
+    cost = sum(r[1] for r in rows)
+    lat = sum(r[2] for r in rows) // len(rows)
+    small_only = sum(r[3] == ["small"] for r in rows)
+    print(f"{strategy:<12}{ok:>4}/10{cost:>12.1f}{lat:>10}ms{small_only:>10}/10")
 ```
 
-#### 第 7 段 · 原文件第 26～30 行
+#### 第 7 段 · 原文件第 41～42 行
 
 ```python
-def release_sandbox(run: str) -> None:
-    if flaky["release_sandbox"] > 0:
-        flaky["release_sandbox"] -= 1
-        raise TimeoutError("sandbox 服务超时")
-    state["sandboxes"].discard(run)  # discard 本身幂等
-```
-
-#### 第 8 段 · 原文件第 32～35 行
-
-```python
-def deploy(run: str) -> None:
-    if run == "run-2":
-        raise RuntimeError("部署失败：镜像拉取超时")
-    state["deployed"].append(run)
-```
-
-#### 第 9 段 · 原文件第 37～38 行
-
-```python
-def undo_deploy(run: str) -> None:
-    pass  # 最后一步失败时它本身没生效，不用撤
-```
-
-#### 第 10 段 · 原文件第 40～42 行
-
-```python
-STEPS = [Step("freeze_quota", freeze_quota, unfreeze_quota),
-         Step("create_sandbox", create_sandbox, release_sandbox),
-         Step("deploy", deploy, undo_deploy)]
-```
-
-#### 第 11 段 · 原文件第 44～59 行
-
-```python
-def run_saga(run: str) -> str:
-    done: list[Step] = []
-    for step in STEPS:
-        try:
-            step.action(run)
-            log.append(f"{step.name}:{run}")
-            done.append(step)
-        except Exception as e:
-            print(f"  {step.name} 失败: {e}，开始补偿")
-            for s in reversed(done):  # 相反顺序补偿
-                for attempt in range(1, 4):  # 补偿不能放弃，只能重试（生产里还要告警转人工）
-                    try:
-                        s.compensate(run)
-                        log.append(f"comp_{s.name}:{run}")
-                        print(f"  补偿 {s.name} 成功（第 {attempt} 次）")
-                        break
-```
-
-#### 第 12 段 · 原文件第 60～63 行
-
-```python
-                    except TimeoutError as ce:
-                        print(f"  补偿 {s.name} 第 {attempt} 次失败: {ce}")
-            return "compensated"
-    return "succeeded"
-```
-
-#### 第 13 段 · 原文件第 65～71 行
-
-```python
-for run_id in ["run-1", "run-2"]:
-    print(f"{run_id}:")
-    print("  结果:", run_saga(run_id))
-    print(f"  配额={state['quota']} 沙箱={sorted(state['sandboxes'])} 已部署={state['deployed']}")
-unfreeze_quota("run-2")  # 模拟补偿消息被重复投递
-print("重复补偿后配额:", state["quota"])
-print("Saga 日志:", log)
+wrong = [name for name, kind, d in TASKS if by_rule(kind) == "small" and not fake_model("small", d)["ok"]]
+print("规则路由翻车的任务:", wrong, "→ 类型简单不等于题目简单，需要校验兜底")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-run-1:
-  结果: succeeded
-  配额=800 沙箱=['run-1'] 已部署=['run-1']
-run-2:
-  deploy 失败: 部署失败：镜像拉取超时，开始补偿
-  补偿 create_sandbox 第 1 次失败: sandbox 服务超时
-  补偿 create_sandbox 成功（第 2 次）
-  补偿 freeze_quota 成功（第 1 次）
-  结果: compensated
-  配额=800 沙箱=['run-1'] 已部署=['run-1']
-重复补偿后配额: 800
-Saga 日志: ['freeze_quota:run-1', 'create_sandbox:run-1', 'deploy:run-1', 'freeze_quota:run-2', 'create_sandbox:run-2', 'comp_create_sandbox:run-2', 'comp_freeze_quota:run-2']
+策略            成功      总成本(分)      平均时延     小模型占比
+all_large     10/10        40.0      1800ms         0/10
+all_small      5/10         3.0       400ms        10/10
+rule           9/10        21.5      1100ms         5/10
+cascade       10/10        23.0      1300ms         5/10
+规则路由翻车的任务: ['提取地址'] → 类型简单不等于题目简单，需要校验兜底
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# run-2 失败后，补偿的执行顺序是？
-```
+# 今天代码里 cascade 的总成本（23.0）为什么比 rule（21.5）高？
 
-- A. 先解冻配额，再释放沙箱
-- B. 先释放沙箱，再解冻配额
-- C. 只解冻配额
+- A. cascade 用了更多大模型
+- B. 被升级的 5 个任务先付了一次小模型的钱，5 × 0.3 = 1.5
+- C. cascade 的大模型更贵
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。补偿按执行顺序的反方向进行：最后成功的 create_sandbox 先补偿，freeze_quota 最后补偿。
+**正确答案：B**。两种策略都有 5 个任务最终用大模型，但级联的升级任务多付了一次小模型调用。
 
 </details>
 
 ### 2. 先作答
 
-# 代码最后重复调用 unfreeze_quota("run-2")，配额是？
+# 规则路由翻车的是哪个任务？为什么？
 
-- A. 800
-- B. 1000
-- C. 1200
+- A. 多步退款，因为类型是 agent
+- B. 提取地址，类型是 extract（简单）但难度是 2
+- C. 闲聊问候，因为小模型不会闲聊
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。补偿是幂等的：Saga 日志里已有 comp_freeze_quota:run-2，直接跳过，配额保持 800（只有 run-1 占用的 200）。
+**正确答案：B**。规则只看类型，类型简单不等于题目简单，所以需要校验兜底。
 
 </details>
 
 ### 3. 先作答
 
-Saga 和 TCC 最大的区别是？
+级联里决定"要不要升级到大模型"，最好用哪种校验？
 
-- A. Saga 是强一致的
-- B. TCC 的 Try 先预留资源，Saga 每一步直接提交、中间状态对外可见
-- C. TCC 不需要幂等
+- A. 让小模型自己说有没有把握
+- B. JSON Schema、参数校验、业务规则这类确定性检查
+- C. 随机抽一半升级
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Saga 没有隔离性，别人能看到中间状态；TCC 先冻结，隔离更好但要写三个接口。
+**正确答案：B**。校验要便宜且结果确定，模型自评不可靠。
 
 </details>
 
 ### 4. 先作答
 
-TCC 的"空回滚"指什么？
+# all_small 的成功数是？
 
-- A. Cancel 执行失败
-- B. Try 还没执行（比如超时没到）就收到了 Cancel
-- C. Confirm 执行了两次
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。Cancel 要能识别"没有对应的 Try 记录"，直接返回成功，并记录下来防止迟到的 Try 造成悬挂。
-
-</details>
-
-### 5. 先作答
-
-Redis 主从（异步复制）在 CAP 里更接近？
-
-- A. CP
-- B. AP
-- C. CA
+- A. 5/10
+- B. 9/10
+- C. 10/10
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。主库确认写入后不等从库，分区或切换时继续服务但可能丢数据 / 读到旧值，更偏 AP。
+**正确答案：A**。小模型只能稳定做难度 1 的任务，10 个里有 5 个是难度 1。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 2PC、TCC、Saga 怎么选？</summary>
+<details><summary>1. 四种路由策略怎么取舍？</summary>
 
-2PC 强一致但阻塞、协调者单点，很少跨服务用；资金额度用 TCC 先冻结；长流程用 Saga 倒序补偿；上游成功下游必须跟上用 Outbox + MQ + 幂等。
-
-</details>
-
-<details><summary>2. Saga 补偿有什么要求？</summary>
-
-倒序执行、必须幂等、失败要重试到成功（再失败转人工）、Saga 日志落库支持崩溃后继续；补偿不了的操作放最后。
+全大最稳最贵，全小最省但掉成功率；规则路由省但会把难的简单类型任务做错；级联 + 确定性校验成功率不掉，代价是升级任务付两次钱和两段时延。
 
 </details>
 
-<details><summary>3. CAP 怎么理解？</summary>
+<details><summary>2. 级联的校验要满足什么？</summary>
 
-分区一定会发生，发生时选一致（报错 / 不可用）还是选可用（可能返回旧数据）；没分区时还要在延迟和一致性之间取舍（PACELC）。
+便宜、结果确定，比如 JSON Schema、参数和业务规则检查；要在评测集上统计校验漏判率。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 把 `log` 改成写入 `sqlite3` 表，模拟协调者在"补偿完 create_sandbox 之后"崩溃，写一个 `resume_saga(run)` 读日志继续补偿剩下的步骤；② 给 Step 加一个 `compensable: bool` 字段，新增"发送通知邮件"这一步并标为不可补偿，让编排器在启动时检查：不可补偿的步骤必须排在最后，否则拒绝运行。交付：代码和输出。
+在今天代码上加一个"规则 + 级联"的混合策略 `hybrid`：faq / chitchat 直接用小模型，agent / reason 直接用大模型，其他类型走级联。打印它的成功数、总成本、平均时延，和四种策略放在同一张表里。再写两句话：hybrid 比 cascade 省在哪、在什么情况下会比 cascade 差。交付：代码 + 输出 + 结论。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 CAP、一致性模型和分布式事务（粘贴我的 Saga 代码和笔记）。请你扮演系统设计面试官，出一个场景："用户在 YokeAgent 里发起一次付费的代码部署任务，涉及配额服务、沙箱服务、部署服务和通知服务"，让我设计一致性方案。一次只问一个问题，追问 2PC / TCC / Saga 的取舍、补偿失败怎么办、协调者崩溃怎么办、中间状态被用户看到怎么办。不要直接给答案，最后指出我设计里最大的风险。
+我今天比较了全大模型、全小模型、规则路由和级联四种模型路由策略的成功率、成本和时延（代码和输出粘贴在下面）。请你扮演 Agent 平台的面试官追问我：怎么判断一个步骤"简单"、级联的校验怎么设计、校验通过但结果是错的怎么发现、路由和模型 fallback 有什么区别、路由策略上线前怎么证明不掉成功率。一次一个问题，我答完后点评，给提示，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 270 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

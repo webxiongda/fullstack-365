@@ -1,51 +1,75 @@
-# 人工审批接口：乐观锁防并发、幂等键防重复点击、过期、高风险二次确认，结果作为事件推给所有页面
-from typing import Literal
+"""Alembic 迁移原理（用 alembic.operations 手动跑 upgrade / downgrade）+ 事务与保存点"""
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.testclient import TestClient
-from pydantic import BaseModel
+engine = sa.create_engine("sqlite://")
 
-NOW = 100                                               # 固定的"当前时间"，保证输出确定
-APPROVALS = {
-    "a1": {"status": "pending", "version": 1, "risk": "high", "action": "退款 4999 元", "expires_at": 200},
-    "a2": {"status": "pending", "version": 1, "risk": "low", "action": "发送邮件", "expires_at": 90},
-}
-IDEMPOTENT: dict[str, dict] = {}                        # 幂等键 -> 第一次的响应（真实项目放 Redis，设 TTL）
-EVENTS: list[dict] = []                                 # 要通过 SSE 推出去的事件
 
-class Decision(BaseModel):
-    decision: Literal["approve", "reject"]
-    version: int                                        # 前端看到的版本号，用来做乐观锁
-    confirm_text: str = ""                              # 高风险操作要手输确认文字
+# 每个迁移 = 版本号 + upgrade + downgrade，和 alembic/versions/*.py 里的结构一样
+def v1_up(op: Operations) -> None:
+    op.create_table("agents", sa.Column("id", sa.Integer, primary_key=True),
+                    sa.Column("name", sa.String(50), nullable=False))
 
-app = FastAPI()
 
-@app.post("/approvals/{aid}/decision")
-def decide(aid: str, body: Decision, idempotency_key: str = Header()) -> dict:
-    if idempotency_key in IDEMPOTENT:
-        return IDEMPOTENT[idempotency_key]              # 同一次点击重放：返回第一次的结果，不重复执行
-    a = APPROVALS[aid]
-    if a["status"] == "pending" and a["expires_at"] < NOW:
-        a["status"] = "expired"
-    if a["status"] == "expired":
-        raise HTTPException(410, "审批已过期，Agent 已按超时策略处理")
-    if a["version"] != body.version or a["status"] != "pending":
-        raise HTTPException(409, f"已被处理：{a['status']}（v{a['version']}），请刷新")
-    if a["risk"] == "high" and body.decision == "approve" and body.confirm_text != a["action"]:
-        raise HTTPException(422, f"高风险操作请输入「{a['action']}」确认")
-    a.update(status="approved" if body.decision == "approve" else "rejected", version=a["version"] + 1)
-    EVENTS.append({"type": "approval.resolved", "approval_id": aid, "status": a["status"]})
-    IDEMPOTENT[idempotency_key] = resp = {"approval_id": aid, "status": a["status"], "version": a["version"]}
-    return resp
+def v1_down(op: Operations) -> None:
+    op.drop_table("agents")
 
-client = TestClient(app)
-def call(label: str, aid: str, key: str, **body) -> None:
-    r = client.post(f"/approvals/{aid}/decision", json=body, headers={"Idempotency-Key": key})
-    print(f"{label}: {r.status_code} {r.json()}")
 
-call("① 没输确认文字", "a1", "k0", decision="approve", version=1)
-call("② 输对确认文字", "a1", "k1", decision="approve", version=1, confirm_text="退款 4999 元")
-call("③ 连点两次（同一幂等键）", "a1", "k1", decision="approve", version=1, confirm_text="退款 4999 元")
-call("④ 另一个标签页点了拒绝", "a1", "k2", decision="reject", version=1)
-call("⑤ 处理已过期的审批", "a2", "k3", decision="approve", version=1)
-print("推给前端的事件:", EVENTS)
+def v2_up(op: Operations) -> None:
+    op.add_column("agents", sa.Column("model", sa.String(50), server_default="deepseek-chat"))
+
+
+def v2_down(op: Operations) -> None:
+    with op.batch_alter_table("agents") as batch:  # SQLite 改表要用 batch 模式
+        batch.drop_column("model")
+
+
+MIGRATIONS = [("a1_create_agents", v1_up, v1_down), ("b2_add_model", v2_up, v2_down)]
+
+
+def migrate(conn: sa.Connection, target: int) -> None:
+    """target = 要升到 / 降到第几个版本（0 表示全部撤销）"""
+    conn.execute(sa.text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32))"))
+    row = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar()
+    current = [m[0] for m in MIGRATIONS].index(row) + 1 if row else 0
+    op = Operations(MigrationContext.configure(conn))
+    for i in range(current, target):  # 升级：按顺序执行 upgrade
+        MIGRATIONS[i][1](op)
+    for i in range(current - 1, target - 1, -1):  # 降级：倒序执行 downgrade
+        MIGRATIONS[i][2](op)
+    conn.execute(sa.text("DELETE FROM alembic_version"))
+    if target:
+        conn.execute(sa.text("INSERT INTO alembic_version VALUES (:v)"), {"v": MIGRATIONS[target - 1][0]})
+    cols = [c["name"] for c in sa.inspect(conn).get_columns("agents")] if target else []
+    print(f"迁移到 {target}: version={MIGRATIONS[target - 1][0] if target else None} 列={cols}")
+
+
+with engine.begin() as conn:  # begin()：块内全部成功才提交
+    migrate(conn, 2)
+    migrate(conn, 1)
+    migrate(conn, 2)
+
+insert = sa.text("INSERT INTO agents (name) VALUES (:n)")
+count = sa.text("SELECT count(*) FROM agents")
+try:
+    with engine.begin() as conn:
+        conn.execute(insert, {"n": "planner"})
+        conn.execute(insert, {"n": None})  # 违反 NOT NULL，整个事务回滚
+except sa.exc.IntegrityError:
+    print("事务失败已回滚")
+with engine.connect() as conn:
+    print("回滚后行数:", conn.execute(count).scalar())
+
+with engine.begin() as conn:
+    conn.execute(insert, {"n": "planner"})
+    try:
+        with conn.begin_nested():  # SAVEPOINT：只撤销这一小段
+            conn.execute(insert, {"n": "coder"})
+            raise ValueError("工具调用失败")
+    except ValueError:
+        print("保存点回滚，外层事务继续")
+    print("提交前行数:", conn.execute(count).scalar())
+with engine.connect() as conn:
+    rows = conn.execute(sa.text("SELECT name, model FROM agents")).all()
+    print("最终数据:", rows)

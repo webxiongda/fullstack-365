@@ -1,20 +1,21 @@
-# Day 162 · Supervisor 模式
+# Day 162 · 为什么需要状态图
 
-> 第 24 周 · Multi-Agent 模式 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-24（周一） ｜ 类型：课程日
+> 第 24 周 · LangGraph 可控工作流 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-31（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 LangGraph 的 Command 写出 Supervisor 模式：主管决定下一步派给谁，子 Agent 干完交回主管，并给调度加上限
+**今天学完你要能做到**：能说清手写 Agent Loop 在流程变复杂后有哪些痛点，状态图（共享状态 + 节点 + 边）怎么解决，以及 LangGraph 在技术栈里的位置
 
-**为什么值得学**：Supervisor 是最常见、最好控制的多 Agent 架构，面试问多 Agent 基本从它开始；M24 的 Research / Coding / Analysis 协作就是这个结构
+**为什么值得学**："为什么用 LangGraph，和自己写 while 循环有什么区别"是 Agent 面试必问题；YokeAgent 这两周要把 Runtime 换成 LangGraph，下周的暂停恢复、人工审批都建立在状态图之上
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. Supervisor 模式是什么，优缺点？
-2. Supervisor 要加哪些保护？
+1. 为什么用状态图，而不是手写 while 循环？
+2. LangGraph 是怎么执行的？
+3. 什么时候不该用 LangGraph？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,62 +23,51 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Supervisor 主管 | 一个专门负责调度的 Agent：看当前进度，决定下一步交给哪个子 Agent，或者宣布结束 |
-| Worker 子 Agent | 只负责一类活的 Agent，有自己的提示词和工具，比如 researcher 只能搜索、coder 只能写代码 |
-| Command | LangGraph 节点的一种返回值：同时写明"更新哪些状态"和"下一步去哪个节点" |
-| 中心化调度 | 所有决策都经过主管，子 Agent 之间不直接对话 |
-| 层级 Supervisor | 主管下面再挂主管，例如"研发主管"管 coder 和 tester，"总主管"管研发主管和调研主管 |
+| 状态图 State Graph | 用"节点 + 边"描述流程，所有节点读写同一份共享状态 |
+| 节点 Node | 一个普通函数：读当前状态，返回要修改的字段 |
+| 边 Edge | 节点之间的连线，决定下一步执行谁；条件边根据状态选择去向 |
+| State 状态 | 整张图共享的一份数据，像前端的全局 store |
+| 超级步 super-step | LangGraph 的执行单位：一轮里运行所有被触发的节点，结束时统一合并它们的更新 |
+| Checkpoint 检查点 | 每个超级步结束后保存的状态快照，用来暂停、恢复、回放（第 24 周） |
 
-**结论**：Supervisor 模式就是**一个调度员 + 几个专员**。专员干完活一律交回调度员，调度员看结果再派下一个，直到说 FINISH。它的好处是**控制流集中、好观测、好加限制**；代价是每一步都要多一次主管的模型调用，主管也可能成为瓶颈或犯糊涂，所以必须有**调度次数上限**。
+**结论**：流程简单时，手写 while 循环最清楚。一旦有分支、重试、人工审批、暂停恢复、并行，控制流就散落在 if / else 和各种标志位里，难测、难观测、难恢复。状态图把"**做什么**"（节点函数）和"**下一步去哪**"（边）分开，状态集中放在一个 State 里，调度、流式输出、持久化交给框架。前端类比：手写循环像用一堆 useState 加 if 管理多步表单；状态图像 XState 状态机，或者 Redux 的"单一 store + 纯函数更新"。
 
-**1. 为什么要拆成多个 Agent**：一个 Agent 挂 30 个工具、提示词写满各种规则，模型选错工具的概率会明显上升，上下文也会很快塞满。拆成几个专员后，每个专员只有 3～5 个工具和一段聚焦的提示词，可以单独测试、单独换模型（调研用便宜模型，写代码用强模型）。
+**1. 手写循环的痛点（第 17 周写过的 Agent Loop 都会遇到）**
 
-**2. 用 Command 实现路由（langgraph 1.3.2）**
+| 新需求 | 手写循环 | 状态图 |
+| --- | --- | --- |
+| 金额大于 1000 要人工审核 | 在循环里再嵌一层 if，改动核心循环 | 加一个 review 节点 + 一条条件边 |
+| 进程崩溃后从第 5 步继续 | 自己设计怎么序列化所有局部变量 | 每个超级步自动存 checkpoint（第 24 周） |
+| 前端实时显示执行到哪一步 | 到处手动 yield 事件 | `stream(stream_mode="updates")` 自带 |
+| 两路检索并行再合并 | 自己 gather，自己合并结果 | 两条边 + reducer（第 137 天） |
+| 给产品画流程图 | 手画，代码改了图没改 | `get_graph()` 从代码生成 |
 
-```
-from langgraph.types import Command
+今天的代码用同一个"退款"流程写了两遍，结果完全一样。区别在于：图版本的流转规则全部集中在 `add_edge` / `add_conditional_edges` 几行里，还能直接画出结构、逐步观察每个节点改了哪些字段。
 
-def supervisor(s: State) -> Command[Literal["researcher", "coder", "writer", "__end__"]]:
-    nxt = llm_decide(s)                       # 结构化输出 {"next": "coder", "reason": "..."}
-    return Command(goto=END if nxt == "FINISH" else nxt,
-                   update={"turns": s["turns"] + 1})
+**2. LangGraph 是什么**
 
-def coder(s: State) -> Command[Literal["supervisor"]]:
-    return Command(goto="supervisor", update={"results": {...}})
-```
+- LangChain 团队开源的底层编排库，专门用来写**有状态、多步骤、可能循环**的 LLM 应用。它不绑定模型，节点里调 OpenAI、调 MCP 工具、跑普通 Python 都行。本周所有代码的节点都是确定的假逻辑。
+- 执行模型参考了 Google 的 Pregel：按**超级步**推进。每一步运行所有被触发的节点，节点返回的更新在这一步结束时统一合并进 State，再根据边决定下一步触发哪些节点。这也是它能做并行、能在每一步存 checkpoint 的原因。
+- 版本：本周以 **langgraph==1.3.2** 为准。1.x 是稳定版，API 和网上很多 0.x 教程有出入，比如 `langgraph.prebuilt.create_react_agent` 在 1.x 已标记弃用，源码提示迁移到 `langchain.agents.create_agent`。写代码前先在本机试，不要凭记忆。
 
-- 返回值类型注解 `Command[Literal[...]]` 告诉 LangGraph 这个节点可能去哪些节点，用来画图和校验；运行时真正的去向由 `goto` 决定。
-- 用 Command 就**不需要**再写 `add_conditional_edges`，今天的代码只有一条 `START → supervisor` 的边。
-- 和第 20 周的条件边比：条件边是"节点算完，由外部函数决定去哪"；Command 是"节点自己说去哪"，适合主管这种本身就是在做决策的节点。
+**3. 什么时候不用状态图**
 
-**3. 主管的提示词怎么写**
+- 一次模型调用 + 固定后处理：普通函数就够了。
+- 线性的三四步、不需要暂停恢复：普通函数顺序调用，更好读。
+- 团队没人熟悉 LangGraph、流程又很稳定：引入框架的学习成本可能大于收益。第 24 周会专门讲"Workflow 还是 Agent"。
 
-```
-你是任务主管，手下有：
-- researcher：搜索和阅读资料，不能写代码
-- coder：写和运行 Python 代码
-- writer：整理成文档
-当前任务：{task}
-已有结果：{results 的摘要}
-只输出 JSON：{"next": "researcher|coder|writer|FINISH", "reason": "..."}
-```
+**4. 三种方案怎么选**
 
-关键点：给主管看的是**结果摘要**，不是子 Agent 的完整对话记录，否则主管的上下文会和单 Agent 一样爆掉。
+|  | 手写 Runtime | LangGraph | Temporal 这类工作流引擎 |
+| --- | --- | --- | --- |
+| 上手 | 最快，完全可控 | 中等，要理解状态和 reducer | 较重，要部署服务 |
+| 分支 / 循环 | if / while 手写 | 条件边 | 代码里写，引擎负责重放 |
+| 暂停恢复 | 自己实现 | checkpoint + interrupt | 原生支持，最可靠 |
+| 适合 | 流程简单、要极致控制 | Agent 的推理循环、人机协作 | 跨天的长任务、强可靠性（第 27 周） |
 
-**4. 必须加的保护**
+YokeAgent 的路线：第 17～18 周先手写，弄懂原理；第 20～21 周换 LangGraph，拿到状态管理和持久化；第 27 周再讨论长任务要不要交给工作流引擎。面试时能说清"每一步为什么换"，比用了什么框架更重要。
 
-- **调度次数上限**：今天代码里 `MAX_TURNS = 6`，模拟主管犯糊涂一直派 researcher，到上限后强制结束（6 次派活 + 1 次强制结束，turns 为 7）。
-- **重复派同一个人**：连续 3 次派同一个子 Agent 且结果没变化，判定卡住。
-- **子 Agent 自己的步数上限**：每个子 Agent 内部也是一个 Agent 循环，第 17 周的步数、预算、超时同样要加。
-- **结束要经过 Evaluator**：主管说 FINISH 不等于完成，接上第 158 天的验收。
-
-**5. 另一种写法：子 Agent 当工具**：主管是一个普通的工具调用 Agent，每个子 Agent 包装成一个工具（`call_researcher(query)`），调用完结果作为工具返回值回到主管。OpenAI Agents SDK 的 `agent.as_tool()` 就是这种（第 25 周）。LangGraph 也有现成的 `langgraph-supervisor` 包，但它不在我们固定的依赖里，本课不使用，用之前要以你安装的版本文档为准。
-
-**前端类比**：Supervisor 像 **Redux 里的中心 store + reducer**：所有动作都经过同一个地方，好调试、好回放；子 Agent 像各个 feature 模块，只处理自己那一块。
-
-**在 YokeAgent 里**：每个子 Agent 是一份 Agent 配置（第 3 周的 Schema），Supervisor 也是一份配置，多了 `workers` 列表和 `max_turns`；Trace 里每次调度是一个 Span，能看到"主管为什么派给他"。
-
-**面试这样答：**Supervisor 模式由一个主管 Agent 负责调度，几个子 Agent 各自负责一类工作、只挂少量工具。子 Agent 干完都把控制权交回主管，主管根据结果摘要决定下一步或者结束。我用 LangGraph 的 Command 实现，节点返回 goto 和状态更新，不用写条件边。它的好处是控制流集中、好观测、好加限制，缺点是每步多一次主管调用、主管可能成为瓶颈，所以我加了调度次数上限、重复派单检测，结束前还要经过 Evaluator。
+**面试这样答：**手写 Agent Loop 在流程简单时最直接，但加上分支、重试、人工审批、暂停恢复和并行之后，控制流会散落在 if 和标志位里，难测试也难恢复。状态图把节点要做的事和流转规则分开：状态集中在一个 State 里，节点只返回要改的字段，边决定下一步。LangGraph 按超级步执行，每一步合并节点的更新，所以天然支持并行、逐步流式输出，以及每一步存 checkpoint 做暂停恢复。我的做法是先手写弄懂原理，再换 LangGraph，流程很简单的地方仍然用普通函数。
 
 ## 代码：一行一行敲
 
@@ -87,7 +77,7 @@ def coder(s: State) -> Command[Literal["supervisor"]]:
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day162_supervisor.py` | **你的练习文件**，从空行开始自己敲 |
+| `day134_why_graph.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,126 +88,146 @@ node study-days/day.js 162 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with langgraph==1.3.2 python day162_supervisor.py
+uv run --no-project --python 3.12 --with langgraph==1.3.2 python day134_why_graph.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 12 | `class State` |
-| 20 | `def fake_supervisor_llm()` |
-| 31 | `def supervisor()` |
-| 39 | `def make_worker()` |
-| 40 | `def worker()` |
+| 7 | `class State` |
+| 14 | `def hand_written()` |
+| 30 | `def classify()` |
+| 34 | `def review()` |
+| 38 | `def refund()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# Supervisor 模式：一个"主管"决定下一步派给谁，子 Agent 干完活一律交回主管，主管说 FINISH 才结束
-import operator
-from typing import Annotated, Literal, TypedDict
+# 同一个"退款 Agent"流程：手写 while 循环 vs LangGraph 状态图（以 langgraph==1.3.2 为准）
+from typing import TypedDict
 ```
 
-#### 第 2 段 · 原文件第 5～6 行
+#### 第 2 段 · 原文件第 4 行
 
 ```python
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command
 ```
 
-#### 第 3 段 · 原文件第 8～9 行
-
-```python
-WORKERS = ["researcher", "coder", "writer"]
-MAX_TURNS = 6   # 主管最多调度 6 次，防止来回踢皮球
-```
-
-#### 第 4 段 · 原文件第 12～17 行
+#### 第 3 段 · 原文件第 7～10 行
 
 ```python
 class State(TypedDict):
-    task: str
-    results: dict[str, str]                       # 各子 Agent 的产出，主管靠它判断进度
-    trace: Annotated[list[str], operator.add]
-    turns: int
-    buggy: bool                                   # 模拟"主管模型犯糊涂，一直派同一个人"
+    amount: int
+    tries: int
+    trace: list[str]
 ```
 
-#### 第 5 段 · 原文件第 20～28 行
+#### 第 4 段 · 原文件第 13～26 行
 
 ```python
-def fake_supervisor_llm(task: str, results: dict[str, str], buggy: bool) -> str:
-    # 假模型：真实项目让 LLM 用结构化输出返回 {"next": "...", "reason": "..."}
-    if buggy or "researcher" not in results:
-        return "researcher"
-    if "coder" not in results:
-        return "coder"
-    if "writer" not in results:
-        return "writer"
-    return "FINISH"
+# ---------- 写法 1：手写循环，流程藏在 if / while 里 ----------
+def hand_written(amount: int) -> list[str]:
+    s: State = {"amount": amount, "tries": 0, "trace": []}
+    step = "classify"
+    while step != "done":
+        s["trace"].append(step)
+        if step == "classify":
+            step = "review" if s["amount"] > 1000 else "refund"
+        elif step == "review":
+            step = "refund"
+        elif step == "refund":
+            s["tries"] += 1
+            step = "refund" if s["tries"] < 2 else "done"  # 第 1 次假装失败，重试
+    return s["trace"]
 ```
 
-#### 第 6 段 · 原文件第 31～36 行
+#### 第 5 段 · 原文件第 29～31 行
 
 ```python
-def supervisor(s: State) -> Command[Literal["researcher", "coder", "writer", "__end__"]]:
-    nxt = fake_supervisor_llm(s["task"], s["results"], s["buggy"])
-    if s["turns"] >= MAX_TURNS:
-        nxt = "FINISH（超过调度上限，强制结束）"
-    goto = END if nxt.startswith("FINISH") else nxt
-    return Command(goto=goto, update={"turns": s["turns"] + 1, "trace": [f"supervisor -> {nxt}"]})
+# ---------- 写法 2：状态图，节点只管干活，流转写在边上 ----------
+def classify(s: State) -> dict:
+    return {"trace": s["trace"] + ["classify"]}
 ```
 
-#### 第 7 段 · 原文件第 39～45 行
+#### 第 6 段 · 原文件第 34～35 行
 
 ```python
-def make_worker(name: str, produce):
-    def worker(s: State) -> Command[Literal["supervisor"]]:
-        out = produce(s["results"])
-        # 子 Agent 只写自己那一格结果，再把控制权交回主管
-        return Command(goto="supervisor",
-                       update={"results": {**s["results"], name: out}, "trace": [f"  {name}: {out}"]})
-    return worker
+def review(s: State) -> dict:
+    return {"trace": s["trace"] + ["review"]}
 ```
 
-#### 第 8 段 · 原文件第 48～54 行
+#### 第 7 段 · 原文件第 38～39 行
+
+```python
+def refund(s: State) -> dict:
+    return {"tries": s["tries"] + 1, "trace": s["trace"] + ["refund"]}
+```
+
+#### 第 8 段 · 原文件第 42～50 行
 
 ```python
 g = StateGraph(State)
-g.add_node("supervisor", supervisor)
-g.add_node("researcher", make_worker("researcher", lambda r: "竞品都支持断点续跑"))
-g.add_node("coder", make_worker("coder", lambda r: f"写了 checkpoint 原型（依据：{r['researcher']}）"))
-g.add_node("writer", make_worker("writer", lambda r: "方案文档 3 页"))
-g.add_edge(START, "supervisor")
+g.add_node("classify", classify)
+g.add_node("review", review)
+g.add_node("refund", refund)
+g.add_edge(START, "classify")
+g.add_conditional_edges("classify", lambda s: "review" if s["amount"] > 1000 else "refund", ["review", "refund"])
+g.add_edge("review", "refund")
+g.add_conditional_edges("refund", lambda s: "refund" if s["tries"] < 2 else END, ["refund", END])
 app = g.compile()
 ```
 
-#### 第 9 段 · 原文件第 56～61 行
+#### 第 9 段 · 原文件第 52～55 行
 
 ```python
-start = {"task": "调研并实现断点续跑", "results": {}, "trace": [], "turns": 0, "buggy": False}
-final = app.invoke(start)
-print("\n".join(final["trace"]))
-print("调度次数:", final["turns"], "产出:", sorted(final["results"]))
-stuck = app.invoke({**start, "buggy": True})
-print("主管犯糊涂时:", stuck["trace"][-1], "调度次数:", stuck["turns"])
+for amount in (300, 5000):
+    print(f"金额 {amount}")
+    print("  手写:", hand_written(amount))
+    print("  图  :", app.invoke({"amount": amount, "tries": 0, "trace": []})["trace"])
+```
+
+#### 第 10 段 · 原文件第 57～60 行
+
+```python
+print("图的结构（Mermaid 边，实线=固定边，虚线=条件边）:")
+for line in app.get_graph().draw_mermaid().splitlines():
+    if "-->" in line or "-.->" in line:
+        print("  " + line.strip())
+```
+
+#### 第 11 段 · 原文件第 62～65 行
+
+```python
+print("图能逐步观察每个节点的输出（stream_mode='updates'）:")
+for chunk in app.stream({"amount": 5000, "tries": 0, "trace": []}, stream_mode="updates"):
+    for node, update in chunk.items():
+        print(f"  {node:<8} 更新了 {sorted(update)}")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-supervisor -> researcher
-  researcher: 竞品都支持断点续跑
-supervisor -> coder
-  coder: 写了 checkpoint 原型（依据：竞品都支持断点续跑）
-supervisor -> writer
-  writer: 方案文档 3 页
-supervisor -> FINISH
-调度次数: 4 产出: ['coder', 'researcher', 'writer']
-主管犯糊涂时: supervisor -> FINISH（超过调度上限，强制结束） 调度次数: 7
+金额 300
+  手写: ['classify', 'refund', 'refund']
+  图  : ['classify', 'refund', 'refund']
+金额 5000
+  手写: ['classify', 'review', 'refund', 'refund']
+  图  : ['classify', 'review', 'refund', 'refund']
+图的结构（Mermaid 边，实线=固定边，虚线=条件边）:
+  __start__ --> classify;
+  classify -.-> refund;
+  classify -.-> review;
+  refund -.-> __end__;
+  review --> refund;
+  refund -.-> refund;
+图能逐步观察每个节点的输出（stream_mode='updates'）:
+  classify 更新了 ['trace']
+  review   更新了 ['trace']
+  refund   更新了 ['trace', 'tries']
+  refund   更新了 ['trace', 'tries']
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -225,92 +235,100 @@ supervisor -> FINISH
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码（正常情况）
-print("调度次数:", final["turns"], ...)
+# 今天的代码
+print(app.invoke({"amount": 300, "tries": 0, "trace": []})["trace"])
 ```
 
-- A. 调度次数: 3
-- B. 调度次数: 4
-- C. 调度次数: 6
+- A. ['classify', 'refund']
+- B. ['classify', 'refund', 'refund']
+- C. ['classify', 'review', 'refund', 'refund']
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。派给 researcher、coder、writer 各 1 次，再加 1 次宣布 FINISH，supervisor 共执行 4 次。
+**正确答案：B**。300 不超过 1000，跳过 review；refund 第一次后 tries=1 小于 2，再执行一次，tries=2 后结束。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-# buggy=True 时，假主管一直返回 "researcher"
-print(stuck["turns"])
+# 打印出的 Mermaid 边里
+classify -.-> review;
+review --> refund;
+# "-.->" 表示什么？
 ```
 
-- A. 6
-- B. 7
-- C. 程序报 GraphRecursionError
+- A. 并行边
+- B. 条件边：根据状态可能走、也可能不走
+- C. 错误边
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。前 6 次都派给 researcher，第 7 次进入 supervisor 时 turns 已经是 6，触发上限强制结束，turns 变成 7。
+**正确答案：B**。实线是 add_edge 的固定边，虚线是 add_conditional_edges 的可能去向。
 
 </details>
 
 ### 3. 先作答
 
-用 Command(goto=...) 路由时，还需要 add_conditional_edges 吗？
+app.stream(..., stream_mode="updates") 每次产出的是什么？
 
-- A. 需要，否则不会跳转
-- B. 不需要，节点返回的 goto 决定下一步；返回类型注解用于画图和校验
-- C. 需要，Command 只能更新状态
+- A. 每一步之后的完整状态
+- B. {节点名: 这个节点返回的更新}
+- C. 模型输出的每个 token
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Command 同时携带 update 和 goto，今天的代码只有一条 START → supervisor 的边。
+**正确答案：B**。updates 只给增量，适合推给前端显示进度；values 才是每步的完整状态。
 
 </details>
 
 ### 4. 先作答
 
-给主管的提示词里，子 Agent 的结果应该怎么放？
+下面哪种场景最不需要引入 LangGraph？
 
-- A. 放每个子 Agent 的完整对话记录
-- B. 放结果摘要
-- C. 什么都不放，主管只看任务
+- A. 有人工审批、需要暂停后第二天继续的 Agent
+- B. 调一次模型把文章翻译成英文再存库
+- C. 两路检索并行、失败要重试的 RAG Agent
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。完整记录会让主管上下文爆掉，等于又变回单 Agent；摘要足够它做调度决策。
+**正确答案：B**。一次调用 + 固定后处理用普通函数就够了，引入框架只增加复杂度。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Supervisor 模式是什么，优缺点？</summary>
+<details><summary>1. 为什么用状态图，而不是手写 while 循环？</summary>
 
-一个主管调度多个专职子 Agent，子 Agent 干完交回主管，主管决定下一步或结束。优点是控制集中、好观测、好加限制；缺点是每步多一次主管调用、主管可能成为瓶颈。
+分支、重试、审批、暂停恢复、并行多了以后，手写控制流散在 if 和标志位里；状态图把节点和边分开，状态集中，框架负责调度、流式输出和 checkpoint。
 
 </details>
 
-<details><summary>2. Supervisor 要加哪些保护？</summary>
+<details><summary>2. LangGraph 是怎么执行的？</summary>
 
-调度次数上限、重复派单检测、子 Agent 内部步数和预算上限、主管只看结果摘要、FINISH 后再过 Evaluator。
+按超级步推进：一步内运行所有被触发的节点，结束时把它们的更新合并进 State，再按边决定下一步触发谁。
+
+</details>
+
+<details><summary>3. 什么时候不该用 LangGraph？</summary>
+
+一次调用加固定后处理、线性几步、不需要暂停恢复时，普通函数更简单。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 加一个 `tester` 子 Agent，主管在 coder 之后派给它；② 让 tester 第一次返回"测试失败"，主管看到后再派回 coder 修一次；③ 加"连续 2 次派给同一个子 Agent 且结果相同就判定卡住"的检测，打印卡住原因。交付：代码 + 运行输出，输出里能看到 coder 被派了 2 次。
+给今天的退款流程加一个需求：**金额超过 10000 直接拒绝**，不审核也不退款。分别改手写版和图版本，然后回答：① 两个版本各改了几行、改在哪里；② 图版本打印出的 Mermaid 边多了哪几条；③ 如果再加"审核要等人点确认，可能第二天才点"，手写版要怎么改（只写思路）。交付：代码 + 输出 + 三个问题的回答。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天用 LangGraph 1.3.2 的 Command 写了一个 Supervisor 多 Agent（主管 + researcher / coder / writer），代码如下（粘贴）。请你扮演 Agent 平台架构师，追问我：为什么要拆成多个 Agent、主管看什么信息做决策、主管犯糊涂怎么办、和"子 Agent 当工具"的写法比有什么区别。一次一个问题，等我回答后指出不足，不要直接给答案。
+我准备把自己手写的 Agent Loop（while 循环 + 步数上限 + 工具调用）换成 LangGraph。请你扮演一位怀疑"引入框架是否值得"的技术负责人，连续问我 4 个问题，逼我说清：手写版现在具体哪里难维护、LangGraph 能解决哪些、会带来什么新的约束和学习成本、哪些部分我仍然不打算用框架。每次只问一个问题，我回答后你反驳或追问，不要替我总结。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 162 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

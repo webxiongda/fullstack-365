@@ -1,10 +1,7 @@
-用户：我要退款，订单 1024
-  billing 收到 2 条上下文（原始 3 条）
-  triage -> billing | [billing] 订单 1024 已退款 99 元
-用户：页面报错 500
-  tech 收到 2 条上下文（原始 3 条）
-  billing 收到 3 条上下文（原始 5 条）
-  triage 收到 4 条上下文（原始 7 条）
-  交接 3 次仍未解决，转人工：triage -> tech -> billing -> triage
-用户：你们公司在哪
-  triage | [triage] 这个问题我处理不了
+完整状态: {'question': '我要退款', 'intent': 'refund', 'answer': '退款 7 天内原路返回', 'steps': 2}
+对外接口: {'answer': '你好，我是 YokeAgent'}
+逐步更新:
+   {'classify': {'intent': 'refund', 'steps': 1}}
+   {'answer': {'answer': '退款 7 天内原路返回', 'steps': 2}}
+原地修改: {'question': 'q', 'answer': '原值', 'steps': 1}
+compile 报错: Found edge ending at unknown node `clasify`

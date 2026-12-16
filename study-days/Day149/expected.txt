@@ -1,9 +1,7 @@
-query: 部署又失败了，端口好像被占用
-  semantic: [(0.291, '用户偏好 TypeScript，回答里的代码用 TS 写')]
-  episodic: [(0.476, '12-20 部署 YokeAgent 失败：8000 端口被占用，换 8001 解决')]
-procedural: [(0.382, '部署前先跑 lsof -i 检查端口，再 docker compose up')]
---- system prompt ---
-[用户事实] 用户偏好 TypeScript，回答里的代码用 TS 写
-[相关经历] 12-20 部署 YokeAgent 失败：8000 端口被占用，换 8001 解决
-[操作规程] 部署前先跑 lsof -i 检查端口，再 docker compose up
-别的用户查不到: []
+q3 纯向量逐题: Hit@1 1.0 Recall@3 0.5 RR 1.0
+q2 纯向量 RR: 0.3333
+k=1 纯向量 {'Hit@1': 0.4, 'Recall@1': 0.3, 'MRR': 0.5667, 'nDCG@1': 0.4}
+k=1 混合+RRF {'Hit@1': 0.8, 'Recall@1': 0.7, 'MRR': 0.9, 'nDCG@1': 0.8}
+k=3 纯向量 {'Hit@3': 0.8, 'Recall@3': 0.7, 'MRR': 0.5667, 'nDCG@3': 0.5488}
+k=3 混合+RRF {'Hit@3': 1.0, 'Recall@3': 1.0, 'MRR': 0.9, 'nDCG@3': 0.9262}
+纯向量第一名没命中的题: ['q2', 'q4', 'q5']

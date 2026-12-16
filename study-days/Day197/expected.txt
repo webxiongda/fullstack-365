@@ -1,12 +1,7 @@
-== 威胁优先级（分数 = 可能性 × 影响）
-9 间接提示注入（Tampering）入口: 网页 / 邮件 / 文档内容 -> 不可信内容打标 + 高危工具审批
-6 执行恶意代码（Elevation）入口: code_exec 工具 -> Docker 沙箱 + 资源限制
-6 数据外泄（Info Disclosure）入口: 能发请求 / 发邮件的工具 -> 出网白名单 + 收件人校验
-6 耗尽预算（DoS）入口: 无限循环 / 超长上下文 -> 步数上限 + token 预算熔断
-6 越权调用工具（Elevation）入口: 模型生成的 tool_call -> 按租户 / 角色的工具白名单
-3 冒用身份（Spoofing）入口: 伪造的 user_id / API Key -> JWT 校验 + 租户隔离
-2 不认账（Repudiation）入口: 谁批准了这次转账 -> 哈希链审计日志
-== 工具组合检查
-客服助手: 缺 ['exfil', 'untrusted']，风险可控
-调研助手: 缺 ['private']，风险可控
-邮件秘书: 三要素齐全 -> 拆分 Agent 或给 send_email 加人工审批
+3
+12
+{'a': <class 'int'>, 'b': <class 'int'>, 'return': <class 'int'>}
+{'a': <class 'int'>, 'b': <class 'int'>, 'return': <class 'int'>}
+20 0
+str
+['YOKE AGENT', 'Yoke Agent']

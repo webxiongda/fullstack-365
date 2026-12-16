@@ -1,3 +1,0 @@
-原始 token： 216 预算： 175
-逐条删：保留 6 条 [s t a u a t] token=170 → 400 错误：tool 消息 t1 找不到对应的 tool_calls
-按组删：保留 6 条 [s u a u a t] token=100 → 合法

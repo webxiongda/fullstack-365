@@ -1,21 +1,21 @@
-# Day 239 · Coding Agent 架构：读、改、跑、验
+# Day 239 · Checkpoint 与持久化
 
-> 第 35 周 · Coding Agent 原理 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-08-09（周一） ｜ 类型：课程日
+> 第 35 周 · LangGraph 生产化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-16（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能画出 Coding Agent 的"读 → 改 → 跑 → 验"主循环，说清每类工具该返回什么，并用假模型跑通一次"搜索定位 → 精确替换 → 跑测试 → 全绿结束"
+**今天学完你要能做到**：能用 SqliteSaver 给 LangGraph 图加上 Checkpoint，模拟进程崩溃后用同一个 thread_id 从断点续跑，并说清每一步存了什么
 
-**为什么值得学**：AI 研发 Agent 是小米、金山办公这类公司 Agent 岗最常被拿来深挖的场景；第 37 周开始做的 YokeDev 就是这个循环，今天先把骨架讲清楚
+**为什么值得学**：Agent 任务动辄跑几分钟到几小时，进程重启、发版、OOM 都会打断它；Checkpoint 是"可暂停、可恢复"的地基，也是 LangGraph 面试必问的第一题
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Coding Agent 的四个阶段和对应工具？
-2. 设计 Coding Agent 工具的三条原则？
-3. 为什么模型说"完成"不能直接结束？
+1. LangGraph 的 Checkpoint 什么时候存、存了什么？
+2. 进程崩溃后怎么恢复？哪些节点会重跑？
+3. thread_id 怎么设计？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,59 +23,76 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Coding Agent | 能自己读代码、改代码、跑命令、看结果再决定下一步的 Agent，比如 Claude Code、Codex CLI、Aider、OpenHands |
-| ACI（Agent-Computer Interface） | 专门给 Agent 设计的工具接口。SWE-agent 论文提出的说法：工具的输入输出要按模型的习惯设计，而不是照搬人用的命令行 |
-| Observation 观察 | 工具执行后回给模型的结果，比如搜索命中的"文件:行号:内容"、测试的通过数 |
-| 验收器 Verifier | 判断"改对了没有"的客观信号：测试、类型检查、lint、构建。Coding Agent 比聊天助手可靠，靠的就是它 |
-| 精确替换 edit | 给出旧片段和新片段，旧片段在文件里必须**恰好出现一次**才替换 |
+| Checkpoint | 图每跑完一步，把整个 State 拍一张快照存起来，下次可以从这张快照接着跑 |
+| Checkpointer / Saver | 负责把快照写到哪里的组件：InMemorySaver（内存）、SqliteSaver（文件）、PostgresSaver（生产） |
+| thread_id | 一条执行线的编号，同一个 thread_id 的快照串成一条历史。YokeAgent 里就是 run_id |
+| super-step | 图执行的一"拍"：这一拍里能并行跑的节点都跑完，才算一步，每一步结束存一次 Checkpoint |
+| StateSnapshot | `get_state()` 返回的快照对象：values（状态）、next（下一个要跑的节点）、metadata（step、source）等 |
+| durability | 落盘时机：sync（每步写完才继续）、async（边跑边写，默认）、exit（只在结束时写） |
 
-**结论**：Coding Agent = 第 17 周的 Agent Loop + 一组面向代码仓库的工具 + 以测试为准的验收。它和"聊天里给你一段代码"的区别是：**它能运行代码并看到结果**，改错了会从测试失败里得到反馈再改。所以设计 Coding Agent，重点不在 Prompt 写得多漂亮，而在**工具返回什么、验收信号是否可靠、改坏了能不能撤回**。
+**结论**：编译图时传 `checkpointer`，调用时在 config 里带 `thread_id`，LangGraph 就会在**每个 super-step 结束后**把 State 存一份。进程挂了，换一个进程、重新编译同一张图、连同一个库，用 `invoke(None, 同一个 thread_id)` 就能从最后一个快照继续。**已经完成的节点不会重跑，正在跑、没跑完的节点会重跑**，所以有副作用的节点必须幂等。以 langgraph==1.3.2 + langgraph-checkpoint-sqlite==3.2.0 为准。
 
-**1. 四个阶段，每个阶段的工具**
-
-| 阶段 | 典型工具 | 返回给模型什么 | 本周哪天细讲 |
-| --- | --- | --- | --- |
-| 读：定位 | search（ripgrep）、read_file（带行号、分段）、repo_map | "文件:行号:内容"，最多几十条；大文件只给一段 | 第 240 天 |
-| 改：编辑 | edit（search/replace）、apply_patch（unified diff）、write_file | 成功 / 失败原因（匹配 0 次、多次、冲突在第几行） | 第 241 天 |
-| 跑：执行 | run_tests、run_lint、typecheck、受限的 shell | 通过数、失败用例名、第一条断言信息，**不回原始长日志** | 第 242 天 |
-| 验：判断 | 测试全绿 + diff 审查 + 人工确认 | 是否结束、是否交给人 | 第 242、243 天 |
-
-**2. 主循环长什么样**
+**1. 一次运行会存哪几张快照**
 
 ```
-history = [system_prompt, user_task]
-for step in range(MAX_STEPS):                 # 步数上限，防死循环
-    action = llm(history, tools)              # 模型决定调哪个工具
-    if action.name == "finish":
-        if not verify():                      # 模型说完成不算，测试说了算
-            history.append("测试未通过，不能结束"); continue
-        break
-    obs = run_tool(action)                    # 在隔离的 worktree 里执行
-    history.append(compress(obs))             # 观察要压缩：只留关键信息
-else:
-    hand_over_to_human()
+step=-1  source=input   刚收到输入，next=('__start__',)
+step=0   source=loop    输入写进 State，next=('search',)
+step=1   source=loop    search 跑完，next=('write',)      ← 崩溃后从这里恢复
+step=2   source=loop    write 跑完，next=()               ← 结束
 ```
 
-今天的代码就是这个循环的最小版本：假模型按"search → read_file → edit → run_tests"的剧本出动作，看到 `failed=0` 就 finish。修改前测试是 `ran=2 failed=2`（200 × 0.2 = 40 不等于 160，50 × 0 = 0 不等于 50），一次 edit 把 `* discount` 改成 `* (1 - discount)` 后全绿。
+今天代码打印的 `[2, 1, 0, -1]` 就是这四张，`list()` 返回的顺序是新到旧。每张快照里除了 values，还有 `parent_config`（上一张是谁，串成链表）和 pending writes（同一步里已经成功的并行节点的写入，恢复时这些节点不用重跑）。
 
-**3. 工具设计比 Prompt 更重要（ACI 的几条经验）**
+**2. 今天代码做了什么**
 
-- **输出要短且可定位**：search 返回"文件:行号:内容"，不要返回整个文件；read_file 支持起止行，大文件分段读。
-- **失败要可行动**：edit 失败时说清"old 出现 0 次 / 3 次"，模型才知道是该重新读文件还是该扩大上下文。
-- **测试结果要结构化**：只回 ran / failed / 失败用例名 / 第一条断言；原始日志存起来供人看。今天的 `run_tests` 故意不回耗时这类每次都变的内容。
-- **一个工具做一件事**：给一个万能 bash 很省事，但模型容易写出 `sed -i` 改坏文件、或者 `cat` 一个 2 万行的日志把上下文塞满。常用操作做成专用工具，bash 只作兜底并加白名单。
+1. 第一个"进程"：`search` 成功，`write` 抛异常模拟被 kill。此时库里已经有 step=1 的快照。
+2. 关掉连接，相当于进程退出，内存里的图对象全丢了。
+3. 第二个"进程"：重新 `sqlite3.connect` + 重新 `compile`，`get_state` 读到 search 的日志和 `next=('write',)`。
+4. `invoke(None, cfg)`：输入传 `None` 表示"不给新输入，接着跑"。结果 search 只执行了 1 次，write 执行了 2 次（第一次崩了）。
 
-**4. 开源 Coding Agent 的做法（以各项目当前文档为准）**：Aider 用 Repo Map 给模型看仓库结构，编辑用 search/replace 块或 diff；SWE-agent 提出 ACI，给模型做了带窗口的文件查看和编辑命令；OpenHands 把执行放进 Docker 沙箱；Claude Code、Codex CLI 都提供读文件、搜索、编辑、执行命令几类工具，编辑分别以字符串替换和 patch 为主。共同点：**读得少而准、改得小而可校验、跑在隔离环境、以测试为准**。
+**3. durability：什么时候真正落盘**
 
-**5. 验收：为什么"模型说完成"不算**：模型会过早宣布成功，也会为了让测试通过去改测试。所以：① finish 前程序自己再跑一遍测试；② 测试文件对 Agent 只读（第 242 天）；③ 没有测试的需求，先让 Agent 写一个能复现问题的失败测试，再修；④ 最终 diff 交给人 Review，合并和 push 永远需要人确认。
+| 模式 | 行为 | 适合 |
+| --- | --- | --- |
+| sync | 每一步写完 Checkpoint 才开始下一步 | 支付、退款这类最怕丢进度的任务 |
+| async（默认） | 下一步开始执行的同时后台写上一步 | 大多数场景，性能和可靠性折中 |
+| exit | 只在图结束或中断时写 | 短任务、追求速度，中途崩溃会丢全部进度 |
 
-**6. 常见坑**：把整个仓库塞进上下文；edit 的旧片段太短匹配到多处；测试日志原样回传撑爆上下文；循环里没有"连续 N 步没有进展就停"的检测；直接在用户的工作目录里改，改坏了没法撤回（第 243 天用 worktree 解决）。
+用法：`app.invoke(inputs, cfg, durability="sync")`。
 
-**前端类比**：这个循环很像你开着 **Vite + Vitest watch** 写代码：改一行 → 测试自动重跑 → 看红绿 → 再改。区别是改代码的人换成了模型，所以测试必须更可靠、反馈必须更短。
+**4. Saver 怎么选**
 
-**在 YokeAgent 里**：YokeDev 是跑在 YokeAgent Runtime 上的一个 Agent 配置，四类工具注册进第 18 周的 Tool Registry；每次工具调用是一个 Step，Trace 里能看到"搜了什么、改了哪、测试从 2 个失败变成 0 个"。
+| Saver | 包 | 用途 |
+| --- | --- | --- |
+| InMemorySaver | langgraph 自带 | 单测、Notebook，进程一退就没了 |
+| SqliteSaver / AsyncSqliteSaver | langgraph-checkpoint-sqlite | 本地开发、单机小工具 |
+| PostgresSaver / AsyncPostgresSaver | langgraph-checkpoint-postgres | 生产，多 Worker 共享，YokeAgent 用这个 |
 
-**面试这样答：**Coding Agent 本质是一个 Agent 循环加上面向代码库的工具：读（搜索、按行读文件、Repo Map）、改（精确替换或 patch）、跑（测试、lint、类型检查）、验（以测试结果为准）。我设计时重点放在工具接口上：输出短而可定位，失败信息可行动，测试只回失败用例和第一条断言。模型说完成不算，程序会再跑一遍测试；测试文件对 Agent 只读防止作弊；所有改动在独立的 git worktree 里，最后以 diff 交给人审查，合并需要人确认。
+```
+# 生产写法参考（PostgreSQL，API 以官方文档为准）
+from langgraph.checkpoint.postgres import PostgresSaver
+
+with PostgresSaver.from_conn_string(DB_URI) as saver:
+    saver.setup()                       # 第一次运行建表，相当于迁移
+    app = graph.compile(checkpointer=saver)
+    app.invoke(inputs, {"configurable": {"thread_id": run_id}})
+
+# SQLite 也有同样的上下文管理器写法
+with SqliteSaver.from_conn_string("yoke.sqlite") as saver: ...
+```
+
+**5. 常见坑**
+
+- **thread_id 用错粒度**：用 user_id 当 thread_id，一个用户的所有任务挤在一条历史里互相覆盖。应该一个任务（run）一个 thread_id。
+- **State 里放了不能序列化的东西**：数据库连接、函数、文件句柄放进 State，存 Checkpoint 时直接报错。State 只放纯数据，连接放闭包或依赖里（今天的 `build(conn)` 就是这样）。
+- **以为恢复后什么都不会重跑**：崩溃时正在跑的节点会从头再跑一遍，发邮件、扣款这种操作要带幂等键（第 34 周学过），第 167 天项目里会做。
+- **Checkpoint 越积越多**：每步一张全量快照，长任务很快几千条。要定期清理已完成任务（`delete_thread`），或只保留最近 N 张。
+
+**前端类比**：像在线文档的"自动保存草稿"，每次输入停下来就存一份，浏览器崩了重新打开还在；thread_id 就是文档 id。
+
+**在 YokeAgent 里**：每个 Agent 任务一个 run_id 当 thread_id，Checkpoint 存 PostgreSQL；Worker 重启时扫描状态是"运行中"的 run，挨个 `invoke(None, ...)` 续跑。
+
+**面试这样答：**LangGraph 的 Checkpointer 在每个 super-step 结束后把整个 State 连同下一步要跑的节点存成快照，按 thread_id 串成历史。进程崩溃后，重新编译同一张图、连同一个存储，用同一个 thread_id 调 invoke(None) 就从最后一个快照继续，已完成的节点不重跑，没跑完的节点会重跑，所以有副作用的节点要幂等。生产用 PostgresSaver，默认 async 落盘，关键任务用 sync；thread_id 按任务粒度设计，State 只放可序列化数据，并定期清理已完成任务的快照。
 
 ## 代码：一行一行敲
 
@@ -85,7 +102,7 @@ else:
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day239_coding_loop.py` | **你的练习文件**，从空行开始自己敲 |
+| `day141_checkpoint_sqlite.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -96,124 +113,130 @@ node study-days/day.js 239 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day239_coding_loop.py
+uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langgraph-checkpoint-sqlite==3.2.0 python day141_checkpoint_sqlite.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 14 | `def run_tests()` |
-| 23 | `def tool()` |
-| 42 | `def fake_llm()` |
+| 12 | `class State` |
+| 21 | `def search()` |
+| 26 | `def write()` |
+| 33 | `def build()` |
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～6 行
 
 ```python
-# Coding Agent 主循环：读（search / read）→ 改（edit）→ 跑（run_tests）→ 验（看测试结果决定是否结束）
-import re
-import subprocess
-import sys
+# Checkpoint 落盘到 SQLite：第一次运行在第 2 步"崩溃"，换一个连接（模拟重启）用同一个 thread_id 续跑
+import operator
+import sqlite3
 import tempfile
 from pathlib import Path
+from typing import Annotated, TypedDict
 ```
 
-#### 第 2 段 · 原文件第 8～11 行
+#### 第 2 段 · 原文件第 8～9 行
 
 ```python
-CALC = "def total(prices: list[int], discount: float) -> int:\n    return int(sum(prices) * discount)\n"
-TEST = ("import unittest\nfrom calc import total\n\nclass T(unittest.TestCase):\n"
-        "    def test_discount(self):\n        self.assertEqual(total([100, 100], 0.2), 160)\n"
-        "    def test_no_discount(self):\n        self.assertEqual(total([50], 0), 50)\n")
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
 ```
 
-#### 第 3 段 · 原文件第 14～20 行
+#### 第 3 段 · 原文件第 12～14 行
 
 ```python
-def run_tests(root: Path) -> str:
-    # 真实项目要放进沙箱（第 29 周），这里只做超时 + 固定工作目录
-    r = subprocess.run([sys.executable, "-B", "-m", "unittest", "-q"], cwd=root,
-                       capture_output=True, text=True, timeout=30)
-    ran = re.search(r"Ran (\d+) test", r.stderr).group(1)
-    bad = re.search(r"failures=(\d+)", r.stderr)
-    return f"ran={ran} failed={bad.group(1) if bad else 0}"      # 不把耗时等不稳定内容回给模型
+class State(TypedDict):
+    task: str
+    logs: Annotated[list[str], operator.add]  # reducer：每个节点返回的日志追加进来
 ```
 
-#### 第 4 段 · 原文件第 23～38 行
+#### 第 4 段 · 原文件第 17～18 行
 
 ```python
-def tool(root: Path, name: str, args: dict) -> str:
-    if name == "search":       # 简化版 grep：返回 文件:行号:内容
-        hits = [f"{p.name}:{i}:{line.strip()}" for p in sorted(root.glob("*.py"))
-                for i, line in enumerate(p.read_text().splitlines(), 1) if args["q"] in line]
-        return "\n".join(hits)
-    if name == "read_file":
-        return (root / args["path"]).read_text()
-    if name == "edit":         # 精确替换，old 必须唯一出现，防止改错地方
-        p = root / args["path"]
-        text = p.read_text()
-        if text.count(args["old"]) != 1:
-            return f"edit 失败：old 出现 {text.count(args['old'])} 次"
-        p.write_text(text.replace(args["old"], args["new"]))
-        return "edit ok"
-    if name == "run_tests":
-        return run_tests(root)
+CALLS: dict[str, int] = {"search": 0, "write": 0}  # 统计每个节点真实执行了几次
+CRASH = {"on": True}  # 第一次运行时让 write 节点模拟进程崩溃
 ```
 
-#### 第 5 段 · 原文件第 39 行
+#### 第 5 段 · 原文件第 21～23 行
 
 ```python
-    return f"未知工具 {name}"
+def search(state: State) -> dict:
+    CALLS["search"] += 1
+    return {"logs": [f"search: 查到 3 篇关于 {state['task']} 的资料"]}
 ```
 
-#### 第 6 段 · 原文件第 42～50 行
+#### 第 6 段 · 原文件第 26～30 行
 
 ```python
-def fake_llm(history: list[tuple[str, str]]) -> tuple[str, dict]:
-    # 假模型：按"读 → 改 → 跑 → 验"的固定剧本出动作；真实模型会看 history 决定
-    script = [("search", {"q": "def total"}), ("read_file", {"path": "calc.py"}),
-              ("edit", {"path": "calc.py", "old": "* discount)", "new": "* (1 - discount))"}),
-              ("run_tests", {})]
-    step = len(history)
-    if step > 0 and history[-1][1].endswith("failed=0"):
-        return "finish", {"summary": "折扣应乘 (1 - discount)，测试全部通过"}
-    return script[step] if step < len(script) else ("finish", {"summary": "放弃"})
+def write(state: State) -> dict:
+    CALLS["write"] += 1
+    if CRASH["on"]:
+        raise RuntimeError("进程被 kill（模拟）")
+    return {"logs": ["write: 报告已生成"]}
 ```
 
-#### 第 7 段 · 原文件第 53～68 行
+#### 第 7 段 · 原文件第 33～40 行
 
 ```python
-with tempfile.TemporaryDirectory() as d:
-    root = Path(d)
-    (root / "calc.py").write_text(CALC)
-    (root / "test_calc.py").write_text(TEST)
-    print("修改前:", run_tests(root))
-    history: list[tuple[str, str]] = []
-    for _ in range(8):                                  # 步数上限
-        name, args = fake_llm(history)
-        if name == "finish":
-            print("finish:", args["summary"])
-            break
-        obs = tool(root, name, args)
-        history.append((name, obs))
-        print(f"[{len(history)}] {name} -> {obs.splitlines()[0]}")
-    print("验证:", run_tests(root))
-    print("最终代码:", (root / "calc.py").read_text().splitlines()[1].strip())
+def build(conn: sqlite3.Connection):
+    g = StateGraph(State)
+    g.add_node("search", search)
+    g.add_node("write", write)
+    g.add_edge(START, "search")
+    g.add_edge("search", "write")
+    g.add_edge("write", END)
+    return g.compile(checkpointer=SqliteSaver(conn))
+```
+
+#### 第 8 段 · 原文件第 43～44 行
+
+```python
+db = Path(tempfile.mkdtemp()) / "yoke_ckpt.sqlite"
+cfg = {"configurable": {"thread_id": "task-42"}}
+```
+
+#### 第 9 段 · 原文件第 46～52 行
+
+```python
+# ---- 第一次"进程"：跑到 write 时崩溃 ----
+conn1 = sqlite3.connect(db, check_same_thread=False)
+try:
+    build(conn1).invoke({"task": "LangGraph", "logs": []}, cfg)
+except RuntimeError as e:
+    print("第一次运行失败:", e)
+conn1.close()  # 进程退出，内存里的图对象全部丢掉
+```
+
+#### 第 10 段 · 原文件第 54～66 行
+
+```python
+# ---- 第二次"进程"：重新连库、重新编译图 ----
+CRASH["on"] = False
+conn2 = sqlite3.connect(db, check_same_thread=False)
+app = build(conn2)
+snap = app.get_state(cfg)
+print("重启后读到的进度:", snap.values["logs"])
+print("下一个要跑的节点:", snap.next)
+result = app.invoke(None, cfg)  # 传 None = 不给新输入，从断点继续
+print("最终日志:", result["logs"])
+print("节点执行次数:", CALLS)
+steps = [c.metadata["step"] for c in app.checkpointer.list(cfg)]
+print("task-42 的 checkpoint 步号（新→旧）:", steps)
+conn2.close()
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-修改前: ran=2 failed=2
-[1] search -> calc.py:1:def total(prices: list[int], discount: float) -> int:
-[2] read_file -> def total(prices: list[int], discount: float) -> int:
-[3] edit -> edit ok
-[4] run_tests -> ran=2 failed=0
-finish: 折扣应乘 (1 - discount)，测试全部通过
-验证: ran=2 failed=0
-最终代码: return int(sum(prices) * (1 - discount))
+第一次运行失败: 进程被 kill（模拟）
+重启后读到的进度: ['search: 查到 3 篇关于 LangGraph 的资料']
+下一个要跑的节点: ('write',)
+最终日志: ['search: 查到 3 篇关于 LangGraph 的资料', 'write: 报告已生成']
+节点执行次数: {'search': 1, 'write': 2}
+task-42 的 checkpoint 步号（新→旧）: [2, 1, 0, -1]
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -221,90 +244,94 @@ finish: 折扣应乘 (1 - discount)，测试全部通过
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码，第一行输出是？
-print("修改前:", run_tests(root))
+# 运行今天的代码
+print("节点执行次数:", CALLS)
 ```
 
-- A. 修改前: ran=2 failed=0
-- B. 修改前: ran=2 failed=1
-- C. 修改前: ran=2 failed=2
+- A. {'search': 1, 'write': 1}
+- B. {'search': 2, 'write': 2}
+- C. {'search': 1, 'write': 2}
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。两个用例都失败：total([100, 100], 0.2) 算出 40 不是 160；total([50], 0) 算出 0 不是 50。
+**正确答案：C**。search 在崩溃前已经完成并存了 Checkpoint，恢复时不重跑；write 第一次崩了，恢复后从头再跑一次，所以是 2 次。
 
 </details>
 
 ### 2. 先作答
 
-edit 工具要求 old 在文件里"恰好出现一次"，主要是为了？
+app.invoke(None, {"configurable": {"thread_id": "task-42"}}) 里的 None 是什么意思？
 
-- A. 让替换更快
-- B. 避免改错地方：出现多次时不知道该改哪一处，出现 0 次说明模型看的内容已经过期
-- C. 方便统计改了几行
+- A. 清空这个 thread 的状态重新开始
+- B. 不给新输入，从这个 thread 最后一个 Checkpoint 接着跑
+- C. 只读取状态，不执行任何节点
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。匹配多处就拒绝并告诉模型出现了几次，让它带上更多上下文；0 次说明要重新读文件。
+**正确答案：B**。输入为 None 时 LangGraph 从已有快照的 next 继续执行；只读状态要用 get_state。
 
 </details>
 
 ### 3. 先作答
 
-为什么 run_tests 只返回 ran / failed，不把 unittest 的 stderr 原样回给模型？
+用 durability="exit" 跑一个 10 步的任务，第 7 步时进程被 kill，重启后会怎样？
 
-- A. stderr 里没有有用信息
-- B. 原始日志又长又带耗时等每次都变的内容，会挤占上下文；结构化的关键信息更利于模型判断
-- C. Python 不允许读取 stderr
+- A. 从第 7 步继续
+- B. 从第 6 步继续
+- C. 没有可用的进度，只能从头跑
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。原始日志存起来给人看，回给模型的是压缩后的观察：通过数、失败用例、第一条断言。
+**正确答案：C**。exit 模式只在图结束或中断时写 Checkpoint，中途崩溃前什么都没写下来。
 
 </details>
 
-### 4. 先作答
+### 4. 看代码，猜输出
 
-假模型在什么条件下调用 finish？
+```python
+# 今天代码最后一行
+print(steps)  # [2, 1, 0, -1]
+# step=-1 那张快照代表什么？
+```
 
-- A. 走完 4 步剧本就 finish
-- B. 上一步观察以 failed=0 结尾时
-- C. 步数到 8 时
+- A. 刚收到输入、还没写进 State 的时刻
+- B. write 节点崩溃的时刻
+- C. 图结束的时刻
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。fake_llm 检查 history[-1] 的观察是否以 failed=0 结尾，真实项目里 finish 之后程序还会再验证一遍。
+**正确答案：A**。step=-1 的 source 是 input，表示收到输入；0 是输入写进 State，之后每个节点跑完加 1。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Coding Agent 的四个阶段和对应工具？</summary>
+<details><summary>1. LangGraph 的 Checkpoint 什么时候存、存了什么？</summary>
 
-读（search、按行 read_file、Repo Map）→ 改（search/replace 或 patch）→ 跑（测试、lint、类型检查）→ 验（测试全绿 + diff 审查 + 人确认）。
-
-</details>
-
-<details><summary>2. 设计 Coding Agent 工具的三条原则？</summary>
-
-输出短而可定位（文件:行号），失败信息可行动（匹配几次、冲突在哪行），测试结果结构化（失败用例 + 第一条断言），原始日志另存。
+每个 super-step 结束后存一次，内容是完整 State、下一步要跑的节点 next、metadata（step、source）和父快照引用，按 thread_id 串成历史。
 
 </details>
 
-<details><summary>3. 为什么模型说"完成"不能直接结束？</summary>
+<details><summary>2. 进程崩溃后怎么恢复？哪些节点会重跑？</summary>
 
-模型会过早宣布成功或改测试作弊，所以 finish 前程序再跑测试，测试文件只读，最终 diff 交给人审查。
+重新编译图、连同一个存储，用同一个 thread_id 调 invoke(None)；已完成的节点不重跑，崩溃时正在跑的节点会重跑，所以副作用要幂等。
+
+</details>
+
+<details><summary>3. thread_id 怎么设计？</summary>
+
+按任务粒度，一个 run 一个 thread_id，不要用 user_id；YokeAgent 里直接用 run_id。
 
 </details>
 
 ## 动手任务
 
-在今天的代码上：① 新增工具 `run_lint`，用 `python -m py_compile calc.py` 检查语法，返回 ok 或第一行错误；② 把假模型第 3 步的 `old` 改成 `"discount"`（会匹配多次），观察 edit 返回的失败原因，再让假模型第 4 步用更长的 old 重试成功；③ 加"连续 3 步观察完全相同就停止"的检测。交付：代码 + 运行输出，输出里能看到一次 edit 失败和一次成功。
+在 `yoke-agent/playground/day141/` 跑通今天的代码，然后：① 在 `search` 和 `write` 之间加一个 `review` 节点，让崩溃发生在 review 里，验证 search 只跑 1 次；② 给 `invoke` 加 `durability="exit"` 再跑一遍，观察重启后 `get_state` 读到了什么，用一句话写下结论；③ 用 `sqlite3` 命令行打开库文件执行 `.tables`，记下 SqliteSaver 建了哪几张表。交付：代码 + 三段输出截图 + 一句话结论。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Coding Agent 的"读 → 改 → 跑 → 验"主循环，并用假模型写了一个最小版本（粘贴代码）。请你扮演 AI 研发平台的面试官，依次追问：工具的返回值应该怎么设计、为什么不只给模型一个 bash、模型说完成了你怎么验证、改坏了怎么撤回。一次一个问题，等我回答后指出漏掉的点，不要直接给出完整答案。
+我今天学了 LangGraph 的 Checkpoint：用 SqliteSaver 落盘，模拟进程崩溃后用同一个 thread_id 续跑（代码粘贴在下面）。请你扮演 Agent 平台方向的面试官，围绕"崩溃恢复"连环追问：哪些节点会重跑、durability 三种模式怎么选、thread_id 怎么设计、多个 Worker 同时恢复同一个任务怎么办。一次只问一个问题，等我回答后指出漏洞再追问，不要直接给出答案。
 ```
 
 ## 完成标准（今天算学会的证据）

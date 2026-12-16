@@ -1,10 +1,13 @@
-tool  search_docs  只读=True 危险=None
-tool  delete_doc   只读=None 危险=True
-res   kb://stats  (application/json)
-tmpl  kb://docs/{doc_id}
-prompt summarize 参数=['doc_id']
----- 使用 ----
-call_tool   -> {'result': ['d1']}
-read d1     -> MCP 用 JSON-RPC 2.0 通信
-read stats  -> {'docs': 2}
-get_prompt  -> user 请用 3 句话总结文档 d2，并标出引用。
+  超时后恢复 第 1 次失败 408，0.16s 后重试
+  超时后恢复 第 2 次失败 408，0.15s 后重试
+超时后恢复: 第 3 次成功，累计等待 0.31s
+  限流听 Retry-After 第 1 次失败 429，2.0s 后重试
+限流听 Retry-After: 第 2 次成功，累计等待 2.00s
+参数错误: 400 不可重试，立即失败
+  一直 503 第 1 次失败 503，0.16s 后重试
+  一直 503 第 2 次失败 503，0.15s 后重试
+  一直 503 第 3 次失败 503，1.3s 后重试
+一直 503: 重试 4 次仍失败（最后一次 503），交给 fallback
+  预算不够 第 1 次失败 429，5.0s 后重试
+预算不够: 再等 5.0s 会超出 6.0s 总预算，停止重试
+退避上限: [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]

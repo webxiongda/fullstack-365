@@ -1,21 +1,16 @@
-  llm 收到取消，清理中
-  llm finally 释放资源
-1. 超时 → TimeoutError
-  tool 收到取消，清理中
-  tool finally 释放资源
-2. wait_for 超时
-  job 收到取消，清理中
-  job finally 释放资源
-3. 任务已取消: True
-  A 收到取消，清理中
-  A finally 释放资源
-  B finally 释放资源
-  C 收到取消，清理中
-  C finally 释放资源
-4. TaskGroup 失败: ['B 参数错误']
-  X finally 释放资源
-  Y finally 释放资源
-5. 全部完成: X:ok Y:ok
-6. 外层超时，save 还在跑: True
-  save finally 释放资源
-   save 结果: save:ok
+[cat, bear, panda]
+总额 59500 分，平均 14875.0，最大 39900
+[显示器, 贴纸, 键盘, 鼠标]
+城市：深圳、北京、上海
+true false
+还没执行
+map 1
+map 2
+map 3
+[10, 20, 30]
+第二次使用: stream has already been operated upon or closed
+处理 1
+处理 3
+处理 4
+[4]
+toList() 结果不可修改

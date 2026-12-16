@@ -1,21 +1,21 @@
-# Day 138 · 工具调用节点
+# Day 138 · Rerank 重排
 
-> 第 20 周 · LangGraph（上） ｜ 阶段 P3 · Agent 核心
-> 日期：2027-04-30（周五） ｜ 类型：课程日
+> 第 20 周 · Embedding 与向量检索 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-07（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 ToolNode + tools_condition 搭出"模型 → 工具 → 模型"的工具调用循环，看懂 AIMessage.tool_calls 和 ToolMessage 的结构，正确配置工具错误处理
+**今天学完你要能做到**：能说清 Rerank 为什么比向量召回准、为什么只能用在少量候选上，会用重排分数做"答不了就说不知道"的阈值
 
-**为什么值得学**：工具调用节点就是 LangGraph 版的 Agent Loop 核心；面试会问"工具报错时图会怎样""怎么在工具节点里加权限检查"，M20 也要用它重写 Runtime
+**为什么值得学**：召回决定"能不能找到"，Rerank 决定"前几条准不准"，直接影响大模型答案质量；RAG 面试里"怎么提升检索精度"，Rerank 是必答项
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. LangGraph 的工具调用循环怎么搭？
-2. ToolNode 默认怎么处理工具异常？
-3. 什么时候不用 ToolNode，自己写工具节点？
+1. 双塔和交叉编码器的区别？
+2. Rerank 在 RAG 里怎么用？
+3. Rerank 的时延怎么控制？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,60 +23,53 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| AIMessage.tool_calls | 模型想调用的工具列表，每项有 name、args、id |
-| ToolMessage | 工具执行结果，用 tool_call_id 对应到某次调用，status 是 success 或 error |
-| ToolNode | LangGraph 预置节点：读最后一条 AIMessage 的 tool_calls，执行对应工具，返回 ToolMessage |
-| tools_condition | 预置路由函数：最后一条消息有 tool_calls 就去 tools 节点，否则结束 |
-| @tool | langchain-core 的装饰器，从类型注解和 docstring 生成工具 Schema |
-| handle_tool_errors | ToolNode 的参数，决定哪些异常被转成错误消息回给模型 |
+| Rerank 重排 | 召回之后，用更准但更慢的模型给候选重新打分排序 |
+| 双塔 Bi-Encoder | 问题和文档分别变成向量再比相似度；文档向量可以提前算好，所以快 |
+| 交叉编码器 Cross-Encoder | 把"问题 + 文档"拼在一起送进模型直接打相关分；能看到两边每个词的关系，所以准，但每对都要算一次 |
+| P@k 精确率 | 前 k 条结果里有几条是真正相关的 |
+| 两阶段检索 | 先粗召回几十条（快），再精排出几条（准） |
+| 相关性阈值 | 重排最高分都低于它，就认为知识库里没有答案 |
 
-**结论**：工具调用循环在图里只有两个节点、三条边：`model` 产出带 tool_calls 的 AIMessage → `tools_condition` 判断要不要调工具 → `ToolNode` 执行并返回 ToolMessage → 回到 `model`。这就是第 17 周手写的 Agent Loop，只是循环和消息拼接交给了框架。以 **langgraph==1.3.2 + langchain-core==1.9.4** 为准。
+**结论**：召回用双塔，快但粗；Rerank 用交叉编码器，准但慢。所以先召回 20～50 条，再 Rerank 出前 3～5 条给大模型。Rerank 分数还能当阈值，最高分太低就回答"没找到"，减少幻觉。
 
-**1. 图的结构**
+**1. 为什么交叉编码器更准**
 
-```
-g = StateGraph(MessagesState)              # 内置状态：messages 字段带 add_messages reducer
-g.add_node("model", fake_model)
-g.add_node("tools", ToolNode(TOOLS, handle_tool_errors=on_tool_error))
-g.add_edge(START, "model")
-g.add_conditional_edges("model", tools_condition)   # 有 tool_calls → "tools"，否则 → END
-g.add_edge("tools", "model")               # 工具结果回到模型
-```
-
-今天的 `fake_model` 是确定的假模型：按已有 ToolMessage 的数量走剧本，但返回的 AIMessage 结构和真实模型一模一样。接真实模型时换成 `llm.bind_tools(TOOLS).invoke(s["messages"])`，其余代码不变。
-
-**2. 消息结构**
-
-| 消息 | 关键字段 | 对应 OpenAI 格式 |
+|  | 双塔（Embedding） | 交叉编码器（Reranker） |
 | --- | --- | --- |
-| AIMessage | content、tool_calls=[{name, args, id, type}] | assistant 消息的 tool_calls（arguments 是 JSON 字符串，这里 args 已解析成 dict） |
-| ToolMessage | content、tool_call_id、status | role=tool 的消息 |
+| 怎么算 | 问题、文档各自编码成向量，再算余弦 | "[问题] [SEP] [文档]" 一起过 Transformer，输出一个相关分 |
+| 看到什么 | 文档向量提前算好，看不到问题 | 注意力能看到问题和文档每个词之间的关系 |
+| 速度 | 文档向量离线算，查询时一次矩阵乘法 | 每个候选都要跑一次模型，100 个候选就 100 次 |
+| 用在 | 从百万条里召回 | 对几十条候选精排 |
 
-每个 tool_call 的 id 必须有对应的 ToolMessage，否则下一次调用真实模型会报错（第 10 周讲过）。ToolNode 会保证这一点，包括工具报错时也会返回一条 status=error 的 ToolMessage。
+今天代码里，召回阶段的前两名是"常见报错排查指南"和"API Key 是调用接口的凭证"，都和"API Key"或"报错"字面相关，但没有回答"过期了怎么办"，P@2 = 0。假的交叉编码器同时看问题和文档，发现 d1 里"API Key 已过期"连在一起且给出了动作"重新生成"，排到第一，P@2 = 1.0。真实模型学到的是类似但复杂得多的匹配规律。
 
-**3. 并行工具调用**
+**2. 常用的 Reranker**
 
-一条 AIMessage 里有多个 tool_calls 时（第 10 周的并行工具调用），ToolNode 并发执行它们（同步工具在线程池里跑），返回结果的顺序和调用顺序一致。今天的第 1 轮同时查 A100 和 A999，输出里 c1、c2 按顺序返回。
+- 开源：BGE 系列的 bge-reranker-v2-m3（中英文都行）、Jina Reranker，可以本地部署在 GPU 上。
+- API：Cohere Rerank、阿里云百炼 / 通义的 rerank 模型、Jina API，按调用计费。
+- LLM 当 Reranker：让大模型给每个候选打 0～10 分或直接排序，效果好但慢且贵，适合候选很少的场景。
+- 调用格式大同小异：输入 `query` + `documents` 列表，返回每个文档的 `relevance_score`。Rerank 也走 M19 网关记用量。
 
-**4. 错误处理：最容易踩的坑**
+**3. 用分数做阈值：会说"不知道"**
 
-| handle_tool_errors | 行为 |
-| --- | --- |
-| 默认值 | **只兜住参数不合法**（模型传错参数），转成错误消息；工具**执行时**抛出的业务异常会**重新抛出**，整张图中断 |
-| True | 所有异常都转成错误消息 |
-| 字符串 | 所有异常都返回这段固定文本 |
-| 函数 `def f(e: ValueError) -> str` | 按参数的类型注解只处理这类异常，返回值作为错误消息 |
-| False | 不处理，全部抛出 |
+```
+召回 top 20 → Rerank → 最高分 < 阈值？ → 是：直接回答"知识库里没有找到相关内容"
+                                    → 否：取分数 ≥ 阈值的前 3～5 条，拼进提示词
+```
 
-今天的代码最初没配这个参数，A999 不存在时 `ValueError` 直接让整张图崩了；配上 `on_tool_error` 后变成 `status=error` 的 ToolMessage，模型看到后只给 A100 退款，并告诉用户核对单号。这和第 18 周"错误回传给模型，而不是让 Agent 崩溃"是同一个原则。建议：预期内的业务异常定义成专门的类型交给 handler；真正的 bug 让它抛出去，被监控发现。
+今天代码里"发票怎么开"最高分 0.0，不调大模型直接回答没找到。这比把无关片段塞给模型、让它硬编一个答案好得多（第 58 天说过幻觉的来源之一就是上下文不相关）。M20 / 知识库 RAG 的验收项"检索不到时明确回答不知道"就靠这一步。阈值要在评测集上定：画出"阈值 vs 误拒率 / 误答率"的曲线，按业务选点。
 
-**5. 什么时候自己写工具节点**
+**4. 时延和成本**
 
-- ToolNode 适合"拿到就执行"的工具。YokeAgent 需要在执行前做**权限分级和人工确认**（第 18 周）、调 MCP 工具（第 130 天）、记审计日志、裁剪超长结果，这时自己写一个节点更清楚：读最后一条 AIMessage 的 tool_calls，逐个检查权限、执行、包成 ToolMessage 返回。
-- MCP 工具也可以先转换成 LangChain 工具再交给 ToolNode，社区有 langchain-mcp-adapters 这类包；但自己写节点能把 Host 侧的权限控制放在一处。
-- 以 1.3.2 为准，`langgraph.prebuilt.create_react_agent` 已标记弃用（源码提示迁移到 `langchain.agents.create_agent`）。理解今天这两个节点的结构，比记住某个封装函数更重要。
+- Rerank 的耗时和候选数量、文档长度成正比，候选控制在 20～50 条，每条截断到 512 token 左右。
+- 候选可以分批并发发给 Reranker；本地模型用 GPU 批量推理。
+- 对时延特别敏感的场景（输入联想），可以只在召回分数接近、难以区分时才 Rerank。
 
-**面试这样答：**LangGraph 里的工具循环是两个节点：模型节点返回带 tool_calls 的 AIMessage，tools_condition 判断有调用就去 ToolNode，ToolNode 按调用执行工具、返回带 tool_call_id 的 ToolMessage，再回到模型，直到模型不再调工具。多个 tool_calls 会并发执行，结果按调用顺序返回。要注意 ToolNode 默认只把参数错误转成消息，业务异常会抛出让图中断，所以我会给预期内的异常配 handle_tool_errors，转成 status=error 的消息让模型自己处理。需要权限确认、审计、MCP 路由时，我自己写工具节点，把这些检查集中在一处。
+**5. 其他排序技巧**：**MMR**（最大边际相关）在相关的同时去掉内容重复的片段，避免前 5 条都是同一段话的不同切片；**元数据加权**，比如最新版本的文档加分；**父子块**，用小块召回和重排，返回它所在的大块给模型（第 21 周）。
+
+**在 YokeAgent 里**：检索服务的完整链路是"向量 + 关键词各 20 条 → RRF → Rerank 取前 5 → 阈值过滤"；Agent 调用知识库工具时，没有达到阈值的结果直接返回"未找到"，让 Agent 决定换个关键词再查还是问用户。
+
+**面试这样答：**检索分两阶段：召回用双塔 Embedding 加 BM25，文档向量离线算好，从大量数据里快速找出几十条；精排用交叉编码器，把问题和文档拼在一起过模型，能看到两边词和词之间的关系，所以更准，但每个候选都要算一次，只能用在几十条上。我一般召回 20 到 50 条，Rerank 后取前 5 条。Rerank 的分数还能做阈值，最高分低于阈值就直接回答没找到，减少幻觉，阈值在评测集上按误拒率和误答率选。
 
 ## 代码：一行一行敲
 
@@ -86,7 +79,7 @@ g.add_edge("tools", "model")               # 工具结果回到模型
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day138_toolnode.py` | **你的练习文件**，从空行开始自己敲 |
+| `day82_rerank.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -97,122 +90,102 @@ node study-days/day.js 138 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langchain-core==1.9.4 python day138_toolnode.py
+python day82_rerank.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 11 | `def get_order()` |
-| 19 | `def refund()` |
-| 27 | `def on_tool_error()` |
-| 31 | `def fake_model()` |
+| 16 | `def terms()` |
+| 23 | `def fake_cross_encoder()` |
+| 35 | `def precision_at()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 7 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～5 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# 工具调用节点：假模型节点产出 tool_calls -> ToolNode 执行 -> 结果回到模型（langgraph==1.3.2 + langchain-core==1.9.4）
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.tools import tool
-from langgraph.graph import START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode, tools_condition
+# Rerank：召回 top-N（快但粗）→ 交叉编码器逐对打分（慢但准）→ 取 top-k，低于阈值就承认"不知道"
+import re
 ```
 
-#### 第 2 段 · 原文件第 7 行
+#### 第 2 段 · 原文件第 4～13 行
 
 ```python
-ORDERS = {"A100": "已发货", "A200": "待付款"}
+QUERY = "API Key 过期了怎么办"
+RECALLED = [  # 混合检索 RRF 后的前 6 名（召回阶段的顺序）
+    ("d7", "常见报错排查指南：先看错误码，再看日志"),
+    ("d2", "API Key 是调用接口的凭证，不要泄露"),
+    ("d9", "Key 的权限范围可以在控制台修改"),
+    ("d1", "ERR-4031 表示 API Key 已过期，请在控制台重新生成新的 Key"),
+    ("d4", "账号过期后数据会保留 30 天"),
+    ("d6", "API Key 过期前 7 天会发邮件提醒"),
+]
+RELEVANT = {"d1", "d6"}  # 人工标注：真正回答了问题的文档
 ```
 
-#### 第 3 段 · 原文件第 10～15 行
+#### 第 3 段 · 原文件第 16～20 行
 
 ```python
-@tool
-def get_order(order_id: str) -> str:
-    """查询订单状态"""
-    if order_id not in ORDERS:
-        raise ValueError(f"订单 {order_id} 不存在")
-    return f"{order_id} {ORDERS[order_id]}"
+def terms(text: str) -> set[str]:
+    words = {w.lower() for w in re.findall(r"[A-Za-z0-9\-]+", text)}
+    for seg in re.findall(r"[\u4e00-\u9fff]+", text):
+        words |= {seg[i:i + 2] for i in range(len(seg) - 1)}
+    return words
 ```
 
-#### 第 4 段 · 原文件第 18～21 行
+#### 第 4 段 · 原文件第 23～32 行
 
 ```python
-@tool
-def refund(order_id: str, amount: int) -> str:
-    """发起退款，amount 单位是分"""
-    return f"{order_id} 退款 {amount / 100:.2f} 元已受理"
+def fake_cross_encoder(query: str, doc: str) -> float:
+    """假的交叉编码器：真实模型（如 bge-reranker）把 query 和 doc 拼在一起过一遍 Transformer 输出 0～1 分。
+    这里用规则模拟它"同时看两边"的能力：覆盖率 + 关键短语是否连在一起 + 是否给出了动作"""
+    q, d = terms(query), terms(doc)
+    coverage = len(q & d) / len(q)
+    if coverage < 0.3:  # 话题都对不上，后面的加分不算
+        return round(coverage * 0.5, 2)
+    phrase = 0.3 if re.search(r"api key (已)?过期", doc.lower()) else 0.0
+    action = 0.2 if re.search(r"重新生成|更换|续期", doc) else 0.0
+    return round(min(1.0, coverage * 0.5 + phrase + action), 2)
 ```
 
-#### 第 5 段 · 原文件第 24 行
+#### 第 5 段 · 原文件第 35～36 行
 
 ```python
-TOOLS = [get_order, refund]
+def precision_at(ids: list[str], k: int) -> float:
+    return len(set(ids[:k]) & RELEVANT) / k
 ```
 
-#### 第 6 段 · 原文件第 27～28 行
+#### 第 6 段 · 原文件第 39～44 行
 
 ```python
-def on_tool_error(e: ValueError) -> str:  # 默认只兜住"参数不合法"；业务异常要自己声明，否则整张图崩掉
-    return f"工具报错：{e}。请换个参数或告诉用户。"
+before = [d for d, _ in RECALLED]
+scored = sorted(((fake_cross_encoder(QUERY, t), d) for d, t in RECALLED), key=lambda x: (-x[0], x[1]))
+after = [d for _, d in scored]
+print("召回顺序:", before, "P@2 =", precision_at(before, 2))
+print("重排打分:", [(d, s) for s, d in scored])
+print("重排顺序:", after, "P@2 =", precision_at(after, 2))
 ```
 
-#### 第 7 段 · 原文件第 31～41 行
+#### 第 7 段 · 原文件第 46～50 行
 
 ```python
-def fake_model(s: MessagesState) -> dict:
-    """假模型：看最后几条 ToolMessage 决定下一步，结构和真实模型返回的 AIMessage 一样"""
-    results = [m for m in s["messages"] if isinstance(m, ToolMessage)]
-    if not results:  # 第 1 轮：一次返回两个工具调用（并行工具调用）
-        calls = [{"name": "get_order", "args": {"order_id": "A100"}, "id": "c1"},
-                 {"name": "get_order", "args": {"order_id": "A999"}, "id": "c2"}]
-        return {"messages": [AIMessage(content="", tool_calls=calls)]}
-    if len(results) == 2:  # 第 2 轮：看到 A999 报错，只给 A100 退款
-        return {"messages": [AIMessage(content="", tool_calls=[
-            {"name": "refund", "args": {"order_id": "A100", "amount": 2990}, "id": "c3"}])]}
-    return {"messages": [AIMessage(content="A100 已退款 29.90 元；A999 查无此单，请核对单号。")]}
-```
-
-#### 第 8 段 · 原文件第 44～50 行
-
-```python
-g = StateGraph(MessagesState)
-g.add_node("model", fake_model)
-g.add_node("tools", ToolNode(TOOLS, handle_tool_errors=on_tool_error))  # 执行 tool_calls，结果包成 ToolMessage
-g.add_edge(START, "model")
-g.add_conditional_edges("model", tools_condition)  # 有 tool_calls 去 tools，否则结束
-g.add_edge("tools", "model")  # 工具结果回到模型：这就是 Agent Loop
-app = g.compile()
-```
-
-#### 第 9 段 · 原文件第 52～61 行
-
-```python
-print("工具 Schema:", get_order.name, get_order.args)
-for chunk in app.stream({"messages": [HumanMessage(content="A100 和 A999 帮我退款")]}, stream_mode="updates"):
-    for node, update in chunk.items():
-        for m in update["messages"]:
-            if isinstance(m, AIMessage) and m.tool_calls:
-                print(f"[{node}] 调用", [(c["name"], c["args"]) for c in m.tool_calls])
-            elif isinstance(m, ToolMessage):
-                print(f"[{node}] {m.tool_call_id} status={m.status} -> {m.content}")
-            else:
-                print(f"[{node}] 回答: {m.content}")
+THRESHOLD = 0.5  # 最高分都低于阈值：不把无关片段塞给大模型，直接回答"没找到"
+for q in [QUERY, "发票怎么开"]:
+    ranked = sorted(((fake_cross_encoder(q, t), d) for d, t in RECALLED), reverse=True)
+    ctx = [d for s, d in ranked[:3] if s >= THRESHOLD]
+    print(f"{q}: 最高分 {ranked[0][0]} ->", f"送给模型 {ctx}" if ctx else "回答：知识库里没有找到相关内容")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-工具 Schema: get_order {'order_id': {'title': 'Order Id', 'type': 'string'}}
-[model] 调用 [('get_order', {'order_id': 'A100'}), ('get_order', {'order_id': 'A999'})]
-[tools] c1 status=success -> A100 已发货
-[tools] c2 status=error -> 工具报错：订单 A999 不存在。请换个参数或告诉用户。
-[model] 调用 [('refund', {'order_id': 'A100', 'amount': 2990})]
-[tools] c3 status=success -> A100 退款 29.90 元已受理
-[model] 回答: A100 已退款 29.90 元；A999 查无此单，请核对单号。
+召回顺序: ['d7', 'd2', 'd9', 'd1', 'd4', 'd6'] P@2 = 0.0
+重排打分: [('d1', 0.71), ('d6', 0.51), ('d2', 0.14), ('d4', 0.07), ('d9', 0.07), ('d7', 0.0)]
+重排顺序: ['d1', 'd6', 'd2', 'd4', 'd9', 'd7'] P@2 = 1.0
+API Key 过期了怎么办: 最高分 0.71 -> 送给模型 ['d1', 'd6']
+发票怎么开: 最高分 0.0 -> 回答：知识库里没有找到相关内容
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -220,104 +193,93 @@ for chunk in app.stream({"messages": [HumanMessage(content="A100 和 A999 帮我
 ### 1. 看代码，猜输出
 
 ```python
-# 今天的代码：一条 AIMessage 里有 c1 查 A100、c2 查 A999
-# 配了 on_tool_error(e: ValueError)，c2 的输出是？
+# 今天的代码，RELEVANT = {"d1", "d6"}
+print(precision_at(before, 2), precision_at(after, 2))
 ```
 
-- A. 整张图抛 ValueError 中断
-- B. c2 status=error -&gt; 工具报错：订单 A999 不存在。请换个参数或告诉用户。
-- C. c2 被跳过，没有 ToolMessage
+- A. 0.0 1.0
+- B. 0.5 1.0
+- C. 1.0 1.0
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。handler 按 ValueError 类型捕获，把返回值作为 status=error 的 ToolMessage 回给模型。
+**正确答案：A**。召回顺序前两名是 d7、d2，都不相关；重排后前两名是 d1、d6，都相关。
 
 </details>
 
 ### 2. 先作答
 
-ToolNode(TOOLS) 不配 handle_tool_errors，工具执行时抛出 ValueError，会怎样？
+为什么不直接用交叉编码器从 100 万条文档里检索？
 
-- A. 自动转成错误 ToolMessage
-- B. 异常重新抛出，整张图中断
-- C. 静默忽略
+- A. 交叉编码器不准
+- B. 每个候选都要和问题一起跑一次模型，100 万条就是 100 万次推理，太慢
+- C. 交叉编码器不支持中文
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。以 1.3.2 为准，默认只处理参数不合法的调用错误，执行时的业务异常会抛出。
+**正确答案：B**。双塔的文档向量可以离线算好；交叉编码器必须查询时逐对计算，只能用于少量候选。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-tools_condition 在最后一条 AIMessage 没有 tool_calls 时返回？
+```python
+# 阈值 0.5，"发票怎么开"的重排最高分是 0.0
+# 系统应该？
+```
 
-- A. "tools"
-- B. END（结束）
-- C. "model"
+- A. 把前 3 条片段交给大模型生成答案
+- B. 直接回答"知识库里没有找到相关内容"
+- C. 降低阈值直到有结果
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。没有工具要调用就说明模型给出了最终回答，图结束。
+**正确答案：B**。最高分低于阈值说明没有相关内容，塞给模型只会诱发幻觉。
 
 </details>
 
 ### 4. 先作答
 
-模型一次返回 3 个 tool_calls，ToolNode 返回的 ToolMessage 顺序是？
+Rerank 之后前 5 条都是同一段话被切成的相邻小块，可以用什么方法改善？
 
-- A. 按完成先后
-- B. 和 tool_calls 的顺序一致
-- C. 随机
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。ToolNode 并发执行但按调用顺序收集结果，每条用 tool_call_id 对应。
-
-</details>
-
-### 5. 先作答
-
-YokeAgent 需要在执行危险工具前暂停等用户确认，最合适的做法是？
-
-- A. 直接用 ToolNode
-- B. 自己写工具节点，执行前按权限分级检查，危险工具先转去确认流程
-- C. 在工具函数里 input() 等用户输入
+- A. MMR，在相关性的同时惩罚和已选结果重复的片段
+- B. 把 k1 调大
+- C. 换成 IVFFlat
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。权限检查属于 Host 侧逻辑，集中写在自定义工具节点里；下周会用 interrupt 实现真正的暂停。
+**正确答案：A**。MMR（最大边际相关）兼顾相关性和多样性。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. LangGraph 的工具调用循环怎么搭？</summary>
+<details><summary>1. 双塔和交叉编码器的区别？</summary>
 
-model 节点返回带 tool_calls 的 AIMessage → tools_condition 判断 → ToolNode 执行并返回 ToolMessage → 回到 model，直到没有 tool_calls。
-
-</details>
-
-<details><summary>2. ToolNode 默认怎么处理工具异常？</summary>
-
-只把参数不合法转成错误消息，执行时的业务异常会抛出让图中断；预期内的异常要用 handle_tool_errors 转成 status=error 的 ToolMessage。
+双塔分别编码问题和文档再算相似度，文档向量可离线算，快但粗；交叉编码器把问题和文档拼在一起过模型直接打分，准但每对都要算，只能精排少量候选。
 
 </details>
 
-<details><summary>3. 什么时候不用 ToolNode，自己写工具节点？</summary>
+<details><summary>2. Rerank 在 RAG 里怎么用？</summary>
 
-需要权限分级和人工确认、审计、MCP 路由、结果裁剪时，自己读 tool_calls 逐个检查执行，逻辑集中在一处。
+召回 20～50 条 → Rerank → 取前 3～5 条给大模型；最高分低于阈值就回答没找到，阈值在评测集上定。
+
+</details>
+
+<details><summary>3. Rerank 的时延怎么控制？</summary>
+
+限制候选数量和每条长度（约 512 token），分批并发或 GPU 批量推理，必要时只在召回分数难区分时才重排。
 
 </details>
 
 ## 动手任务
 
-把今天的 `ToolNode` 换成**自己写的工具节点** `guarded_tools`：读最后一条 AIMessage 的 tool_calls，`refund` 视为危险工具，金额超过 10000 分时不执行，返回一条 status=error 的 ToolMessage："金额过大，需要人工确认"；其他工具正常执行，异常转成错误消息。然后改假模型剧本，让它申请一笔 20000 分的退款，验证被拦截。交付：代码 + 输出 + 一句话说明自定义节点比 ToolNode 多做了什么。
+在今天代码上：① 写一个 `mmr(candidates, lambda_=0.7)`：每次选"重排分 × λ - 和已选结果的最大字面相似度 × (1-λ)"最大的一条（字面相似度用 `terms` 的 Jaccard），往 RECALLED 里加一条和 d1 几乎一样的文档，对比用和不用 MMR 的前 3 名；② 准备 4 个问题（2 个知识库里有答案、2 个没有），分别用阈值 0.3 / 0.5 / 0.7 跑一遍，统计误拒和误答各几次。交付：代码 + 输出 + 你会选的阈值。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我用 LangGraph 的 ToolNode 和 tools_condition 搭了工具调用循环，了解 AIMessage.tool_calls、ToolMessage、并行调用和 handle_tool_errors。请你扮演面试官，围绕"工具节点"连续追问：tool_call_id 对不上会怎样、默认错误处理有什么坑、并行工具里一个超时怎么办、权限确认放在哪、MCP 工具怎么接进来。每次只问一个问题，我答完你再点评，不要直接给答案。
+我今天学了 Rerank，用规则模拟了交叉编码器，并做了阈值实验（粘贴代码和结果）。请你扮演 RAG 方向的面试官：先让我讲清双塔和交叉编码器的区别，再给我一个场景"用户反馈机器人经常一本正经地答错"，让我说 Rerank 和阈值能怎么帮上忙、还有什么不能解决。一次一个问题，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

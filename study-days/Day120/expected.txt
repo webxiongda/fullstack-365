@@ -1,5 +1,9 @@
-{"name": "search_docs", "description": "在租户知识库里检索文档片段", "parameters": {"properties": {"query": {"description": "检索关键词", "type": "string"}, "top_k": {"default": 5, "description": "返回条数", "maximum": 20, "minimum": 1, "type": "integer"}}, "required": ["query"], "type": "object"}}
-{"name": "delete_agent", "description": "删除一个 Agent 及其全部运行记录，不可恢复", "parameters": {"properties": {"agent_id": {"type": "string"}, "reason": {"enum": ["废弃", "误建", "合规"], "type": "string"}}, "required": ["agent_id", "reason"], "type": "object"}}
-等级: {'search_docs': 'read', 'delete_agent': 'danger'}
-原函数还能直接调: ['退款 片段 0', '退款 片段 1']
-工具重名：search_docs
+PLAN_SCHEMA strict 检查: 通过
+loose strict 检查: ['$ 没写 additionalProperties: false', "$ 有字段不在 required 里: ['b']"]
+[合格] 通过 -> steps=['加依赖', '写缓存']
+[多字段+枚举错] 位置 $ 规则 additionalProperties: Additional properties are not allowed ('eta' was unexpected)
+[多字段+枚举错] 位置 $.priority 规则 enum: 'urgent' is not one of ['low', 'medium', 'high']
+[缺字段+空数组+超长] 位置 $ 规则 required: 'owner' is a required property
+[缺字段+空数组+超长] 位置 $.steps 规则 minItems: [] should be non-empty
+[缺字段+空数组+超长] 位置 $.title 规则 maxLength: '一个超级超级超级超级超级超级超级超级长的标题' is too long
+[不是 JSON] JSON 解析失败: 第 1 列

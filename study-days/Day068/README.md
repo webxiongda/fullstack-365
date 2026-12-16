@@ -1,77 +1,61 @@
-# Day 068 · Token 计数与成本计算
+# Day 068 · CompletableFuture 聚合查询
 
-> 第 10 周 · 结构化输出与工具调用 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-02-19（周五） ｜ 类型：课程日
+> 第 10 周 · 并发基础与线程池 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-26（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能在调用前估算 token、调用后按 usage 精确计算费用（含缓存命中），解释 Agent 多轮为什么越来越贵，并做预算拦截
+**今天学完你要能做到**：会用 CompletableFuture 做并行、串联、合并、批量等待、异常兜底和超时降级
 
-**为什么值得学**：AI 应用的成本几乎全是 token 费用，老板和面试官都会问"一次请求多少钱、怎么控制"；YokeAgent 的用量统计、配额限流（第 11 周）和成本看板（第 30 周）都建立在今天的计算上
+**为什么值得学**：聚合接口（详情页同时查用户、订单、推荐）是后端最常见的提速手段；CompletableFuture 和前端 Promise 几乎一一对应，是你的优势区
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 一次调用的费用怎么算？
-2. Agent 多轮为什么越来越贵？怎么控？
-3. 预算拦截怎么做？
+1. thenApply、thenCompose、thenCombine 的区别？
+2. CompletableFuture 的三个常见坑？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-| 名词 | 一句话人话解释 |
-| --- | --- |
-| 输入 / 输出 token | prompt_tokens 是你发过去的，completion_tokens 是模型生成的，**输出单价通常贵好几倍** |
-| 缓存命中 cached tokens | 和之前请求前缀相同的输入部分，厂商按更低价格收费 |
-| 推理 token | 推理模型内部思考用的 token，用户看不到，但按输出计费 |
-| tiktoken | OpenAI 的分词库，可以在本地精确计算 OpenAI 模型的 token 数 |
-| 预扣 | 调用前按最坏情况先占用额度，调用后按实际 usage 结算 |
-| Decimal | Python 的精确十进制小数，算钱必须用它 |
+**结论**：CompletableFuture 就是 Java 版的 Promise。会 Promise 链，你已经会了 80%；剩下 20% 是 Java 特有的坑：**线程池要自己传**、**异常会被包一层**、**超时不会取消原任务**。
 
-**结论**：费用 = (未命中缓存的输入 × 输入价 + 命中缓存的输入 × 缓存价 + 输出 × 输出价) ÷ 100 万。**调用前估算只用来拦截，计费一律以 API 返回的 usage 为准**。Agent 每一轮都要重发完整历史，输入 token 是**累加**的，5 轮的总输入远大于最后一轮的长度。
-
-**1. 怎么数 token**
-
-| 方法 | 准确度 | 用在哪 |
+| Promise 写法 | CompletableFuture | 说明 |
 | --- | --- | --- |
-| API 返回的 usage | 精确 | 计费、统计、对账，唯一依据 |
-| 厂商分词库（OpenAI 用 tiktoken） | 对该厂商精确 | 调用前裁剪历史、切片大小 |
-| 字符数估算（今天的 estimate） | 粗略 | 多厂商网关的预检、预算拦截 |
+| `new Promise / async 函数` | `supplyAsync(() -> v, pool)` | 有返回值；没返回值用 runAsync |
+| `.then(x => y)` | `thenApply` | 同步转换结果 |
+| `.then(x => fetch(...))` | `thenCompose` | 下一步返回的也是异步结果，拍平 |
+| `.then(x => console.log(x))` | `thenAccept / thenRun` | 只消费不返回 |
+| `Promise.all([a, b])` 取两个 | `a.thenCombine(b, (x, y) -> ...)` | 两个都完成后合并 |
+| `Promise.all(list)` | `allOf(...)` | 返回 Void，结果要逐个 join |
+| `Promise.race / any` | `anyOf(...)` | 任意一个完成 |
+| `.catch` | `exceptionally` | 出错时给降级值 |
+| `.finally` | `whenComplete` / `handle` | handle 能同时拿结果和异常并改写结果 |
+| `await` | `join()` / `get()` | 阻塞当前线程等结果 |
 
-- 每条消息还有几个格式 token 的开销（角色标记、分隔符），工具定义、Schema 也算输入，所以估算要留余量。
-- 流式调用默认不返回 usage，要传 `stream_options={"include_usage": True}`，最后一个 chunk 带 usage（第 61 天提过）。
-- 推理 token 在 `usage.completion_tokens_details.reasoning_tokens`，缓存命中在 `usage.prompt_tokens_details.cached_tokens`，字段名以厂商文档为准，网关要统一。
+#### 核心讲解
 
-**2. 计费（今天代码，价格是虚构的）**
+**Java 特有的 5 个坑**：
+
+- **默认线程池**：不传 executor 时用 `ForkJoinPool.commonPool()`，线程数是 CPU 核数减 1，全 JVM 共享（并行流也用它）。IO 任务把它堵住，别的地方也跟着慢。**IO 任务一律传自定义线程池**。
+- **Async 后缀**：`thenApply` 在"完成上一步的线程"或"调用 thenApply 的线程"里执行；`thenApplyAsync` 会再提交到线程池。耗时的回调用 Async 版本并传线程池。
+- **异常包装**：异步任务里抛的异常会被包成 `CompletionException`，所以代码里用 `ex.getCause()` 拿原始异常。规则是：异常在 supplyAsync、thenApply 这类阶段**里面抛出**，或者从上游阶段**传下来**，exceptionally 拿到的都是 CompletionException；只有对一个被 `completeExceptionally(ex)` 直接标记失败的 future 调 exceptionally，拿到的才是原始 ex。稳妥写法：`Throwable cause = ex instanceof CompletionException ? ex.getCause() : ex;``join()` 抛非受检的 CompletionException，`get()` 抛受检的 ExecutionException。
+- **超时**：Java 9 起有 `orTimeout`（到点抛 TimeoutException）和 `completeOnTimeout`（到点给默认值）。它们只是让这个 Future 提前结束，**原来的任务还在跑**，下游调用本身也要配超时。
+- **allOf 的一个失败**：任何一个失败，allOf 也以异常结束；要"部分成功也返回"，就给每个子任务先加 exceptionally 兜底，再 allOf。
+
+**聚合接口的标准写法**：
 
 ```
-big-model：输入 4 元 / 百万，缓存 1 元 / 百万，输出 16 元 / 百万
-1200 输入 + 300 输出            → (1200×4 + 300×16) / 1e6 = 0.009600 元
-1500 输入（1024 命中）+ 200 输出 → (476×4 + 1024×1 + 200×16) / 1e6 = 0.006128 元
+var user   = supplyAsync(() -> userApi.get(id), io).completeOnTimeout(User.EMPTY, 200, MILLISECONDS);
+var orders = supplyAsync(() -> orderApi.list(id), io).exceptionally(ex -> List.of());
+var recs   = supplyAsync(() -> recApi.top(id), io).completeOnTimeout(List.of(), 150, MILLISECONDS);
+allOf(user, orders, recs).join();
+return new DetailVO(user.join(), orders.join(), recs.join());   // 耗时 ≈ 最慢的那个，而不是三者之和
 ```
 
-- 第二条输入更多却更便宜，因为大部分命中了缓存。**Prompt 缓存**通常要求前缀完全相同且达到一定长度（具体阈值以厂商为准），所以把 system、工具定义这些**不变的内容放最前面**，变化的用户输入放最后（第 11 周细讲）。
-- 钱用 `Decimal` 并且显式 `quantize` 舍入，`0.1 + 0.2` 那种浮点误差在对账时会变成真实的差额。数据库里存"微元"整数或 NUMERIC 类型。
-
-**3. Agent 的成本为什么涨得快**
-
-代码里起始历史 800 token，每轮新增 500：5 轮分别发送 800、1300、1800、2300、2800，**累计输入 9000**，是最后一轮的 3 倍多。轮数翻倍，总输入接近翻 4 倍（平方增长）。控制手段：
-
-1. 限制最大轮数和每轮输出长度。
-2. 工具结果裁剪：大段返回只保留摘要（第 18 周）。
-3. 历史压缩：旧轮次做摘要（第 15 周）。
-4. 利用 Prompt 缓存：历史只追加不修改，前缀就能持续命中。
-5. 简单步骤路由到小模型：同样的用量，mini-model 的费用不到大模型的十分之一。
-
-**4. 预算拦截**
-
-调用前按"估算输入 + 输出打满 max_tokens"算出最坏费用，加上今天已用的额度，超过就拒绝或降级到小模型；调用后按实际 usage 结算，多扣的退回。代码里同样的请求，大模型被拒绝，小模型放行，这就是网关里的"降级"。真实系统里额度计数放 Redis（第 47 天的原子操作），按租户和用户两级。
-
-**在 YokeAgent 里**：每个 Step 记录 model、prompt_tokens、cached_tokens、completion_tokens、cost；Run 汇总总成本；租户有每日额度，超了返回 429 并提示升级套餐。
-
-**面试这样答：**费用按输入、缓存命中的输入、输出三部分分别乘单价，输出通常贵好几倍，计费以 API 返回的 usage 为准，钱用 Decimal 计算。调用前我用厂商分词器或字符估算做预检，按输出打满 max_tokens 的最坏情况预扣额度，超了就拒绝或降级到小模型，调用后按实际用量结算。Agent 每轮重发完整历史，总输入随轮数接近平方增长，所以要限制轮数、裁剪工具结果、压缩旧历史，并把不变的 system 和工具定义放在前面提高缓存命中率。
+**面试这样答：**CompletableFuture 用来编排异步任务，supplyAsync 发起，thenApply 转换结果，thenCompose 串联有依赖的异步调用，thenCombine 合并两个独立结果，allOf 和 anyOf 处理一批任务，exceptionally 和 handle 做异常兜底，Java 9 之后用 orTimeout 和 completeOnTimeout 做超时降级。我在聚合接口里把互不依赖的下游调用并行化，耗时从三者之和降到最慢的一个。要注意三点：一定传自定义线程池，不用公共的 ForkJoinPool；异常会被包成 CompletionException，要取 getCause；超时只结束 Future，不会取消原任务，下游也要设超时。
 
 ## 代码：一行一行敲
 
@@ -80,8 +64,8 @@ big-model：输入 4 元 / 百万，缓存 1 元 / 百万，输出 16 元 / 百�
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day68_token_cost.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `CfDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -92,226 +76,211 @@ node study-days/day.js 68 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day68_token_cost.py
+java CfDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 12 | `def cost()` |
-| 19 | `def estimate()` |
-| 25 | `def estimate_messages()` |
-| 49 | `def check_budget()` |
-
-### 分段参考（共 11 段，建议每段敲完保存一次）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```python
-# Token 计数与成本：调用前估算、调用后按 usage 精确记账、多轮 Agent 的成本为什么涨得快
-from decimal import ROUND_HALF_UP, Decimal
+```java
+import java.util.*;
+import java.util.concurrent.*;
 ```
 
 #### 第 2 段 · 原文件第 4～9 行
 
-```python
-# 每百万 token 的价格（元），数字是虚构的，真实价格以厂商官网为准
-PRICES = {
-    "big-model": {"input": Decimal("4.00"), "cached": Decimal("1.00"), "output": Decimal("16.00")},
-    "mini-model": {"input": Decimal("0.30"), "cached": Decimal("0.075"), "output": Decimal("1.20")},
+```java
+// CompletableFuture 编排：并行查询 → 合并 → 串联 → 批量等待 → 异常兜底 → 超时降级
+public class CfDemo {
+    static String sleepThen(String v, long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { throw new RuntimeException(e); }
+        return v;
+    }
+```
+
+#### 第 3 段 · 原文件第 11～13 行
+
+```java
+    public static void main(String[] args) {
+        // 一定要传自定义线程池，默认的 ForkJoinPool.commonPool 是全局共享的
+        ExecutorService io = Executors.newFixedThreadPool(4);
+```
+
+#### 第 4 段 · 原文件第 15～20 行
+
+```java
+        // 1. 两个互不依赖的查询并行跑，都完成后合并（类似 Promise.all 取两个结果）
+        CompletableFuture<String> user = CompletableFuture.supplyAsync(() -> sleepThen("Bear", 50), io);
+        CompletableFuture<Integer> orders = CompletableFuture.supplyAsync(() -> sleepThen("3", 30), io)
+                .thenApply(Integer::parseInt);                       // 类似 .then(x => parseInt(x))
+        String profile = user.thenCombine(orders, (u, o) -> u + " 有 " + o + " 个订单").join();
+        System.out.println("thenCombine: " + profile);
+```
+
+#### 第 5 段 · 原文件第 22～26 行
+
+```java
+        // 2. 有依赖的串联：先查 userId，再用 userId 查积分（类似 then 里返回 Promise）
+        int points = CompletableFuture.supplyAsync(() -> 1001L, io)
+                .thenCompose(id -> CompletableFuture.supplyAsync(() -> id == 1001L ? 520 : 0, io))
+                .join();
+        System.out.println("thenCompose: 积分 " + points);
+```
+
+#### 第 6 段 · 原文件第 28～35 行
+
+```java
+        // 3. 批量：allOf 等全部完成，再按提交顺序收集结果（顺序稳定）
+        List<CompletableFuture<String>> chunks = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            int idx = i;
+            chunks.add(CompletableFuture.supplyAsync(() -> sleepThen("片段" + idx, 60 - idx * 10L), io));
+        }
+        CompletableFuture.allOf(chunks.toArray(new CompletableFuture[0])).join();
+        System.out.println("allOf: " + chunks.stream().map(CompletableFuture::join).toList());
+```
+
+#### 第 7 段 · 原文件第 37～44 行
+
+```java
+        // 4. 异常兜底：exceptionally 相当于 .catch，返回降级值
+        String rec = CompletableFuture.supplyAsync(() -> {
+                    if (true) throw new IllegalStateException("推荐服务挂了");
+                    return "推荐列表";
+                }, io)
+                .exceptionally(ex -> "默认推荐（原因: " + ex.getCause().getMessage() + "）")
+                .join();
+        System.out.println("exceptionally: " + rec);
+```
+
+#### 第 8 段 · 原文件第 46～54 行
+
+```java
+        // 5. 超时：一个永远不完成的调用，orTimeout 到点抛 TimeoutException；completeOnTimeout 直接给默认值
+        CompletableFuture<String> hang = new CompletableFuture<>();
+        try {
+            hang.orTimeout(50, TimeUnit.MILLISECONDS).join();
+        } catch (CompletionException e) {
+            System.out.println("orTimeout: " + e.getCause().getClass().getSimpleName());
+        }
+        String v = new CompletableFuture<String>().completeOnTimeout("缓存兜底值", 50, TimeUnit.MILLISECONDS).join();
+        System.out.println("completeOnTimeout: " + v);
+```
+
+#### 第 9 段 · 原文件第 56～63 行
+
+```java
+        // 6. handle 同时拿到结果和异常，适合统一记录日志
+        String h = CompletableFuture.supplyAsync(() -> 10 / 0, io)
+                .handle((r, ex) -> ex == null ? "结果 " + r : "失败: " + ex.getCause().getClass().getSimpleName())
+                .join();
+        System.out.println("handle: " + h);
+        io.shutdown();
+    }
 }
-M = Decimal(1_000_000)
-```
-
-#### 第 3 段 · 原文件第 12～16 行
-
-```python
-def cost(model: str, prompt: int, completion: int, cached: int = 0) -> Decimal:
-    p = PRICES[model]
-    # 命中缓存的输入按缓存价算，其余输入按原价，输出单独算（输出通常贵好几倍）
-    yuan = ((prompt - cached) * p["input"] + cached * p["cached"] + completion * p["output"]) / M
-    return yuan.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)  # 钱用 Decimal，别用 float
-```
-
-#### 第 4 段 · 原文件第 19～22 行
-
-```python
-def estimate(text: str) -> int:
-    # 调用前的粗估：中文约 1 字 1 token，英文约 4 个字符 1 token；精确值以 API 返回的 usage 为准
-    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    return cjk + (len(text) - cjk + 3) // 4
-```
-
-#### 第 5 段 · 原文件第 25～26 行
-
-```python
-def estimate_messages(messages: list[dict]) -> int:
-    return sum(estimate(m["content"]) + 4 for m in messages) + 3  # 每条消息有几个格式 token 的开销
-```
-
-#### 第 6 段 · 原文件第 29～31 行
-
-```python
-msgs = [{"role": "system", "content": "你是 YokeAgent 的周报助手"},
-        {"role": "user", "content": "根据下面的提交记录写周报：feat: add redis cache; fix: jwt exp"}]
-print("调用前估算输入 token:", estimate_messages(msgs))
-```
-
-#### 第 7 段 · 原文件第 33～36 行
-
-```python
-# 调用后按 API 返回的 usage 记账（prompt_tokens_details.cached_tokens 是缓存命中的部分）
-usages = [("big-model", 1200, 300, 0), ("big-model", 1500, 200, 1024), ("mini-model", 1500, 200, 0)]
-for model, p, c, cached in usages:
-    print(f"{model:<10} 输入 {p}（缓存 {cached}）输出 {c} -> {cost(model, p, c, cached)} 元")
-```
-
-#### 第 8 段 · 原文件第 38～44 行
-
-```python
-# Agent 每一轮都要把完整历史重新发一遍：每轮新增 500 token，输入 token 是累加的
-history, total_prompt = 800, 0
-for step in range(1, 6):
-    total_prompt += history
-    print(f"第 {step} 轮 发送 {history} token，累计输入 {total_prompt}")
-    history += 500
-print("5 轮累计成本:", cost("big-model", total_prompt, 5 * 200), "元")
-```
-
-#### 第 9 段 · 原文件第 46 行
-
-```python
-DAILY_BUDGET = Decimal("0.05")  # 每个用户每天的额度
-```
-
-#### 第 10 段 · 原文件第 49～51 行
-
-```python
-def check_budget(spent: Decimal, model: str, est_prompt: int, max_output: int) -> str:
-    worst = cost(model, est_prompt, max_output)  # 按最坏情况（输出打满 max_tokens）预扣
-    return "放行" if spent + worst <= DAILY_BUDGET else f"拒绝：预计 {worst} 元，今天已用 {spent} 元"
-```
-
-#### 第 11 段 · 原文件第 54～56 行
-
-```python
-print(check_budget(Decimal("0.01"), "big-model", 2000, 1000))
-print(check_budget(Decimal("0.04"), "big-model", 2000, 1000))
-print(check_budget(Decimal("0.04"), "mini-model", 2000, 1000))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-调用前估算输入 token: 42
-big-model  输入 1200（缓存 0）输出 300 -> 0.009600 元
-big-model  输入 1500（缓存 1024）输出 200 -> 0.006128 元
-mini-model 输入 1500（缓存 0）输出 200 -> 0.000690 元
-第 1 轮 发送 800 token，累计输入 800
-第 2 轮 发送 1300 token，累计输入 2100
-第 3 轮 发送 1800 token，累计输入 3900
-第 4 轮 发送 2300 token，累计输入 6200
-第 5 轮 发送 2800 token，累计输入 9000
-5 轮累计成本: 0.052000 元
-放行
-拒绝：预计 0.024000 元，今天已用 0.04 元
-放行
+thenCombine: Bear 有 3 个订单
+thenCompose: 积分 520
+allOf: [片段1, 片段2, 片段3, 片段4, 片段5]
+exceptionally: 默认推荐（原因: 推荐服务挂了）
+orTimeout: TimeoutException
+completeOnTimeout: 缓存兜底值
+handle: 失败: ArithmeticException
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-print(cost("big-model", 1500, 200, cached=1024))   # 今天代码的价格表
+先查 userId，再用 userId 异步查积分，第二步本身返回 CompletableFuture，用哪个方法？
 
-- A. 0.009200 元
-- B. 0.006128 元
-- C. 0.004224 元
+- A. thenApply
+- B. thenCompose
+- C. thenCombine
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。(476×4 + 1024×1 + 200×16) / 1e6 = 0.006128；命中缓存的 1024 个按 1 元 / 百万计。
+**正确答案：B**。thenApply 会得到 CompletableFuture&lt;CompletableFuture&lt;T&gt;&gt; 嵌套；thenCompose 负责拍平，类似 then 里 return 一个 Promise。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-# 起始 800 token，每轮新增 500，跑 5 轮
-print(total_prompt)
+CompletableFuture.supplyAsync(() -> 1 / 0)
+  .exceptionally(ex -> ex.getClass().getSimpleName())
+  .join();
+// 返回值的类型名是？（假设泛型兼容）
 ```
 
-- A. 2800
-- B. 9000
-- C. 4000
+- A. ArithmeticException
+- B. CompletionException
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。每轮都重发完整历史：800 + 1300 + 1800 + 2300 + 2800 = 9000。
+**正确答案：B**。异步阶段抛出的异常会被包成 CompletionException 传给 exceptionally，原始异常要用 ex.getCause()。
 
 </details>
 
 ### 3. 先作答
 
-计费和对账应该以什么为准？
+supplyAsync(task) 不传线程池时用的是？
 
-- A. 调用前用字符数估算的值
-- B. API 返回的 usage
-- C. 前端统计的字数
+- A. 每次新建一个线程
+- B. ForkJoinPool.commonPool()，全 JVM 共享
+- C. Tomcat 的请求线程池
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。估算只用于预检和拦截，usage 才是厂商实际收费的依据。
+**正确答案：B**。commonPool 并行度是核数减 1，IO 任务会把它堵住，所以要传自定义线程池。
 
 </details>
 
 ### 4. 先作答
 
-print(0.1 + 0.2 == 0.3)
+future.orTimeout(1, SECONDS) 超时后，原来正在执行的下游调用会？
 
-- A. True
-- B. False
+- A. 被自动中断取消
+- B. 继续执行，只是这个 Future 以 TimeoutException 结束
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。二进制浮点无法精确表示 0.1，所以金额要用 Decimal 或整数分 / 微元。
+**正确答案：B**。orTimeout 只影响 Future 的结果，不会中断执行任务的线程。下游 HTTP 调用本身要配超时。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 一次调用的费用怎么算？</summary>
+<details><summary>1. thenApply、thenCompose、thenCombine 的区别？</summary>
 
-(未命中缓存输入 × 输入价 + 缓存命中 × 缓存价 + 输出 × 输出价) ÷ 100 万；以 usage 为准，用 Decimal。
-
-</details>
-
-<details><summary>2. Agent 多轮为什么越来越贵？怎么控？</summary>
-
-每轮重发完整历史，总输入近似平方增长；限轮数、裁剪工具结果、压缩历史、提高缓存命中、简单步骤用小模型。
+thenApply 同步转换结果；thenCompose 串联返回 Future 的下一步并拍平；thenCombine 合并两个独立 Future 的结果。
 
 </details>
 
-<details><summary>3. 预算拦截怎么做？</summary>
+<details><summary>2. CompletableFuture 的三个常见坑？</summary>
 
-调用前按估算输入 + 输出打满 max_tokens 预扣，超额拒绝或降级小模型；调用后按实际 usage 结算退差。
+默认用共享的 commonPool，要传自定义线程池；异常被包成 CompletionException；orTimeout 不会取消原任务。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 写 `Ledger` 类，按 (tenant_id, user_id) 累计当天费用，提供 `reserve(est)` 预扣和 `settle(reserved, actual)` 结算；② 模拟 3 次调用（其中 1 次实际用量比预估少），打印每次的预扣、实际和余额；③ 把第 3 部分的 5 轮 Agent 改成"第 3 轮起把旧历史压缩成 300 token 的摘要"，对比累计输入。交付：代码 + 运行输出。
+写 `Detail.java`：模拟详情页聚合接口，三个下游分别 sleep 80ms、50ms、300ms 返回"用户""订单""推荐"。要求：推荐超过 100ms 用 `completeOnTimeout` 降级为"默认推荐"，订单服务抛异常时用 `exceptionally` 返回"订单暂不可用"。最后打印三个结果拼成的一行（不要打印耗时数字，打印"总耗时小于 200ms: true"这样的布尔结论）。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我写了 token 估算、按 usage 计费和预算拦截的代码（粘贴代码）。请你扮演一位关注成本的技术负责人，问我：一次请求的费用构成、为什么不能用估算值计费、Agent 成本平方增长的原因和对策、Prompt 缓存怎么提高命中率、额度在分布式环境下怎么扣。一次一个问题，我答完你只指出漏洞，不直接给答案。
+我是 React 前端，很熟悉 Promise 和 async/await。请你给我 3 段用 Promise 写的前端代码（Promise.all、链式 then、catch 降级、超时 race），让我翻译成 Java CompletableFuture。一次一段，我写完你只指出错误和不地道的地方，不要直接给出翻译。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 68 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

@@ -1,70 +1,67 @@
-# 半年复盘：把 Agent Runtime 的骨架用 80 行讲清楚——Run 状态机、Step 落库、审批暂停、崩溃后恢复、副作用幂等
-import json
-import sqlite3
-
-ALLOWED = {"pending": {"running"}, "running": {"waiting_approval", "succeeded", "failed"},
-           "waiting_approval": {"running", "cancelled"}}
-PLAN = [("search", {"q": "退款规则"}, False), ("refund", {"order": 1024}, True), ("reply", {"text": "已退款"}, False)]
-SIDE_EFFECTS: list[str] = []  # 真实世界里已经发生的事（退款、发邮件），不能重复
-
-db = sqlite3.connect(":memory:")
-db.executescript("""
-create table runs(id text primary key, status text, cursor int, tokens int);
-create table steps(run_id text, idx int, tool text, output text, primary key(run_id, idx));
-""")
+# 面试串讲用：一次知识库问答请求的全链路 Trace（假时钟），看清首 token 之前时间花在哪
+from contextlib import contextmanager
 
 
-def set_status(run_id: str, new: str) -> None:
-    old = db.execute("select status from runs where id=?", (run_id,)).fetchone()[0]
-    if new not in ALLOWED.get(old, set()):
-        raise ValueError(f"非法状态迁移 {old} -> {new}")
-    db.execute("update runs set status=? where id=?", (new, run_id))
-    print(f"  {run_id}: {old} -> {new}")
+class FakeClock:
+    def __init__(self) -> None:
+        self.ms = 0
+
+    def sleep(self, ms: int) -> None:
+        self.ms += ms
 
 
-def run_tool(run_id: str, idx: int, tool: str, args: dict) -> str:
-    key = f"{run_id}:{idx}"  # 幂等键：同一个 Run 的同一步只真正执行一次
-    if tool == "refund" and key not in SIDE_EFFECTS:
-        SIDE_EFFECTS.append(key)
-    return f"{tool} ok"
+clock = FakeClock()
+spans: list[dict] = []
+stack: list[int] = []
 
 
-def advance(run_id: str, approved: bool = False, crash_at: int | None = None, budget: int = 1000) -> None:
-    status, cursor, tokens = db.execute("select status, cursor, tokens from runs where id=?", (run_id,)).fetchone()
-    set_status(run_id, "running")
-    while cursor < len(PLAN):
-        tool, args, dangerous = PLAN[cursor]
-        if dangerous and not approved:
-            return set_status(run_id, "waiting_approval")
-        if tokens + 300 > budget:
-            return set_status(run_id, "failed")
-        out = run_tool(run_id, cursor, tool, args)
-        if crash_at == cursor:  # 工具已执行、结果还没落库时进程挂了
-            raise RuntimeError("进程崩溃")
-        cursor, tokens, approved = cursor + 1, tokens + 300, False
-        with db:  # Step 结果和游标在同一个事务里提交
-            db.execute("insert or replace into steps values(?,?,?,?)", (run_id, cursor - 1, tool, json.dumps(out)))
-            db.execute("update runs set cursor=?, tokens=? where id=?", (cursor, tokens, run_id))
-    set_status(run_id, "succeeded")
+@contextmanager
+def span(name: str, cost: int = 0):
+    """简化版 OpenTelemetry span：记录开始、结束和父子关系"""
+    spans.append({"name": name, "depth": len(stack), "start": clock.ms})
+    idx = len(spans) - 1
+    stack.append(idx)
+    clock.sleep(cost)  # 自身耗时（假的，按经验值设定）
+    try:
+        yield
+    finally:
+        stack.pop()
+        spans[idx]["end"] = clock.ms
 
 
-db.execute("insert into runs values('r1','pending',0,0)")
-print("1. 启动，遇到危险工具暂停")
-advance("r1")
-print("2. 审批通过后继续，但退款后进程崩溃")
-try:
-    advance("r1", approved=True, crash_at=1)
-except RuntimeError as e:
-    print("  崩溃:", e, "| 库里的游标:", db.execute("select cursor from runs").fetchone()[0])
-db.execute("update runs set status='waiting_approval' where id='r1'")  # 恢复程序把卡在 running 的 Run 拉回可恢复状态
-print("3. 重启后从游标恢复")
-advance("r1", approved=True)
-print("  步骤:", db.execute("select idx, tool from steps order by idx").fetchall())
-print("  真实退款次数:", len(SIDE_EFFECTS), "| tokens:", db.execute("select tokens from runs").fetchone()[0])
-print("4. 预算不够的 Run")
-db.execute("insert into runs values('r2','pending',0,0)")
-advance("r2", budget=200)
-try:
-    set_status("r1", "running")
-except ValueError as e:
-    print("5.", e)
+first_token_at = None
+with span("POST /api/chat/stream"):
+    with span("nginx -> uvicorn", 2):
+        pass
+    with span("auth: 校验 JWT + 租户", 1):
+        pass
+    with span("rate_limit: Redis 令牌桶", 2):
+        pass
+    with span("session: 读历史 + 裁剪", 6):
+        pass
+    with span("rag"):
+        with span("query_rewrite: 小模型改写", 180):
+            pass
+        with span("retrieve: BM25 + pgvector 并行", 35):
+            pass
+        with span("rerank: Top20 -> Top5", 60):
+            pass
+    with span("context.build: 拼 Prompt", 3):
+        pass
+    with span("gateway: 主模型 prefill", 420):
+        pass
+    first_token_at = clock.ms  # 第一个 delta 发给前端
+    with span("stream: 180 个 delta", 180 * 25):
+        pass
+    with span("persist: 消息 + 引用 + 用量", 8):
+        pass
+
+for s in spans:
+    print(f"{'  ' * s['depth']}{s['name']}  {s['end'] - s['start']}ms")
+total = spans[0]["end"] - spans[0]["start"]
+print(f"TTFT = {first_token_at}ms，总耗时 = {total}ms")
+before = [s for s in spans if s["depth"] >= 1 and s["end"] <= first_token_at and s["name"] != "rag"]
+top = sorted(before, key=lambda s: s["start"] - s["end"])[:3]  # 首 token 之前最耗时的 3 段
+for s in top:
+    cost = s["end"] - s["start"]
+    print(f"  首 token 前大头：{s['name'].split(':')[0]} {cost}ms，占 TTFT {cost * 100 // first_token_at}%")

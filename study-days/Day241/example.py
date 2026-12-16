@@ -1,56 +1,74 @@
-# 用 difflib 生成 unified diff，再手写一个 apply：上下文对不上就报冲突位置，行号偏移时自动找附近位置
-import difflib
-import re
+# 子图：检索子图共享父图的 key，直接当节点挂上去；审查子图状态不同，在节点函数里做输入输出转换
+import operator
+from typing import Annotated, TypedDict
 
-OLD = ["def retry(fn, times=3):", "    for i in range(times):", "        try:",
-       "            return fn()", "        except Exception:", "            pass", "    return None"]
-NEW = ["def retry(fn, times=3):", "    for i in range(times):", "        try:",
-       "            return fn()", "        except TimeoutError as e:", "            last = e",
-       "    raise last"]
-
-patch = list(difflib.unified_diff(OLD, NEW, "a/retry.py", "b/retry.py", n=2, lineterm=""))
-print("\n".join(patch))
+from langgraph.graph import END, START, StateGraph
 
 
-def apply_patch(lines: list[str], patch: list[str], fuzz: int = 3) -> list[str]:
-    out, i, hunks = list(lines), 0, []
-    while i < len(patch):                           # 1. 把补丁拆成 hunk：(起始行, 旧块, 新块)
-        m = re.match(r"@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@", patch[i])
-        i += 1
-        if not m:
-            continue
-        old, new = [], []
-        while i < len(patch) and not patch[i].startswith("@@"):
-            tag, text = patch[i][0], patch[i][1:]
-            if tag in " -":
-                old.append(text)
-            if tag in " +":
-                new.append(text)
-            i += 1
-        hunks.append((int(m.group(1)) - 1, old, new))
-    shift = 0
-    for start, old, new in hunks:                   # 2. 逐个 hunk 找位置：先原位，再前后 fuzz 行
-        want = start + shift
-        for pos in sorted(range(want - fuzz, want + fuzz + 1), key=lambda p: (abs(p - want), p)):
-            if 0 <= pos and out[pos:pos + len(old)] == old:
-                out[pos:pos + len(old)] = new
-                shift += len(new) - len(old)
-                break
-        else:                                       # 3. 找不到：报冲突，给出期望和实际，不要硬改
-            got = out[want:want + len(old)]
-            bad = next(k for k in range(len(old)) if k >= len(got) or got[k] != old[k])
-            raise ValueError(f"冲突 @ 第 {want + bad + 1} 行：期望 {old[bad]!r}，实际 {got[bad] if bad < len(got) else 'EOF'!r}")
-    return out
+class Parent(TypedDict):
+    question: str
+    docs: Annotated[list[str], operator.add]
+    answer: str
 
 
-print("--- 原样应用 ---")
-print(apply_patch(OLD, patch) == NEW)
-print("--- 文件顶部多了 2 行（行号偏移）---")
-shifted = ["import time", ""] + OLD
-print(apply_patch(shifted, patch)[2:] == NEW)
-print("--- 别人先改了同一段（冲突）---")
-edited = OLD[:4] + ["        except Exception:", "            log()"] + OLD[6:]
-try:
-    apply_patch(edited, patch)
-except ValueError as e:
-    print(e)
+# ---- 子图 1：检索（和父图共享 question / docs）----
+def rewrite(s: Parent) -> dict:
+    return {"question": s["question"].replace("咋", "如何")}  # 假模型：查询改写
+
+
+def search(s: Parent) -> dict:
+    return {"docs": [f"doc:{s['question']}#1", f"doc:{s['question']}#2"]}
+
+
+rg = StateGraph(Parent)
+rg.add_node("rewrite", rewrite)
+rg.add_node("search", search)
+rg.add_edge(START, "rewrite")
+rg.add_edge("rewrite", "search")
+retrieve_graph = rg.compile()
+
+
+# ---- 子图 2：审查（自己的状态，和父图没有公共 key）----
+class Review(TypedDict):
+    draft: str
+    issues: list[str]
+
+
+def lint(s: Review) -> dict:
+    return {"issues": [] if "来源" in s["draft"] else ["缺少引用来源"]}
+
+
+vg = StateGraph(Review)
+vg.add_node("lint", lint)
+vg.add_edge(START, "lint")
+review_graph = vg.compile()
+
+
+# ---- 父图 ----
+def answer(s: Parent) -> dict:
+    return {"answer": f"{s['question']}：见 {len(s['docs'])} 篇文档"}
+
+
+def review(s: Parent) -> dict:
+    out = review_graph.invoke({"draft": s["answer"], "issues": []})  # 父状态 → 子状态
+    fixed = s["answer"] + "（来源：" + "、".join(s["docs"]) + "）" if out["issues"] else s["answer"]
+    return {"answer": fixed}  # 子状态 → 父状态
+
+
+pg = StateGraph(Parent)
+pg.add_node("retrieve", retrieve_graph)  # 编译好的子图直接当节点
+pg.add_node("answer", answer)
+pg.add_node("review", review)
+pg.add_edge(START, "retrieve")
+pg.add_edge("retrieve", "answer")
+pg.add_edge("answer", "review")
+pg.add_edge("review", END)
+app = pg.compile()
+
+for ns, update in app.stream({"question": "咋做断点续跑", "docs": [], "answer": ""}, stream_mode="updates", subgraphs=True):
+    where = "父图" if not ns else "子图 " + ns[0].split(":")[0]  # ns 里带随机 task id，只取节点名
+    print(where, "|", list(update)[0], "->", list(update.values())[0])
+
+final = app.invoke({"question": "咋做断点续跑", "docs": [], "answer": ""})
+print("最终答案:", final["answer"])
+print("父图节点:", sorted(n for n in app.get_graph().nodes if not n.startswith("__")))

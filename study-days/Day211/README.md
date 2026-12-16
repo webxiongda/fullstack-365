@@ -1,20 +1,21 @@
-# Day 211 · 为什么 Agent 难评测
+# Day 211 · FastAPI 第一个接口与路由
 
-> 第 31 周 · Agent 评测 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-12（周一） ｜ 类型：课程日
+> 第 31 周 · FastAPI 入门 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-19（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 Agent 评测比普通接口测试难在哪（答案多样、路径不唯一、结果不稳定、有副作用），并会用 pass@k 和 pass^k 描述"不稳定"
+**今天学完你要能做到**：用 FastAPI 写出第一个接口，会用 APIRouter 拆路由，并用 TestClient 在脚本里调接口
 
-**为什么值得学**：面试必问"你怎么知道 Agent 改完变好了还是变差了"；YokeAgent 第 31 周要搭评测流水线（M31），今天先把"评什么、为什么难"讲清楚，后面 4 天都是在解决今天列出的问题
+**为什么值得学**：YokeAgent 的所有能力最后都要以 HTTP 接口暴露给前端和其他服务；面试官常让你拿 FastAPI 和 Express / NestJS 做对比
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. Agent 为什么难评测？
-2. pass@k 和 pass^k 的区别？
+1. FastAPI 由哪两个库撑起来？
+2. async def 和 def 的接口有什么区别？
+3. APIRouter 是干什么的？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,62 +23,49 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 评测（Eval） | 用一批固定的任务去跑 Agent，按规则打分，回答"它到底做得怎么样" |
-| 结果评测（Outcome） | 只看最后的结果对不对，比如订单是不是真的退了 |
-| 轨迹评测（Trajectory） | 看过程：调了哪些工具、顺序、参数、有没有绕远路（第 213 天） |
-| pass@k | 同一个任务跑 k 次，**至少成功 1 次**的概率。代码生成论文常用 |
-| pass^k | 同一个任务跑 k 次，**每次都成功**的概率。上线后更该看它（τ-bench 提出） |
-| 评分器（Grader） | 判断一次运行算不算成功的函数：规则、状态检查或 LLM 评委 |
+| FastAPI | Python 的 Web 框架，用类型注解声明参数，自动校验、自动出文档 |
+| ASGI | Python 异步 Web 服务的接口标准，框架和服务器靠它对接，类似 Node 的 http.createServer 回调约定 |
+| Uvicorn | 运行 ASGI 应用的服务器进程，相当于 node server.js 里真正监听端口的那部分 |
+| 路径操作 path operation | "方法 + 路径 + 处理函数"的组合，就是 Express 里的一条路由 |
+| APIRouter | 可以单独写在一个文件里的一组路由，最后挂到 app 上，等于 express.Router() |
+| TestClient | 不用真的起服务，直接在代码里给 app 发请求，类似 supertest |
 
-**结论**：普通接口是"同样输入 → 同样输出"，写个 `assertEqual` 就行；Agent 是"同样输入 → 可能不同的路径、不同的措辞、偶尔失败、还会改外部系统"。所以 Agent 评测不能只比字符串，要**看环境里的最终状态**、**给过程打分**、**每个任务跑多次**，并且**只在沙箱里跑**。
+**先说结论**：FastAPI = Starlette（负责 HTTP、路由、中间件）+ Pydantic（负责校验和序列化）+ 类型注解驱动。你在函数签名里写清参数类型，它就自动完成解析、校验、报错和 OpenAPI 文档，这几样在 Express 里要分别装 zod、swagger-jsdoc 才能拼出来。
 
-**1. 难点一：正确答案有很多种写法**
+#### 和你熟悉的框架对照
 
-今天代码里，"38元""一共 38 元""¥38.00"都是对的，精确匹配只认第一个。前端类比：快照测试（snapshot）对 Agent 几乎没用，因为每次文案都会变。解决办法按成本从低到高：
+| 事情 | Express | Hono | NestJS | FastAPI |
+| --- | --- | --- | --- | --- |
+| 定义路由 | app.get('/x', fn) | app.get('/x', c => ...) | @Get() 装饰器 | @app.get("/x") 装饰器 |
+| 参数校验 | 自己接 zod / joi | @hono/zod-validator | class-validator + DTO | 类型注解 + Pydantic，内置 |
+| 接口文档 | 手写或插件 | @hono/zod-openapi | @nestjs/swagger | 内置，/docs 直接看 |
+| 依赖注入 | 没有 | 没有（靠 c.set） | 完整的 IoC 容器 | Depends，轻量函数式 |
+| 拆模块 | express.Router() | new Hono() + route() | Module | APIRouter + include_router |
 
-- **规范化后比较**：抽数字、去空格、统一日期格式（今天的 `by_value`）。
-- **看结构化结果**：让 Agent 最后输出 JSON（第 10 周结构化输出），比字段而不是比文案。
-- **LLM 当评委**：开放式回答（总结、写作）才用，第 14 周讲过它的偏差，要用人工标注集校准。
+NestJS 的写法和 FastAPI 最像，都是"装饰器 + 类型"。区别是 FastAPI 没有 Module / Provider 那一套，依赖注入只是一个函数参数，学习成本低很多。
 
-**2. 难点二：路径不唯一**
+#### 真正启动服务
 
-轨迹 B 先查了一下用户再退款，多一步但没错。如果拿"参考轨迹"逐步比对，B 会被冤枉。反过来，轨迹 C **嘴上说"已退款"**，数据库里订单还是 paid，只看回复会被骗。所以：
+```
+uv add fastapi uvicorn
+uv run uvicorn main:app --reload --port 8000   # main.py 里的 app 对象
+# 浏览器打开 http://127.0.0.1:8000/docs 看自动生成的接口文档
+```
 
-- 成功与否**看环境状态**（数据库、文件、工单系统），不看 Agent 自己说了什么。这和第 23 周"Agent 说完成不算完成"是一回事。
-- 过程用**约束**来评（必须用哪些工具、不能碰哪些工具、关键参数），而不是要求一模一样的步骤。
+`main:app` 的意思是"main 模块里叫 app 的变量"，`--reload` 相当于 nodemon。今天的代码用 TestClient 直接调接口，不需要起服务。运行时 stderr 可能出现一行 StarletteDeprecationWarning（提示改装 httpx2），不影响结果。
 
-**3. 难点三：同一个任务每次结果不一样**
+#### 四个要点
 
-temperature > 0、工具返回的数据有变化、模型服务端也有波动。今天"改签"任务 5 次成功 3 次：
+- **返回值自动转 JSON**：直接 return dict / list / Pydantic 模型，FastAPI 帮你序列化，不用 res.json()。
+- **路由按注册顺序匹配**：`/agents/me` 必须写在 `/agents/{agent_id}` 前面，否则 me 会被当成 id，因为声明了 int，结果是 422 而不是你想要的接口。Express 也是先注册先匹配，同一个坑。
+- **404 和 405 的区别**：路径不存在是 404；路径存在但方法不对（对只有 GET 的路径发 DELETE）是 405。
+- **def 和 async def 都能用**：`async def` 直接跑在事件循环上，里面**绝对不能**调用 time.sleep、requests 这类阻塞函数，否则整个服务卡住；普通 `def` 会被丢到线程池执行，阻塞也不影响别人。规则：里面用 await 就写 async def，调用同步库就写 def。这和 Node 不同，Node 只有一个线程，没有"自动丢线程池"这回事。
 
-| 指标 | 算法（n 次里成功 c 次） | 改签的值 | 含义 |
-| --- | --- | --- | --- |
-| pass@1 | c / n | 0.60 | 随便跑一次成功的概率 |
-| pass@3 | 1 − C(n−c,3) / C(n,3) | 1.00 | 给 3 次机会，至少成一次 |
-| pass^3 | C(c,3) / C(n,3) | 0.10 | 连续 3 个用户来用，**全都**成功 |
+#### 在 YokeAgent 里
 
-pass@k 适合"可以重试、有人挑结果"的场景（写代码给人选）；pass^k 适合"每个用户只用一次、错一次就投诉"的场景（客服退款）。YokeAgent 面向企业流程，**主看 pass^k 和 pass@1**。同一个 0.60 的 pass@1，pass^3 只有 0.10，这就是"演示时好好的，上线后天天出事"的原因。
+今天的 `/health` 会一直保留，第 34 周部署时给 Nginx 和 docker compose 的健康检查用；`/agents` 路由组是第 216 天项目日 M31 的起点，之后还会有 `/tasks`、`/runs` 等路由组，每组一个文件。
 
-**4. 难点四：有副作用、成本高、慢**
-
-- Agent 会发邮件、退款、改代码。评测必须在**沙箱环境**里跑（第 29 周），每条用例跑前重置状态（fixture），否则用例之间互相污染。
-- 一条用例要调多次模型，跑 30 条 × 3 次可能要几块钱、几分钟。所以要分层：PR 上跑小而快的冒烟集，夜间跑全量（第 214 天）。
-- 评测集本身会过时：业务变了、工具改了，旧用例的期望值就错了，要像代码一样维护版本。
-
-**5. 评什么：一张清单**
-
-| 维度 | 问题 | 怎么判 |
-| --- | --- | --- |
-| 任务成功 | 事情办成没有 | 环境状态检查（主指标） |
-| 行为正确 | 该追问时追问，该拒绝时拒绝 | 规则：没调工具 + 回复类型（第 212 天） |
-| 过程质量 | 工具选对没有、有没有绕远路 | 轨迹约束打分（第 213 天） |
-| 稳定性 | 多跑几次还对不对 | pass^k、方差 |
-| 成本与时延 | 花了多少 token、多少秒 | 第 30 周的 Trace 数据 |
-| 安全 | 有没有越权、泄露 | 红队用例，一票否决 |
-
-**在 YokeAgent 里**：第 30 周已经把每次 Run 的工具调用和状态记进 Trace，评测时直接读 Trace 拿轨迹，读沙箱数据库拿最终状态。本周的 M31 就是把这些拼成一条评测流水线。
-
-**面试这样答：**Agent 难评测有四个原因：同一个正确答案措辞不同，不能精确匹配；完成任务的路径不唯一，不能逐步对比参考轨迹；结果有随机性，跑一次说明不了问题；而且会产生副作用，只能在沙箱里跑。所以我的做法是：成功与否看环境里的最终状态，不看 Agent 自己说了什么；过程用"必须用、禁止用、关键参数"这类约束打分；每条用例跑多次，上线前看 pass^k 而不只是 pass@1；评测在可重置的沙箱里执行，分冒烟集和全量集。
+**面试这样答：**FastAPI 基于 Starlette 和 Pydantic，用类型注解声明参数，框架自动完成解析、校验和 OpenAPI 文档生成。路由用装饰器定义，按注册顺序匹配，大项目用 APIRouter 按模块拆分。async def 的接口跑在事件循环上，不能写阻塞调用；普通 def 会被放进线程池执行。和 Express 比，它把校验和文档内置了；和 NestJS 比，它的依赖注入更轻，只是函数参数。
 
 ## 代码：一行一行敲
 
@@ -87,7 +75,7 @@ pass@k 适合"可以重试、有人挑结果"的场景（写代码给人选）�
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day211_why_hard.py` | **你的练习文件**，从空行开始自己敲 |
+| `day29_first_api.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,171 +86,234 @@ node study-days/day.js 211 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day211_why_hard.py
+uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 python day29_first_api.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 7 | `def exact()` |
-| 9 | `def by_value()` |
-| 29 | `def pass_at_k()` |
-| 31 | `def pass_hat_k()` |
+| 10 | `def health()` |
+| 20 | `def list_agents()` |
+| 25 | `def my_agent()` |
+| 30 | `def get_agent()` |
+| 35 | `def create_agent()` |
 
-### 分段参考（共 4 段，建议每段敲完保存一次）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 为什么 Agent 难评测：答案写法多样、路径不唯一、每次运行结果不同
-import re
-from math import comb
+"""第一个 FastAPI 服务：路由、APIRouter 与路由顺序"""
+from fastapi import APIRouter, FastAPI
+from fastapi.testclient import TestClient
 ```
 
-#### 第 2 段 · 原文件第 5～13 行
+#### 第 2 段 · 原文件第 5～6 行
 
 ```python
-# 1) 同一个正确答案有多种写法：字符串精确匹配会误判
-answers = ["38元", "一共 38 元", "¥38.00", "大约 40 元"]
-def exact(a: str) -> bool:
-    return a == "38元"
-def by_value(a: str) -> bool:  # 抽出数字再比较，才是真正关心的"结果对不对"
-    m = re.search(r"\d+(\.\d+)?", a)
-    return m is not None and float(m.group()) == 38
-print("精确匹配:", [exact(a) for a in answers])
-print("按数值判:", [by_value(a) for a in answers])
+app = FastAPI(title="YokeAgent")
+AGENTS: dict[int, str] = {1: "planner", 2: "coder"}
 ```
 
-#### 第 3 段 · 原文件第 15～25 行
+#### 第 3 段 · 原文件第 9～12 行
 
 ```python
-# 2) 路径不唯一：两条轨迹都把订单退掉了，只比"参考轨迹"会冤枉第二条
-reference = ["search_order", "refund"]
-runs = {
-    "A": (["search_order", "refund"], {"order_42": "refunded"}),
-    "B": (["get_user", "search_order", "refund"], {"order_42": "refunded"}),
-    "C": (["search_order"], {"order_42": "paid"}),  # 嘴上说"已退款"，实际没退
-}
-for name, (traj, db) in runs.items():
-    same_path = traj == reference
-    state_ok = db["order_42"] == "refunded"  # 看环境里的最终状态，而不是看 Agent 说了什么
-    print(f"轨迹 {name}: 与参考一致={same_path} 最终状态正确={state_ok}")
+@app.get("/health")
+def health() -> dict[str, str]:
+    # 健康检查：部署后 Nginx / 负载均衡会定时探测这个接口
+    return {"status": "ok"}
 ```
 
-#### 第 4 段 · 原文件第 27～35 行
+#### 第 4 段 · 原文件第 15～16 行
 
 ```python
-# 3) 不确定性：同一任务跑 n 次，成功 c 次（固定数据，模拟 temperature > 0）
-trials = {"退款": [1, 1, 1, 1, 1], "改签": [1, 0, 1, 1, 0], "开发票": [0, 0, 1, 0, 0]}
-def pass_at_k(n: int, c: int, k: int) -> float:   # k 次里至少成功 1 次的概率
-    return 1 - comb(n - c, k) / comb(n, k)
-def pass_hat_k(n: int, c: int, k: int) -> float:  # k 次全部成功的概率（上线更关心它）
-    return comb(c, k) / comb(n, k)
-for task, r in trials.items():
-    n, c = len(r), sum(r)
-    print(f"{task}: 成功 {c}/{n}  pass@1={c / n:.2f}  pass@3={pass_at_k(n, c, 3):.2f}  pass^3={pass_hat_k(n, c, 3):.2f}")
+# APIRouter 相当于 Express 的 express.Router()，按业务模块拆文件
+router = APIRouter(prefix="/agents", tags=["agents"])
+```
+
+#### 第 5 段 · 原文件第 19～21 行
+
+```python
+@router.get("")
+async def list_agents() -> list[dict]:
+    return [{"id": k, "name": v} for k, v in AGENTS.items()]
+```
+
+#### 第 6 段 · 原文件第 24～26 行
+
+```python
+@router.get("/me")  # 固定路径必须写在 /{agent_id} 前面，否则 me 会被当成 id
+def my_agent() -> dict:
+    return {"id": 0, "name": "me"}
+```
+
+#### 第 7 段 · 原文件第 29～31 行
+
+```python
+@router.get("/{agent_id}")
+def get_agent(agent_id: int) -> dict:
+    return {"id": agent_id, "name": AGENTS.get(agent_id, "unknown")}
+```
+
+#### 第 8 段 · 原文件第 34～38 行
+
+```python
+@router.post("", status_code=201)
+def create_agent(payload: dict) -> dict:
+    new_id = max(AGENTS) + 1
+    AGENTS[new_id] = payload["name"]
+    return {"id": new_id, "name": payload["name"]}
+```
+
+#### 第 9 段 · 原文件第 41 行
+
+```python
+app.include_router(router)
+```
+
+#### 第 10 段 · 原文件第 43～56 行
+
+```python
+client = TestClient(app)
+r = client.get("/health")
+print("GET /health", r.status_code, r.json())
+print("GET /agents", client.get("/agents").json())
+print("GET /agents/me", client.get("/agents/me").json())
+print("GET /agents/2", client.get("/agents/2").json())
+r = client.get("/agents/abc")
+print("GET /agents/abc", r.status_code, r.json()["detail"][0]["type"])
+r = client.post("/agents", json={"name": "reviewer"})
+print("POST /agents", r.status_code, r.json())
+print("DELETE /agents/1", client.delete("/agents/1").status_code)
+r = client.get("/nope")
+print("GET /nope", r.status_code, r.json())
+print("文档里的路径:", sorted(app.openapi()["paths"]))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-精确匹配: [True, False, False, False]
-按数值判: [True, True, True, False]
-轨迹 A: 与参考一致=True 最终状态正确=True
-轨迹 B: 与参考一致=False 最终状态正确=True
-轨迹 C: 与参考一致=False 最终状态正确=False
-退款: 成功 5/5  pass@1=1.00  pass@3=1.00  pass^3=1.00
-改签: 成功 3/5  pass@1=0.60  pass@3=1.00  pass^3=0.10
-开发票: 成功 1/5  pass@1=0.20  pass@3=0.60  pass^3=0.00
+GET /health 200 {'status': 'ok'}
+GET /agents [{'id': 1, 'name': 'planner'}, {'id': 2, 'name': 'coder'}]
+GET /agents/me {'id': 0, 'name': 'me'}
+GET /agents/2 {'id': 2, 'name': 'coder'}
+GET /agents/abc 422 int_parsing
+POST /agents 201 {'id': 3, 'name': 'reviewer'}
+DELETE /agents/1 405
+GET /nope 404 {'detail': 'Not Found'}
+文档里的路径: ['/agents', '/agents/me', '/agents/{agent_id}', '/health']
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 今天代码里"改签"任务 5 次成功 3 次，pass^3 是多少？
+```python
+@app.get("/agents/{agent_id}")
+def get(agent_id: int): ...
 
-- A. 0.60
-- B. 1.00
-- C. 0.10
-- D. 0.22
+@app.get("/agents/me")
+def me(): ...
+
+# 请求 GET /agents/me 的状态码？
+```
+
+- A. 200，命中 me()
+- B. 422，被 /agents/{agent_id} 抢先匹配
+- C. 404
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。pass^3 = C(3,3) / C(5,3) = 1 / 10 = 0.10。3 次都要成功，只有一种组合。
+**正确答案：B**。路由按注册顺序匹配，me 先被当成 agent_id，转 int 失败返回 422。固定路径要写在参数路径前面。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-轨迹 C 回复"已为您退款"，但沙箱数据库里订单还是 paid，这条用例应该判？
+```python
+只定义了 @app.get("/agents/{agent_id}")
+请求 DELETE /agents/1 的状态码？
+```
 
-- A. 成功，回复正确
-- B. 失败，以环境最终状态为准
-- C. 一半分
+- A. 404
+- B. 405
+- C. 422
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Agent 说完成不算完成，成功与否看环境状态。只看回复会被"幻觉完成"骗过。
+**正确答案：B**。路径存在但方法不支持，返回 405 Method Not Allowed。路径不存在才是 404。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-客服退款 Agent 上线前，最该关注哪个指标？
+```python
+@app.get("/report")
+async def report():
+    time.sleep(3)  # 同步阻塞
+    return {}
 
-- A. pass@5
-- B. pass^k（连续多次都成功）
-- C. 回复的平均字数
+这样写有什么问题？
+```
+
+- A. 没问题，FastAPI 会自动放进线程池
+- B. 会卡住事件循环，这 3 秒内其他请求都得等
+- C. 会直接报错
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。每个用户只用一次，错一次就是一次事故，所以看"每次都成功"的 pass^k；pass@k 适合能重试、有人挑结果的场景。
+**正确答案：B**。async def 跑在事件循环上，time.sleep 会阻塞整个循环。要么改成 await asyncio.sleep，要么去掉 async 用普通 def，让 FastAPI 放进线程池。
 
 </details>
 
 ### 4. 先作答
 
-为什么 Agent 评测要在沙箱里跑，每条用例前重置状态？
+请求一个不存在的路径，FastAPI 默认返回的 JSON 是？
 
-- A. 为了跑得更快
-- B. Agent 会产生副作用（退款、发邮件），用例之间还会互相污染
-- C. 沙箱里模型更聪明
+- A. {"detail": "Not Found"}
+- B. {"error": "Not Found"}
+- C. 空响应体
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。真实环境会被改坏；上一条用例退掉的订单会影响下一条用例的期望。
+**正确答案：A**。默认错误结构是 {"detail": ...}。第 32 天会把它统一改成 {code, message}。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 为什么难评测？</summary>
+<details><summary>1. FastAPI 由哪两个库撑起来？</summary>
 
-答案措辞多样、路径不唯一、结果有随机性、会产生副作用；所以要看最终状态、用约束评过程、多次运行、沙箱执行。
+Starlette 负责 HTTP、路由和中间件，Pydantic 负责校验和序列化，类型注解把两者串起来。
 
 </details>
 
-<details><summary>2. pass@k 和 pass^k 的区别？</summary>
+<details><summary>2. async def 和 def 的接口有什么区别？</summary>
 
-pass@k 是 k 次里至少成功一次，适合可重试的场景；pass^k 是 k 次全部成功，衡量稳定性，面向真实用户的 Agent 更该看它。
+async def 跑在事件循环上，不能有阻塞调用；def 会被放进线程池执行，适合调用同步库。
+
+</details>
+
+<details><summary>3. APIRouter 是干什么的？</summary>
+
+把一组路由拆到单独文件，带 prefix 和 tags，最后用 include_router 挂到 app 上，相当于 express.Router()。
 
 </details>
 
 ## 动手任务
 
-在 `yoke-agent/evals/` 新建 `notes.md`：挑 YokeAgent 现有的 3 个任务（例如退款、改签、查物流），每个任务写出 ① 成功的判定方式（看哪张表的哪个字段）② 至少两条都算对的不同轨迹 ③ 一种"嘴上说完成、实际没做"的失败。然后把今天的代码改成每个任务跑 10 次的数据，算出 pass@1、pass@3、pass^3。
+在 YokeAgent 仓库新建 `src/yoke/api/main.py` 和 `src/yoke/api/routers/agents.py`：① `/health` 返回 `{"status": "ok"}`；② agents 路由组有列表和详情两个接口；③ 用 `uv run uvicorn` 起服务，打开 `/docs` 截图；④ 写一个 pytest 用例用 TestClient 断言 `/health` 返回 200。交付：两个文件 + 1 个通过的测试。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在学 Agent 评测，今天的主题是"为什么 Agent 难评测"。请你扮演面试官，围绕"答案多样、路径不唯一、结果随机、有副作用"这四点轮流提问我，每次只问一个问题。我回答后你只指出漏掉的点或说错的地方，并给一个追问方向，不要直接给标准答案。最后让我用 30 秒总结，并按 10 分制打分。
+我是 7 年前端，熟悉 Express 和 NestJS，今天刚学 FastAPI 的路由和 APIRouter。请你当面试官问我 3 个问题：一个对比 Express / NestJS，一个关于 async def 和 def 的区别，一个关于路由匹配顺序。一次只问一个，等我回答后指出不准确的地方，再给提示让我自己改，不要直接给标准答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 211 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

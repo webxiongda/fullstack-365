@@ -1,9 +1,7 @@
-   system | 你是 YokeAgent 助手
-   system | 之前对话摘要：我叫熊，在做
-assistant | 好的，记住了
-     user | 查一下北京天气
-assistant | [tool_call get_weather]
-     tool | 晴 3 度
-     user | 那明天呢
-s1 窗口剩余消息数: 5
-s2 看不到 s1: ['你是 YokeAgent 助手', '另一个会话']
+LLM 生成的题: 密码输错 5 次锁定 15 分钟是真的吗？ （照抄原文，要人工改写成用户口吻）
+体检: q6: 和 q5 重复
+体检: q7: gold 片段不存在 ['c9']
+题型分布: {'单跳': 3, '口语改写': 1, '多跳': 1, '无答案': 1}
+来源分布: {'LLM 生成后人工审': 1, '人工': 4, '线上日志': 1}
+切分: {'q1': 'dev', 'q2': 'dev', 'q3': 'test', 'q4': 'dev', 'q5': 'dev', 'q8': 'dev'}
+一行 JSONL: {"id": "q3", "question": "VIP 退款后多久到账？", "answer": "30 天内可退，5 个工作日到账", "gold": ["c1", "c3"], "kind": "多跳", "source": "人工"}

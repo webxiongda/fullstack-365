@@ -1,3 +1,5 @@
-{"model": "vendor-a/chat-small", "content": "A 答：退款多久到账", "finish_reason": "stop", "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}}
-{"model": "vendor-b/chat-large", "content": "B 答（system=你是客服）：退款多久到账", "finish_reason": "length", "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}}
-B 请求体: {"model": "x", "system": "s", "messages": [{"role": "user", "content": "u"}], "max_tokens": 1024}
+按技术分层拆：3 个问题
+  - 表 quota 被 [AI 服务, 订单服务] 同时写
+  - 循环依赖：AI 服务 → 订单服务 → AI 服务
+  - 从 网关 出发同步调用 4 层
+按业务能力拆：通过

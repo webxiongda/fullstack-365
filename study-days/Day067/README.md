@@ -1,21 +1,21 @@
-# Day 067 · Pydantic 生成 Schema 与校验失败重试
+# Day 067 · 线程池参数、拒绝策略与监控
 
-> 第 10 周 · 结构化输出与工具调用 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-02-18（周四） ｜ 类型：课程日
+> 第 10 周 · 并发基础与线程池 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-25（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 Pydantic 模型一份定义同时生成工具 Schema 和做校验，并写出"校验失败 → 把错误交回模型 → 重试，有次数上限"的循环
+**今天学完你要能做到**：背熟线程池 7 个参数和任务提交的 4 步流程，能用确定的例子说明 4 种拒绝策略
 
-**为什么值得学**：手写 JSON Schema 容易和代码对不上；用 Pydantic 一处定义、两处使用是 Python AI 应用的标准做法。校验失败重试是 M10 的验收标准，也是面试问"怎么保证输出可用"时的完整答案
+**为什么值得学**："线程池参数、执行流程、拒绝策略"几乎是所有 Java 后端面试的必考题；M10 文档入库异步化要直接用到
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Pydantic 在 LLM 应用里怎么用？
-2. 校验失败重试怎么设计？
-3. 哪些"修复"可以替模型做？
+1. 线程池 7 个参数？
+2. 任务提交的执行顺序？
+3. 4 种拒绝策略？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,54 +23,49 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| model_json_schema() | Pydantic 把模型类转成 JSON Schema 的方法 |
-| Field(description=...) | 字段说明，会进 Schema，也就是**写给模型看的提示** |
-| Literal | 只能取这几个值，生成 Schema 时变成 enum |
-| extra="forbid" | 不允许多余字段，生成 `additionalProperties: false` |
-| model_validate_json | 一步完成"解析 JSON 字符串 + 校验"，比 json.loads 再校验更快 |
-| 校验失败重试 | 把 ValidationError 的字段和原因交回模型，让它改正后再输出 |
+| ctl 高 3 位 / 低 29 位 | 一个 int 拆两半：高 3 位存状态，低 29 位存线程数，一次 CAS 改完 |
+| RUNNING / SHUTDOWN | 正常接任务 / 不接新任务但把队列里的做完（shutdown()） |
+| STOP | 不接新任务、丢弃队列、中断正在跑的线程（shutdownNow()） |
+| TIDYING / TERMINATED | 任务和线程都清空了，正在执行 / 已执行完 terminated() 钩子 |
+| UncaughtExceptionHandler | 线程抛出没人 catch 的异常时的回调，像 window.onerror |
+| MQ | 消息队列（如 RocketMQ、Kafka），把任务存起来异步处理 |
+| 补偿 | 失败后用重试或定时任务把数据修正回正确状态 |
 
-**结论**：**Pydantic 模型是唯一的真相来源**：用它生成 Schema 发给模型（工具参数或 Structured Output），再用它校验模型的回复。校验失败时，把错误位置和类型作为一条 user 消息交回模型，**最多重试 2～3 次**，超过就走兜底逻辑。前端类比：zod 定义一次，`zod-to-json-schema` 生成 Schema，`safeParse` 做校验。
-
-**1. 一个模型，生成 Schema**
+**结论**：线程池 = 一组复用的工作线程 + 一个任务队列。新任务来了，按**核心线程 → 队列 → 非核心线程 → 拒绝**的顺序处理。注意顺序：**队列满了才会扩到最大线程数**，很多人以为是先加线程。
 
 ```
-class Triage(BaseModel):
-    """工单分诊结果"""                        # docstring → Schema 的 description
-    model_config = ConfigDict(extra="forbid")  # → additionalProperties: false
-    label: Literal["bug", "feature", "question"]          # → enum
-    priority: int = Field(ge=1, le=5, description="1 最低，5 最高")  # → minimum / maximum
-    summary: str = Field(max_length=30)                    # → maxLength
+new ThreadPoolExecutor(
+    4,                                   // corePoolSize 核心线程数，常驻
+    8,                                   // maximumPoolSize 最大线程数
+    60, TimeUnit.SECONDS,                // keepAliveTime 非核心线程空闲多久回收
+    new ArrayBlockingQueue<>(200),       // workQueue 任务队列，必须有界
+    namedFactory("ingest"),              // threadFactory 给线程起名字
+    new ThreadPoolExecutor.CallerRunsPolicy()); // handler 拒绝策略
 ```
 
-- 今天代码的输出里能看到 Pydantic 生成的完整 Schema：**没有默认值的字段自动进 required**，所以 strict 模式要求"所有字段必填"时，不要随手给字段默认值；可选字段写成 `str | None` 且不给默认值。
-- 嵌套模型会生成 `$defs` 和 `$ref`，主流厂商都支持，个别厂商需要展开。
-- openai SDK 自带辅助：`openai.pydantic_function_tool(Triage)` 直接生成带 `strict: True` 的工具定义；`client.chat.completions.parse(response_format=Triage)` 直接返回解析好的对象（以 openai 3.66.0 为准）。理解了手写版，用这些辅助才不会踩坑。
+**execute 的 4 步**：
 
-**2. 校验失败重试循环（今天的代码）**
+1. 当前线程数 < corePoolSize：**新建核心线程**执行这个任务（即使有空闲线程也新建）。
+2. 否则尝试 `workQueue.offer`：成功就**排队**。
+3. 队列满了，线程数 < maximumPoolSize：**新建非核心线程**执行这个任务。
+4. 线程数也到上限了：**执行拒绝策略**。
 
-| 次数 | 模型输出 | 错误回传 |
+今天代码的配置是核心 1、最大 2、队列 1，任务先被闸门卡住：任务 1 进核心线程，任务 2 进队列，任务 3 进非核心线程，任务 4、5 触发拒绝。因为提交顺序固定，结果每次都一样。
+
+| 拒绝策略 | 行为 | 适用场景 |
 | --- | --- | --- |
-| 1 | 用 Markdown 代码块包着的 JSON | `(root): json_invalid` |
-| 2 | label 写成 Bug、priority 为 9、多了 confidence | `label: literal_error; priority: less_than_equal; confidence: extra_forbidden` |
-| 3 | 完全正确 | 通过，返回 Triage 对象 |
+| **AbortPolicy**（默认） | 抛 RejectedExecutionException | 调用方能感知并处理，比如返回"系统繁忙" |
+| **CallerRunsPolicy** | 提交任务的线程自己执行 | 任务不能丢，同时让提交方变慢，形成天然的反压 |
+| **DiscardPolicy** | 静默丢弃 | 可丢的数据，如非关键埋点。线上慎用，出问题很难查 |
+| **DiscardOldestPolicy** | 丢掉队列里最老的任务，再重新提交当前任务 | 只关心最新数据，如行情刷新。今天的例子里任务 2、4 被挤掉 |
 
-- **把模型的错误输出也放回历史**（assistant 消息），再加一条 user 消息说明错在哪，模型才知道"改哪一份"。
-- **错误要精简**：只给字段路径和错误类型，必要时加一句合法值说明；不要把整段 Pydantic 报错原文塞回去，浪费 token 还容易带偏。
-- **次数上限**：一般 2～3 次。超过后记录日志（原始输出 + 错误），返回兜底结果或明确的失败，不要无限重试烧钱。
-- 重试也会消耗 token，统计"重试率"能发现 prompt 或 Schema 设计问题：某个字段总是错，说明它的 description 没写清。
+- **自定义拒绝策略**：实现 `RejectedExecutionHandler`，常见做法是记日志 + 告警 + 把任务落库或发 MQ，稍后补偿。
+- **线程池状态**：`ctl` 一个 int 同时存两样东西，高 3 位是运行状态（RUNNING、SHUTDOWN、STOP、TIDYING、TERMINATED），低 29 位是线程数。
+- **shutdown vs shutdownNow**：前者不接新任务，队列里的继续执行完；后者中断正在执行的线程，并返回队列里没执行的任务。
+- **execute vs submit**：execute 的任务抛异常会打到线程的 UncaughtExceptionHandler，这个工作线程会被替换掉；submit 把异常包进 Future，**不调用 get 就看不到**，这是"线程池吞异常"的常见原因。
+- **核心线程会回收吗**：默认不会，`allowCoreThreadTimeOut(true)` 之后会。`prestartAllCoreThreads()` 可以预热。
 
-**3. 能不能"宽容解析"**
-
-第 1 次的代码块包裹，可以在解析前先剥掉 ```` ```json ```` 外壳，省一次重试。这类**确定无害的清洗**可以做；但不要做"猜测式修复"（比如把 9 改成 5），那等于替模型做决定，数据会悄悄出错。前端类比：表单 trim 空格可以，自动把非法手机号改成合法的不行。
-
-**4. 工具参数也是同一套**
-
-工具的 parameters 用 `XxxArgs.model_json_schema()` 生成，执行前用 `XxxArgs.model_validate_json(call.function.arguments)` 校验，失败就把错误作为 tool 消息回传（第 66 天），这正是 M10 要做的。社区的 Instructor 库把这套循环封装好了，原理就是今天这几十行。
-
-**在 YokeAgent 里**：每个工具一个 Args 模型，Tool Registry 注册时自动生成 Schema；Agent 的最终输出也有 Pydantic 模型，校验失败的重试次数记进 Step 的元数据。
-
-**面试这样答：**我用 Pydantic 模型作为唯一的定义：model_json_schema 生成工具参数或 Structured Output 的 Schema，Literal 变 enum，extra forbid 变 additionalProperties false，Field 的 description 就是写给模型的提示；收到回复后用 model_validate_json 一步解析加校验。失败时把模型的原输出作为 assistant 消息放回历史，再追加一条 user 消息，只列字段路径和错误类型让它修正，最多重试两到三次，超过就记日志走兜底。可以做剥代码块这类无害清洗，但不替模型猜值。重试率作为指标监控，哪个字段老错就改它的描述。
+**面试这样答：**ThreadPoolExecutor 有 7 个参数：核心线程数、最大线程数、非核心线程空闲存活时间和单位、任务队列、线程工厂、拒绝策略。提交任务时，线程数小于核心数就新建核心线程；否则放进队列；队列满了且线程数小于最大值就建非核心线程；都满了就执行拒绝策略。JDK 自带 4 种策略：默认的 AbortPolicy 抛异常，CallerRunsPolicy 让提交线程自己执行，DiscardPolicy 静默丢弃，DiscardOldestPolicy 丢队头最老的任务。我在项目里用有界队列，拒绝时记日志告警并给前端返回"系统繁忙"，关键任务落库补偿。
 
 ## 代码：一行一行敲
 
@@ -79,8 +74,8 @@ class Triage(BaseModel):
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day67_pydantic_retry.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `RejectDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -91,212 +86,173 @@ node study-days/day.js 67 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with pydantic==2.14.4 python day67_pydantic_retry.py
+java RejectDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 4 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 8 | `class Triage` |
-| 30 | `def fake_llm()` |
-| 34 | `def feedback()` |
-| 39 | `def triage()` |
+#### 第 1 段 · 原文件第 1～2 行
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～3 行
-
-```python
-# Pydantic 生成 JSON Schema 给模型 + 校验失败把错误回传给模型重试
-import json
-from typing import Literal
+```java
+import java.util.*;
+import java.util.concurrent.*;
 ```
 
-#### 第 2 段 · 原文件第 5 行
+#### 第 2 段 · 原文件第 4～19 行
 
-```python
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+```java
+// 核心 1、最大 2、队列 1：同时最多容纳 3 个任务，第 4、5 个看拒绝策略怎么处理
+public class RejectDemo {
+    static List<Integer> run(String label, RejectedExecutionHandler handler) throws Exception {
+        CountDownLatch gate = new CountDownLatch(1);          // 闸门：任务先卡住，保证提交顺序决定结果
+        List<Integer> done = Collections.synchronizedList(new ArrayList<>());
+        List<Integer> rejected = new ArrayList<>();
+        List<Integer> byCaller = Collections.synchronizedList(new ArrayList<>());
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 2, 60, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(1), handler);
+        for (int id = 1; id <= 5; id++) {
+            int task = id;
+            Runnable r = () -> {
+                if (Thread.currentThread().getName().equals("main")) { byCaller.add(task); return; }
+                try { gate.await(); } catch (InterruptedException ignored) { }
+                done.add(task);
+            };
 ```
 
-#### 第 3 段 · 原文件第 8～13 行
+#### 第 3 段 · 原文件第 20～34 行
 
-```python
-class Triage(BaseModel):
-    """工单分诊结果"""
-    model_config = ConfigDict(extra="forbid")  # 生成 additionalProperties: false，strict 模式要求
-    label: Literal["bug", "feature", "question"]
-    priority: int = Field(ge=1, le=5, description="1 最低，5 最高")
-    summary: str = Field(max_length=30)
+```java
+            try {
+                pool.execute(r);
+            } catch (RejectedExecutionException e) {
+                rejected.add(task);                              // AbortPolicy 抛异常，调用方自己兜底
+            }
+            if (id == 3) System.out.println(label + " 提交 3 个后: 线程数=" + pool.getPoolSize() + " 队列=" + pool.getQueue().size());
+        }
+        gate.countDown();
+        pool.shutdown();
+        pool.awaitTermination(5, TimeUnit.SECONDS);
+        List<Integer> sorted = new ArrayList<>(done);
+        Collections.sort(sorted);
+        System.out.println(label + " 被拒绝(抛异常): " + rejected + " 调用者自己执行: " + byCaller + " 线程池执行完: " + sorted);
+        return sorted;
+    }
 ```
 
-#### 第 4 段 · 原文件第 16～20 行
+#### 第 4 段 · 原文件第 36～42 行
 
-```python
-schema = Triage.model_json_schema()
-print("生成的 Schema:", json.dumps(schema, ensure_ascii=False))
-tool = {"type": "function", "function": {"name": "submit_triage", "description": schema["description"],
-                                         "parameters": schema, "strict": True}}
-print("tool 参数里的必填字段:", tool["function"]["parameters"]["required"])
-```
-
-#### 第 5 段 · 原文件第 22～27 行
-
-````python
-# 假模型：前两次输出有问题，看到错误反馈后第三次改对
-SCRIPT = iter([
-    '```json\n{"label": "bug", "priority": 3, "summary": "登录 500"}\n```',
-    '{"label": "Bug", "priority": 9, "summary": "登录报 500", "confidence": 0.9}',
-    '{"label": "bug", "priority": 4, "summary": "登录接口报 500"}',
-])
-````
-
-#### 第 6 段 · 原文件第 30～31 行
-
-```python
-def fake_llm(messages: list[dict]) -> str:
-    return next(SCRIPT)
-```
-
-#### 第 7 段 · 原文件第 34～36 行
-
-```python
-def feedback(e: ValidationError) -> str:
-    # 只把字段路径、错误类型和简短说明交回去，模型据此修正
-    return "; ".join(f"{'.'.join(map(str, x['loc'])) or '(root)'}: {x['type']}" for x in e.errors())
-```
-
-#### 第 8 段 · 原文件第 39～52 行
-
-```python
-def triage(ticket: str, max_attempts: int = 3) -> Triage | None:
-    messages = [{"role": "system", "content": "只输出符合 Schema 的 JSON"}, {"role": "user", "content": ticket}]
-    for attempt in range(1, max_attempts + 1):
-        reply = fake_llm(messages)
-        try:
-            result = Triage.model_validate_json(reply)  # 解析 + 校验一步完成
-            print(f"第 {attempt} 次: 通过 -> {result.model_dump()}")
-            return result
-        except ValidationError as e:
-            fb = feedback(e)
-            print(f"第 {attempt} 次: 失败 {e.error_count()} 处 -> {fb}")
-            messages += [{"role": "assistant", "content": reply},
-                         {"role": "user", "content": f"上次输出不合法：{fb}。请只输出修正后的 JSON。"}]
-    return None  # 超过次数：记录日志并走兜底，不要无限重试
-```
-
-#### 第 9 段 · 原文件第 55～56 行
-
-```python
-result = triage("登录接口一直报 500")
-print("最终 priority:", result.priority if result else "失败")
+```java
+    public static void main(String[] args) throws Exception {
+        run("AbortPolicy", new ThreadPoolExecutor.AbortPolicy());
+        run("CallerRunsPolicy", new ThreadPoolExecutor.CallerRunsPolicy());
+        run("DiscardPolicy", new ThreadPoolExecutor.DiscardPolicy());
+        run("DiscardOldestPolicy", new ThreadPoolExecutor.DiscardOldestPolicy());
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-生成的 Schema: {"additionalProperties": false, "description": "工单分诊结果", "properties": {"label": {"enum": ["bug", "feature", "question"], "title": "Label", "type": "string"}, "priority": {"description": "1 最低，5 最高", "maximum": 5, "minimum": 1, "title": "Priority", "type": "integer"}, "summary": {"maxLength": 30, "title": "Summary", "type": "string"}}, "required": ["label", "priority", "summary"], "title": "Triage", "type": "object"}
-tool 参数里的必填字段: ['label', 'priority', 'summary']
-第 1 次: 失败 1 处 -> (root): json_invalid
-第 2 次: 失败 3 处 -> label: literal_error; priority: less_than_equal; confidence: extra_forbidden
-第 3 次: 通过 -> {'label': 'bug', 'priority': 4, 'summary': '登录接口报 500'}
-最终 priority: 4
+AbortPolicy 提交 3 个后: 线程数=2 队列=1
+AbortPolicy 被拒绝(抛异常): [4, 5] 调用者自己执行: [] 线程池执行完: [1, 2, 3]
+CallerRunsPolicy 提交 3 个后: 线程数=2 队列=1
+CallerRunsPolicy 被拒绝(抛异常): [] 调用者自己执行: [4, 5] 线程池执行完: [1, 2, 3]
+DiscardPolicy 提交 3 个后: 线程数=2 队列=1
+DiscardPolicy 被拒绝(抛异常): [] 调用者自己执行: [] 线程池执行完: [1, 2, 3]
+DiscardOldestPolicy 提交 3 个后: 线程数=2 队列=1
+DiscardOldestPolicy 被拒绝(抛异常): [] 调用者自己执行: [] 线程池执行完: [1, 3, 5]
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 第 2 次回复：{"label": "Bug", "priority": 9, "summary": "登录报 500", "confidence": 0.9}
-print(e.error_count())
-```
+核心 2、最大 10、队列容量 100，同时提交 50 个长任务，线程数是多少？
 
-- A. 1
+- A. 10
 - B. 2
-- C. 3
+- C. 50
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。label 不在 Literal 里、priority 超过 5、confidence 是禁止的多余字段，一共 3 处。
+**正确答案：B**。队列没满就不会创建非核心线程，48 个任务都在排队。这也是"最大线程数设了却不生效"的原因。
 
 </details>
 
 ### 2. 先作答
 
-Triage.model_validate_json('```json\n{...}\n```')   # 错误类型是？
+核心 1、最大 2、队列 1，任务都卡住不结束，依次提交任务 1～4，用 AbortPolicy，哪个被拒绝？
 
-- A. literal_error
-- B. json_invalid
-- C. missing
+- A. 任务 2
+- B. 任务 3
+- C. 任务 4
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。代码块外壳让整个字符串不是合法 JSON，错误在根位置，类型是 json_invalid。
+**正确答案：C**。1 进核心线程，2 进队列，3 进非核心线程，4 被拒绝。
 
 </details>
 
 ### 3. 看代码，猜输出
 
 ```python
-class A(BaseModel):
-    x: int
-    y: int = 0
-print(A.model_json_schema()["required"])
+pool.submit(() -> { throw new RuntimeException("x"); });
+// 不调用 future.get()
 ```
 
-- A. ['x', 'y']
-- B. ['x']
-- C. []
+- A. 控制台打印异常栈
+- B. 异常被包进 Future，什么都看不到
+- C. 线程池停止工作
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。有默认值的字段不进 required；strict 模式要求全部必填时要注意这一点。
+**正确答案：B**。submit 包装成 FutureTask，异常存在 Future 里。要么调 get，要么用 execute + UncaughtExceptionHandler，要么在任务里自己 try-catch 记日志。
 
 </details>
 
 ### 4. 先作答
 
-校验失败重试时，下一轮 messages 应该追加什么？
+想让任务不丢，同时在高峰时自动让上游变慢，选哪种拒绝策略？
 
-- A. 只追加一条"请重试"
-- B. 模型的错误输出（assistant）+ 一条说明字段和错误类型的 user 消息
-- C. 完整的 Python 堆栈
+- A. DiscardPolicy
+- B. CallerRunsPolicy
+- C. DiscardOldestPolicy
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。模型要知道改哪一份、错在哪；堆栈浪费 token 且可能泄露内部信息。
+**正确答案：B**。提交线程自己执行任务，就没空继续提交新任务，形成反压。缺点是如果提交线程是 Tomcat 线程，接口会变慢。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Pydantic 在 LLM 应用里怎么用？</summary>
+<details><summary>1. 线程池 7 个参数？</summary>
 
-一处定义：model_json_schema 生成工具 / 输出 Schema，model_validate_json 校验回复；description 就是给模型的提示。
-
-</details>
-
-<details><summary>2. 校验失败重试怎么设计？</summary>
-
-原输出放回 assistant，追加 user 消息列字段路径和错误类型；上限 2～3 次，超过记日志走兜底；监控重试率。
+corePoolSize、maximumPoolSize、keepAliveTime、unit、workQueue、threadFactory、handler。
 
 </details>
 
-<details><summary>3. 哪些"修复"可以替模型做？</summary>
+<details><summary>2. 任务提交的执行顺序？</summary>
 
-只做确定无害的清洗（剥代码块、去首尾空白）；不猜测修改字段值。
+核心线程未满 → 建核心线程；否则入队；队列满且未到最大线程数 → 建非核心线程；否则拒绝。
+
+</details>
+
+<details><summary>3. 4 种拒绝策略？</summary>
+
+AbortPolicy 抛异常（默认）、CallerRunsPolicy 调用者执行、DiscardPolicy 静默丢弃、DiscardOldestPolicy 丢最老的任务。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 给 `Triage` 加一个嵌套字段 `assignee: Assignee | None`（Assignee 有 team 和 user_id），打印新 Schema 里的 `$defs`；② 加一个 `clean()` 函数，在校验前剥掉 Markdown 代码块，确认第 1 次就能通过；③ 把 SCRIPT 改成 3 次都失败，确认函数返回 None 并打印"已达上限"。交付：代码 + 运行输出。
+写 `MyReject.java`：实现一个自定义拒绝策略 `LogAndSavePolicy`，被拒绝时把任务编号加进一个"待补偿列表"，并计数。用核心 1、最大 1、队列 2 的线程池 + 闸门，提交 6 个任务，打印"待补偿任务: [4, 5, 6]"。先自己推算结果，再运行验证。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我用 Pydantic 生成 Schema 并实现了校验失败重试（粘贴代码）。请你扮演面试官：先问我 Pydantic 生成的 Schema 和 strict 模式有哪些冲突点，再问重试时错误信息该怎么组织、上限怎么定、失败后怎么兜底、怎么用数据发现 Schema 设计问题。一次一个问题，答完只点评不给答案。
+我刚学了线程池执行流程。请你给我出 3 道"推算题"：给出核心数、最大数、队列容量、拒绝策略和提交顺序，让我推算每个任务的去向（核心线程 / 队列 / 非核心线程 / 被拒绝）。一次一道，我答完你再判断并解释，不要先给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

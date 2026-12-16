@@ -1,6 +1,0 @@
-PASS 自动生成 Schema
-PASS 超时回传: export_report 超过 0.05s 未返回，已取消，请缩小范围或换个工具
-PASS 危险工具暂停: delete_kb 是危险操作，已暂停等待人工确认
-PASS 确认后执行并审计
-PASS 超长截断: xx...[截断，原长 1000 字符]
-参数错误: ('error', 'top_k: Input should be less than or equal to 10')

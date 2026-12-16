@@ -1,77 +1,65 @@
-# 记忆写入策略（值不值得记、去重、冲突覆盖）+ 遗忘（重要度 × 时间衰减 + 访问加分）
-import re
-from dataclasses import dataclass
+# LLM-as-Judge：忠实度（答案里的每条结论是否被资料支持）+ 答案相关性（答案是否在回答这个问题）
+import hashlib, json, math, re
+from collections import Counter
 
-DAY, NOW = 86400, 1_700_000_000  # 固定时钟，输出可复现
+CONTEXT = "[1] VIP 用户 30 天内可退款。[2] 退款原路退回，5 个工作日内到账。"
+QUESTION = "VIP 退款多久到账？"
+ANSWER = "VIP 用户 30 天内可以退款。退款 5 个工作日内到账。退款会额外赠送优惠券。"
 
+JUDGE_PROMPT = """你是严格的评审。只根据<资料>判断<结论>是否被支持，不要用你自己的知识。
+输出 JSON：{{"verdict": "supported" 或 "unsupported", "reason": "一句话"}}
+<资料>{context}</资料>
+<结论>{claim}</结论>"""
 
-def fake_extract(msg: str) -> dict | None:
-    # 假模型：把一句话抽取成 {key, value, importance}，抽不出稳定事实就返回 None
-    rules = [
-        (r"记住(.+)", "note", 0.9),
-        (r"我(?:更)?喜欢用?(\w+)", "pref.lang", 0.8),
-        (r"我在(\w+)工作", "profile.city", 0.7),
-    ]
-    for pattern, key, imp in rules:
-        if m := re.search(pattern, msg):
-            return {"key": key, "value": m.group(1), "importance": imp}
-    return None
+# 假评审模型：按调用顺序返回脚本化输出，其中故意混入带 markdown 围栏的、格式坏掉的输出
+SCRIPT = iter([
+    '{"verdict": "supported", "reason": "[1] 写了 30 天"}',
+    '```json\n{"verdict": "supported", "reason": "[2] 写了 5 个工作日"}\n```',
+    '好的，我认为这条不被支持',                               # 第一次格式坏了，要重试
+    '{"verdict": "unsupported", "reason": "资料没提优惠券"}',
+])
+def fake_judge(prompt: str) -> str:
+    return next(SCRIPT)
 
+def parse_verdict(raw: str) -> dict:
+    raw = re.sub(r"^```(json)?|```$", "", raw.strip(), flags=re.M).strip()
+    data = json.loads(raw)
+    if data.get("verdict") not in {"supported", "unsupported"}:
+        raise ValueError("verdict 取值非法")
+    return data
 
-@dataclass
-class Mem:
-    key: str
-    value: str
-    importance: float
-    created: int
-    last_access: int
-    hits: int = 0
-    pinned: bool = False  # 用户明确说"记住"的，不参与自动遗忘
+def judge_claim(claim: str, retries: int = 2) -> dict:
+    for attempt in range(1, retries + 1):
+        try:
+            return parse_verdict(fake_judge(JUDGE_PROMPT.format(context=CONTEXT, claim=claim))) | {"attempt": attempt}
+        except (json.JSONDecodeError, ValueError):
+            continue
+    return {"verdict": "unsupported", "reason": "评审输出无法解析", "attempt": retries}   # 解析失败按不通过算，宁严勿松
 
+def embed(t: str, dim: int = 64) -> list[float]:
+    v = [0.0] * dim
+    for i in range(len(t) - 1):
+        v[int(hashlib.md5(t[i:i + 2].encode()).hexdigest(), 16) % dim] += 1
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
 
-class MemoryStore:  # 半衰期 30 天，分数低于 0.3 就忘掉
-    def __init__(self, half_life_days: float = 30, threshold: float = 0.3) -> None:
-        self.items: dict[str, Mem] = {}
-        self.half_life, self.threshold = half_life_days, threshold
+def answer_relevancy(question: str, generated: list[str]) -> float:
+    # 思路同 Ragas：让模型根据答案反推几个问题，和原问题越像，说明答案越切题
+    q = embed(question)
+    return sum(sum(a * b for a, b in zip(q, embed(g))) for g in generated) / len(generated)
 
-    def write(self, msg: str, now: int) -> str:
-        if re.search(r"\d{11}|密码", msg):  # 敏感信息不进长期记忆
-            return "跳过：含敏感信息"
-        fact = fake_extract(msg)
-        if fact is None:
-            return "跳过：闲聊，没有稳定事实"
-        old = self.items.get(fact["key"])
-        if old and old.value == fact["value"]:
-            old.importance = min(1.0, old.importance + 0.1)  # 重复提到 = 更重要
-            return f"去重：{fact['key']} 重要度升到 {old.importance:.1f}"
-        self.items[fact["key"]] = Mem(fact["key"], fact["value"], fact["importance"], now, now, pinned=fact["key"] == "note")
-        return f"{'覆盖' if old else '新增'}：{fact['key']} = {fact['value']}"
+claims = [s for s in re.split(r"(?<=。)", ANSWER) if s]
+results = [judge_claim(c) for c in claims]
+for c, r in zip(claims, results):
+    print(r["verdict"], f"(第 {r['attempt']} 次)", c, "|", r["reason"])
+supported = sum(r["verdict"] == "supported" for r in results)
+print(f"忠实度 = {supported}/{len(claims)} = {supported / len(claims):.2f}")
 
-    def score(self, m: Mem, now: int) -> float:
-        age_days = (now - m.last_access) / DAY
-        return m.importance * 0.5 ** (age_days / self.half_life) + 0.05 * m.hits
+# 假模型根据两个不同答案反推出的问题（真实项目里同样是一次 LLM 调用）
+on_topic = ["VIP 退款多久能到账？", "VIP 的退款几天到账？", "退款到账要多久？"]
+off_topic = ["VIP 有什么权益？", "优惠券怎么用？", "怎么开发票？"]
+print("相关性（切题答案）:", round(answer_relevancy(QUESTION, on_topic), 3))
+print("相关性（跑题答案）:", round(answer_relevancy(QUESTION, off_topic), 3))
 
-    def recall(self, key: str, now: int) -> str | None:
-        if m := self.items.get(key):
-            m.hits, m.last_access = m.hits + 1, now  # 被用到就"续命"
-            return m.value
-        return None
-
-    def forget(self, now: int) -> list[str]:
-        dead = sorted(k for k, m in self.items.items() if not m.pinned and self.score(m, now) < self.threshold)
-        for k in dead:
-            del self.items[k]
-        return dead
-
-
-store = MemoryStore()
-for msg in ["今天天气不错哈哈", "我喜欢用TypeScript", "我的手机号是13800138000", "我在武汉工作",
-            "我喜欢用TypeScript", "记住周报每周五发", "我更喜欢用Python"]:
-    print(msg, "->", store.write(msg, NOW))
-
-store.recall("profile.city", NOW + 50 * DAY)  # 第 50 天用到了城市
-later = NOW + 60 * DAY
-for k, m in sorted(store.items.items()):
-    print(f"60 天后 {k} score={store.score(m, later):.2f} pinned={m.pinned}")
-print("遗忘:", store.forget(later))
-print("剩下:", sorted(store.items))
+votes = Counter(["supported", "unsupported", "supported"])   # 同一条结论评 3 次取多数，降低评审的随机性
+print("3 次投票:", dict(sorted(votes.items())), "->", votes.most_common(1)[0][0])

@@ -1,12 +1,14 @@
-/r0 -> {'id': 'r0', 'q': 'hi'}
-/r1 -> {'id': 'r1', 'q': 'hi'}
-/r2 -> {'id': 'r2', 'q': 'hi'}
-/r3 -> {'id': 'r3', 'q': 'hi'}
-/r4 -> {'id': 'r4', 'q': 'hi'}
-/r5 -> {'id': 'r5', 'q': 'hi'}
-/r6 -> {'id': 'r6', 'q': 'hi'}
-/r7 -> {'id': 'r7', 'q': 'hi'}
-/boom -> HTTP 500
-最大并发: 3
-/slow -> 0.2 秒超时，已取消
-取消后正在处理的请求数: 0
+{上海=1, 北京=1, 深圳=3}
+{上海=8, 北京=59, 深圳=548}
+{上海=[dog], 北京=[panda], 深圳=[bear, cat]}
+{false=[59, 20, 8], true=[129, 399]}
+toMap 报错: Duplicate key bear
+{bear=149, cat=399, dog=8, panda=59}
+最大单 cat 399
+bear -> BEAR@X.COM
+ghost -> 无邮箱
+nobody -> 无邮箱
+  （查了一次库）
+orElse: cache
+orElseGet: cache
+用户 nobody 不存在

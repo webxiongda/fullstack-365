@@ -1,75 +1,42 @@
-# Run 状态机：转换表 + 条件更新（WHERE status = 旧状态）+ 每次转换写事件
-import sqlite3
-from enum import StrEnum
+# 第 2 天：变量、类型与真假值——和 JS 不一样的坑
+from decimal import Decimal
 
+# 1. 真假值：空容器都是假，这点和 JS 不同（JS 里 [] 和 {} 是真）
+for value in [0, 0.0, "", "0", [], {}, None, [0], " "]:
+    print(f"{value!r:>6} -> {bool(value)}")
 
-class S(StrEnum):
-    PENDING = "pending"
-    RUNNING = "running"
-    WAITING = "waiting"      # 等人工审批 / 等外部回调
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
+# 2. 强类型：不会偷偷转换
+try:
+    print("1" + 1)
+except TypeError as e:
+    print("TypeError:", e)
+print("1" + str(1), int("1") + 1, "ab" * 3)
 
+# 3. 除法：/ 永远得到 float，// 向下取整（不是向 0 截断）
+print(7 / 2, 7 // 2, -7 // 2, -7 % 3)
 
-# 允许的转换：key 是 (from, event)，value 是 to；表里没有的一律拒绝
-TRANSITIONS: dict[tuple[S, str], S] = {
-    (S.PENDING, "start"): S.RUNNING,
-    (S.PENDING, "cancel"): S.CANCELLED,
-    (S.RUNNING, "wait"): S.WAITING,
-    (S.RUNNING, "succeed"): S.SUCCEEDED,
-    (S.RUNNING, "fail"): S.FAILED,
-    (S.RUNNING, "cancel"): S.CANCELLED,
-    (S.RUNNING, "requeue"): S.PENDING,   # Worker 挂了，交给别人重新领
-    (S.WAITING, "resume"): S.RUNNING,
-    (S.WAITING, "cancel"): S.CANCELLED,
-}
-TERMINAL = {S.SUCCEEDED, S.FAILED, S.CANCELLED}
+# 4. 整数不会溢出，大数随便算
+print(2**64, 10**20 + 1)
 
+# 5. 浮点误差和 JS 一样，钱用 Decimal 或整数分
+print(0.1 + 0.2, 0.1 + 0.2 == 0.3)
+print(Decimal("0.1") + Decimal("0.2"))
 
-class IllegalTransition(Exception):
-    pass
+# 6. round 是"银行家舍入"：.5 时取偶数
+print(round(2.5), round(3.5), round(0.125, 2))
 
+# 7. bool 是 int 的子类
+print(True + True, isinstance(True, int))
 
-def fire(db: sqlite3.Connection, run_id: str, event: str, actor: str) -> S:
-    cur = S(db.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()[0])
-    to = TRANSITIONS.get((cur, event))
-    if to is None:
-        raise IllegalTransition(f"{cur} --{event}--> ?")
-    # 条件更新：只有状态还是 cur 时才改，相当于一次 CAS，防止两个 Worker 同时改
-    n = db.execute("UPDATE runs SET status = ? WHERE id = ? AND status = ?", (to, run_id, cur)).rowcount
-    if n == 0:
-        raise IllegalTransition(f"{actor} 晚了一步，状态已被别人改掉")
-    db.execute("INSERT INTO run_events (run_id, frm, event, to_status, actor) VALUES (?,?,?,?,?)",
-               (run_id, cur, event, to, actor))
-    db.commit()
-    return to
+# 8. == 比值，is 比是不是同一个对象；判断 None 一律用 is
+a = [1, 2]
+b = [1, 2]
+print(a == b, a is b, None is None)
 
+# 9. 链式比较：1 < x < 10 就是数学里的意思
+x = 5
+print(1 < x < 10, 1 < x > 3)
 
-db = sqlite3.connect(":memory:")
-db.executescript("""
-CREATE TABLE runs (id TEXT PRIMARY KEY, status TEXT NOT NULL);
-CREATE TABLE run_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, frm TEXT,
-                         event TEXT, to_status TEXT, actor TEXT);
-INSERT INTO runs VALUES ('r1', 'pending'), ('r2', 'pending');
-""")
-
-for ev, actor in [("start", "worker-a"), ("wait", "worker-a"), ("resume", "api"), ("succeed", "worker-a")]:
-    print(f"r1 {ev:8} -> {fire(db, 'r1', ev, actor)}")
-
-for ev in ["resume", "cancel"]:  # 已结束的 run 不能再动
-    try:
-        fire(db, "r1", ev, "api")
-    except IllegalTransition as e:
-        print("拒绝:", e)
-
-# 并发抢同一个 pending 任务：A 读到 pending 后，B 先完成了更新
-cur = db.execute("SELECT status FROM runs WHERE id='r2'").fetchone()[0]
-fire(db, "r2", "start", "worker-b")
-n = db.execute("UPDATE runs SET status='running' WHERE id='r2' AND status=?", (cur,)).rowcount
-print(f"worker-a 用旧状态 {cur} 做条件更新，影响行数 = {n}")
-
-print("r1 事件日志:")
-for row in db.execute("SELECT seq, frm, event, to_status, actor FROM run_events WHERE run_id='r1'"):
-    print("  ", row)
-print("终态:", sorted(str(s) for s in TERMINAL))
+# 10. 变量只是名字，类型跟着值走
+x = "five"
+print(type(x).__name__)

@@ -1,9 +1,20 @@
-# B 站双路线学习计划（Java 全栈 / AI Agent）
+# B 站与网盘课程对照（v3：Java 全栈 × AI 应用研发）
 
-> 更新时间：2026-12-14
+> 更新时间：2026-12-17
 > 已重整 B 站账号 __PolarBear 的全部收藏夹：**3 个文件夹，184 个不重复视频**。
-> 旧文件夹（365 天 6 个阶段夹、Java/前端/Python 分类夹等）已全部移除，视频已重新归类。
-> 定位：**Java 全栈冲大厂 + AI Agent 冲高薪，两条路线分开学，不混在一起。**
+> 定位：**Java 全栈打底 + 真实业务 AI 落地 + Python 双栈，一年四场主战役。**
+> 下面的「二～四」是 v2（Java / AI Agent 双路线）的历史对照表，保留作选课参考；优先看本节 v3 对照。
+
+## 〇、v3 365 天路线怎么配课
+
+| 季度 | 站内主线 | 收藏夹 | 网盘 / 外部课程（只看对应章节） |
+|---|---|---|---|
+| **Q1 · Java 业务站稳（W1–13）** | Java 语法速通、Spring Boot、MySQL、Redis、并发、MQ、排障 | 01 Java 全栈 | 网盘《程序员AI编程绿皮书》3 天速通用 AI 读 Java 仓库；Spring Boot / MyBatis / MySQL / Redis 对应章节；只看不敲的课跳过 |
+| **Q2 · Java + AI（W14–26）** | Spring AI、企业 RAG、MCP、模型网关、可控 Agent | 01 Java 全栈 + 02 AI Agent | 网盘《jk-2026年企业级 Java + AI 项目实战营》对标 Spring AI 微服务接入；《mksz986-AI Agent 企业应用全能实战课》重点看架构思想；RAG 章节参考《黑马ai大模型v8线下版》 |
+| **Q3 · Python 双栈（W27–39）** | Python、FastAPI、LangGraph、Evals、Trace、成本、Generative UI / JSBridge | 02 AI Agent | 网盘《黑马-Python Web开发：FastAPI从入门到实战》2 周速刷；LangGraph / MCP / Langfuse / 评测只挑与本周主题对应的章节 |
+| **Q4 · 大厂冲刺（W40–52）** | 高并发、系统设计、Hot 100、简历、模拟面试 | 01 + 02 回看 | 系统设计 6 技巧、Java 高频面试题、LeetCode Hot 100；按面试反馈只回看薄弱章节 |
+
+> 不放进全年主线的：网盘里重叠度高、路线发散的《尚硅谷-Python+AI大模型》和《MK-Java+大数据+AI架构师实战营》，直接移出清单，省出至少 200 小时精力。
 
 ## 一、收藏夹（已重整）
 
@@ -167,3 +178,21 @@
 - 每个阶段开始前检查一次视频是否下架；下架就按「同主题 + 高收藏 + 近一年」补一个。
 - 新视频先判断属于哪条路线，再放进对应文件夹；不要新建第 4 个学习文件夹。
 - 这份文档只做学习路线和课程对照，不替代 learning-goal.md / PLAN.md。
+
+
+---
+
+## 八、v3 365 天路线与收藏夹 / 网盘课程对照
+
+> v3 路线：Q1 Java 业务站稳 → Q2 Java + AI → Q3 Python 双栈 → Q4 大厂冲刺。B 站收藏夹仍然是 01 Java 全栈、02 AI Agent、03 前端归档三个；网盘课只当字典查，不从头刷到尾。
+
+| 季度 | 站内主线 | B 站只看这些（收藏夹） | 网盘 / 课程只查这些 |
+|---|---|---|---|
+| Q1 W1–13 | Java 语法 → 集合 / 异常 / Stream → Spring Boot → MySQL / MyBatis → Redis / 鉴权 → 并发 / MQ / 排障 | 01 收藏夹：《Java 动画速讲》《Java 集合专题》《JUC 并发》《JVM 从入门到精通》《Spring 框架》《SpringBoot3》《MySQL 高级》《Redis 实战》《SpringCloud / RocketMQ》 | 《程序员 AI 编程绿皮书》只用来固化“AI 读大型 Java 仓库 / 生成单测 / 分析堆栈”工作流 |
+| Q2 W14–26 | LLM 原理 → Spring AI → 企业 RAG → MCP / 工具权限 → 模型网关 → Agent 工程化 → AI 全栈上线 | 01 收藏夹的 SpringAI / LangChain4j；02 收藏夹的 LLM 原理、RAG、LangGraph、MCP | 《jk-2026 企业级 Java + AI 项目实战营》对标 Java 微服务接入大模型；《mksz986 AI Agent 企业应用实战课》吸收架构思想；《黑马 AI 大模型 v8》当 RAG 字典查 |
+| Q3 W27–39 | Python 速通 → asyncio → FastAPI → PostgreSQL / Redis → 部署 → LangGraph 生产化 → 安全 / Trace / Evals → Generative UI / JSBridge → 成本优化 | 02 收藏夹的 Python 入门、FastAPI、LangGraph、Agent 评测、可观测性；03 收藏夹只查 Taro / JSBridge / 前端深度 | 《黑马-Python Web 开发：FastAPI 从入门到实战》2 周速刷；《黑马 AI 大模型 v8》对应章节当字典查 |
+| Q4 W40–52 | 高并发 → 系统设计 → Hot 100 → 简历 / 模拟面试 → 投递 | 01 收藏夹的系统设计、Java 高频面试题、算法 Hot 100；02 收藏夹的 Agent 面经 / 评测 | 简历 / 谈薪按站内模板，不额外囤课 |
+
+**移出全年清单**：《尚硅谷-Python+AI 大模型》与《MK-Java+大数据+AI 架构师实战营》——与上面重叠度高、路线发散，省出至少 200 小时。
+
+**每周用法**：课程日按站内当天主题走，B 站只挑 1 个对应章节（20–30 分钟）作补充；项目日以交付物为准，不看新视频；复盘日闭卷 + 模拟面试。不要从 P1 刷到最后一 P。

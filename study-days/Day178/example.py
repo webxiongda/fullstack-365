@@ -1,62 +1,80 @@
-# LangGraph 高频题一次演示：reducer、条件边循环、thread_id 隔离、interrupt 恢复、历史快照与分叉（langgraph==1.3.2）
-import operator
-from typing import Annotated, TypedDict
-
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+# AI 应用的错误分类 + 降级阶梯：主模型 → 备用模型 → 缓存 → 只给检索结果 → 友好报错
+import asyncio
+from dataclasses import dataclass
 
 
-class State(TypedDict):
-    logs: Annotated[list[str], operator.add]  # 有 reducer：各节点返回的列表会追加
-    draft: str                                # 没有 reducer：后写覆盖前写
-    tries: int
+class LLMError(Exception):
+    def __init__(self, kind: str, status: int = 0, retry_after: int = 0) -> None:
+        super().__init__(kind)
+        self.kind, self.status, self.retry_after = kind, status, retry_after
 
 
-def write(s: State) -> dict:
-    n = s["tries"] + 1
-    return {"draft": f"v{n}", "tries": n, "logs": [f"write v{n}"]}
+@dataclass
+class UserError:  # 返回给前端的统一错误结构：code 给程序判断，message 给人看，action 决定按钮
+    code: str
+    message: str
+    action: str
+    retryable: bool
 
 
-def check(s: State) -> dict:
-    return {"logs": [f"check {s['draft']}"]}
+def classify(e: LLMError) -> UserError:
+    table = {
+        "timeout": UserError("LLM_TIMEOUT", "回答生成超时了", "retry", True),
+        "rate_limit": UserError("RATE_LIMITED", f"请求太多，请 {e.retry_after} 秒后再试", "countdown", True),
+        "context_too_long": UserError("CONTEXT_TOO_LONG", "对话太长了，已为你开启新会话并带上摘要", "new_chat", False),
+        "content_filter": UserError("CONTENT_BLOCKED", "这个问题暂时无法回答", "none", False),
+        "auth": UserError("SERVICE_UNAVAILABLE", "服务暂时不可用，我们已收到告警", "none", False),  # 不把"Key 失效"暴露给用户
+    }
+    return table.get(e.kind, UserError("UNKNOWN", "出了点问题，请稍后再试", "retry", True))
 
 
-def route(s: State) -> str:  # 条件边：没通过就回到 write，最多 3 次
-    return "review" if s["tries"] >= 2 else "write"
+def provider(name: str, script: dict[str, str]):
+    async def call(question: str) -> str:
+        await asyncio.sleep(0)
+        outcome = script.get(name, "ok")
+        if outcome != "ok":
+            raise LLMError(outcome, retry_after=8 if outcome == "rate_limit" else 0)
+        return f"[{name}] 发票 30 天内提交"
+    return call
 
 
-def review(s: State) -> dict:
-    verdict = interrupt({"draft": s["draft"]})  # 暂停等人；恢复时本节点从头重跑
-    return {"logs": [f"人工审核：{verdict}"]}
+CACHE = {"发票多久内报销？": "[缓存] 发票 30 天内提交"}
+DOCS = ["《报销制度》第 3 条：发票应在开具后 30 天内提交"]
 
 
-g = StateGraph(State)
-g.add_node("write", write)
-g.add_node("check", check)
-g.add_node("review", review)
-g.add_edge(START, "write")
-g.add_edge("write", "check")
-g.add_conditional_edges("check", route, ["write", "review"])
-g.add_edge("review", END)
-app = g.compile(checkpointer=InMemorySaver())
+async def answer(question: str, script: dict[str, str]) -> dict:
+    trail: list[str] = []  # 记录走过的降级路径，写进日志和 Trace
+    for name in ("gpt-main", "qwen-backup"):
+        try:
+            return {"text": await provider(name, script)(question), "degraded": bool(trail), "trail": trail}
+        except LLMError as e:
+            err = classify(e)
+            trail.append(f"{name}:{e.kind}")
+            if not err.retryable:  # 内容拦截、上下文超长换模型也没用，直接告诉用户
+                return {"error": err.__dict__, "trail": trail}
+    if question in CACHE:
+        return {"text": CACHE[question], "degraded": True, "trail": trail + ["cache:hit"]}
+    if DOCS:
+        return {"text": "模型繁忙，先给你相关原文：" + DOCS[0], "degraded": True, "trail": trail + ["retrieval_only"]}
+    return {"error": classify(LLMError("timeout")).__dict__, "trail": trail}
 
-a, b = {"configurable": {"thread_id": "A"}}, {"configurable": {"thread_id": "B"}}
-init = {"logs": [], "draft": "", "tries": 0}
-out = app.invoke(init, a)
-print("A 暂停在:", app.get_state(a).next, "等待审核:", out["__interrupt__"][0].value)
-print("B 还没开始:", app.get_state(b).values)
-done = app.invoke(Command(resume="通过"), a)
-print("A 完成 logs:", done["logs"])
-print("A draft（被覆盖）:", done["draft"], "tries:", done["tries"])
 
-history = list(app.get_state_history(a))  # 最新在前
-print("A 快照数:", len(history))
-final_cfg = history[0].config  # 记住原来那条线的最终快照
-target = next(h for h in history if h.next == ("check",) and h.values["tries"] == 1)
-fork = app.update_state(target.config, {"draft": "v1-人工改"})  # 从旧快照分叉，不影响原历史
-forked = app.invoke(None, fork)
-print("分叉后 A 最新暂停在:", app.get_state(a).next, "draft:", forked["draft"])
-print("分叉 logs:", forked["logs"])
-print("原来那条线的结果还在:", app.get_state(final_cfg).values["logs"][-1])
-print("A 快照数（分叉后）:", len(list(app.get_state_history(a))))
+SCENARIOS = {
+    "一切正常": ("发票多久内报销？", {}),
+    "主模型超时": ("发票多久内报销？", {"gpt-main": "timeout"}),
+    "两家都限流，命中缓存": ("发票多久内报销？", {"gpt-main": "rate_limit", "qwen-backup": "rate_limit"}),
+    "两家都挂，没有缓存": ("丢了发票怎么办？", {"gpt-main": "timeout", "qwen-backup": "timeout"}),
+    "内容被拦截": ("发票多久内报销？", {"gpt-main": "content_filter"}),
+}
+
+
+async def main() -> None:
+    for label, (q, script) in SCENARIOS.items():
+        r = await answer(q, script)
+        shown = r.get("text") or f"{r['error']['code']} / {r['error']['message']} / 按钮={r['error']['action']}"
+        print(f"{label}：{shown}\n  降级={r.get('degraded', False)} 路径={r['trail']}")
+    print("限流提示:", classify(LLMError("rate_limit", 429, retry_after=8)).message)
+    print("Key 失效时用户看到:", classify(LLMError("auth", 401)).message)
+
+
+asyncio.run(main())

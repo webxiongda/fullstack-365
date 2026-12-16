@@ -1,6 +1,10 @@
-策略            成功      总成本(分)      平均时延     小模型占比
-all_large     10/10        40.0      1800ms         0/10
-all_small      5/10         3.0       400ms        10/10
-rule           9/10        21.5      1100ms         5/10
-cascade       10/10        23.0      1300ms         5/10
-规则路由翻车的任务: ['提取地址'] → 类型简单不等于题目简单，需要校验兜底
+状态码: {'200': 4, '401': 1, '429': 1, '502': 1, '504': 1}
+请求最多的 IP: [('1.2.3.4', 4)]
+5xx: [('/api/runs', '502'), ('/api/runs/r1/events', '504')]
+最慢请求: /api/runs/r1/events p95 耗时: 60.002
+/health                -> location = /health
+/static/logo.png       -> location ^~ /static/
+/api/avatar.png        -> location ~ \.(png|jpg)$
+/api/runs/r1/events    -> location /api/runs/
+/api/agents            -> location /api/
+/about                 -> location /

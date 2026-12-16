@@ -1,64 +1,55 @@
-# Day 210 · 复盘日：可观测性（闭卷 + 模拟面试）
+# Day 210 · 复盘日：并发与 asyncio（闭卷 + 模拟面试）
 
-> 第 30 周 · 可观测性 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-11（周日） ｜ 类型：复盘日
+> 第 30 周 · 并发与 asyncio ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-18（周日） ｜ 类型：复盘日
 
 ## 先说结论
 
-**今天学完你要能做到**：闭卷复盘第 30 周：Trace 与 OpenTelemetry、Langfuse 接入、Token 与成本看板、日志指标告警、执行回放，以及 M30 的四条验收
+**今天学完你要能做到**：闭卷复盘第 30 周「并发与 asyncio」，能讲清 5 个主题并说出本周项目证据
 
-**为什么值得学**："Agent 线上出了问题你怎么排查"是 Agent 平台岗的高频题；能按"指标发现 → Trace 定位 → 日志看细节 → 回放复现 → 分叉验证修复"一条线讲下来，并拿 M30 的调用树当证据，就是有生产经验的回答
+**为什么值得学**：不复盘就会“学过但讲不出”；面试考的是提取和表达，不是重读
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 4 个问题：
 
-1. 本周的一条主线怎么讲？
-2. 本周最容易错的 3 个点？
+1. GIL 是什么？影响了什么？
+2. 线程、进程、asyncio 怎么选？
+3. 为什么多进程代码要写 if __name__ == "__main__"？
+4. Python 协程和 JS async 函数最大的区别？
 
 都能说清 → 直接跳到「自测题」和「动手任务」，用闭卷作答验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-今天是**复盘日（约 2 小时）**，**先闭卷，再看笔记**：
-
-1. **10 分钟**：白纸画出 M30 的一条 Trace：根 span 和 4 个子 span，每个 span 写上关键属性；再画出"告警 → 指标 → Trace → 日志 → 回放"的排查路径。
-2. **15 分钟**：做下面的周测，再到"复习"页把本周回忆卡过一遍。
-3. **15 分钟**：对照第 204～209 天的内容，找出白纸上漏掉的点和做错的题。
-4. **30 分钟**：到"面试"页做一轮 **项目深挖**（让面试官挖 YokeAgent 的可观测性），时间够再做一轮 **系统设计**，题目用"设计一个 LLM 调用的可观测性和计费平台"。
-5. **10 分钟**：错题写进错题本，补完 M30 没做完的验收项。
+**今天不学新知识**，把第 30 周「并发与 asyncio」闭卷过一遍。判断标准只有一个：能不能不看资料，把下面 5 个主题讲给一个前端同事听。
 
 #### 本周知识地图
 
-| 天 | 必须能说出来的 | 最常见的错 |
-| --- | --- | --- |
-| 204 Trace 与 OTel | Trace / Span / Kind / 属性 / 事件 / 状态；Provider、Processor、Exporter；traceparent；GenAI 语义约定；采样 | 线程池丢上下文；span 名字带变量；Batch 不 flush |
-| 205 Langfuse | trace、observation、generation、session、user、score；SDK 和纯 OTLP 两种接入；mask；自托管 | 只给根节点设 user_id；mask 不处理 dict |
-| 206 成本看板 | usage 三个数；缓存价；Decimal；价格表带生效日期；按租户 / 模型 / Run 汇总；80% 告警 100% 熔断 | float 算钱；忘了缓存价；重试不记账 |
-| 207 日志指标告警 | 三种信号分工；结构化日志；Counter / Histogram / Gauge；低基数标签；直方图估 p95；for 防抖；错误预算 | 标签放 run_id；只看平均值；告警无 for |
-| 208 执行回放 | 录制不确定来源；按顺序喂回；输入哈希检测走偏；分叉；写操作不重放；LangGraph 时间旅行 | 代码里直接取时间和随机数；并行调用按到达顺序对齐 |
-| 209 M30 | Run = 根 span；generation 记 token 和费用；工具失败记输入和错误；双向跳转；脱敏测试 | 异步队列不传 traceparent；mask 漏了错误信息 |
+1. GIL、多线程与多进程
+2. asyncio 事件循环：对照 JS Event Loop
+3. async / await、Task 与 gather
+4. 超时、取消与 TaskGroup
+5. Semaphore 并发上限与 httpx 异步请求
 
-#### 一次线上问题的排查路径
+#### 闭卷三问（先作答，再看回忆卡）
 
-| 步骤 | 用什么 | 回答什么问题 |
-| --- | --- | --- |
-| 1. 发现 | 告警（错误率、p95、成本） | 有没有出问题、从什么时候开始 |
-| 2. 缩小范围 | 指标面板按 tool / model / status 拆 | 是哪个工具、哪个模型 |
-| 3. 定位 | 找一个失败的 Run 打开 Trace | 哪一步失败、当时的输入是什么 |
-| 4. 细节 | 按 trace_id 查日志 | 错误的完整信息、上下游状态 |
-| 5. 复现和修复 | 执行回放 + 从第 N 步分叉 | 能不能重现、修好之后结果对不对 |
+1. GIL 是什么？影响了什么？
+2. 线程、进程、asyncio 怎么选？
+3. 为什么多进程代码要写 if __name__ == "__main__"？
 
-#### 怎么判断自己掌握了
+#### 复盘流程（2 小时）
 
-- 能不看资料写出 TracerProvider + Processor + Exporter 的初始化，以及 inject / extract 传上下文的两行代码。
-- 能当场算出一次带缓存命中的模型调用的费用。
-- 能解释为什么指标标签不能放 run_id，以及直方图为什么只能估 p95。
-- 周测 6 题对 5 题以上。
+1. 30 分钟：闭卷做下面的 5 道题，不查资料。
+2. 30 分钟：把错题和没讲清的概念写成 3 条「下周要补」。
+3. 30 分钟：更新项目页 / 简历：这周新增了什么证据、什么数据。
+4. 30 分钟：做一轮 AI 模拟面试，重点讲这周的项目和取舍。
 
-#### 模拟面试建议
+#### 下周预习
 
-去"面试"页选 **项目深挖**，常见追问链："你的 Agent 平台怎么做可观测性 → 一次 Run 的 Trace 长什么样 → 跨服务和异步怎么接上 → 成本怎么算、怎么控制 → 告警怎么设、怎么防误报 → 用户说结果不对你怎么复现"。回答时先讲排查路径，再讲 M30 的具体做法，最后主动说局限，比如"采样策略还没做尾部采样，报错的 Run 目前靠全量保留兜底"。第 31 周学 Agent 评测，可以先想想：回放录下来的 Run 怎么变成评测数据集。
+下周主题是「FastAPI 入门」。先花 10 分钟看标题，写下 3 个你猜会讲的问题，带着问题上课。
+
+**面试这样答：**我能把「并发与 asyncio」讲成一条线：为什么需要、怎么做、失败了怎么办、在 140 万用户业务里怎么取舍。每个点都有一个项目或数据作为证据。
 
 ## 今天没有新代码
 
@@ -66,117 +57,149 @@
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-用 ThreadPoolExecutor 并发执行两个工具，工具里开的 span 在 Trace 里变成了新的根。原因和修法？
+```python
+4 个线程同时跑纯 Python 的 CPU 计算（没有 IO），
+在默认的 CPython 3.12 上大约比单线程快多少？
+```
 
-- A. OTel 不支持多线程
-- B. 线程池不会复制 contextvars，要用 contextvars.copy_context().run 把当前上下文带进去
-- C. 要换成 SimpleSpanProcessor
+- A. 约 4 倍
+- B. 基本没有加速，甚至更慢
+- C. 约 2 倍
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 204 天：asyncio 的 task 会复制 contextvars，线程池不会。
+**正确答案：B**。GIL 让同一时刻只有一个线程执行字节码，CPU 密集要用多进程。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-Langfuse 里按 user_id 筛选，只能看到 agent.run 根节点，看不到下面的 generation。最可能的原因？
+```python
+async def t(): print("task")
 
-- A. Langfuse 不支持子节点筛选
-- B. user_id 只设在根 span 上，没有用 propagate_attributes 传播到每个节点
-- C. generation 没有记 usage
+async def main():
+    asyncio.get_running_loop().call_soon(print, "soon")
+    asyncio.create_task(t())
+    print("sync")
+    await asyncio.sleep(0)
+
+asyncio.run(main())
+```
+
+- A. sync soon task
+- B. sync task soon
+- C. soon task sync
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 205 天：user / session 属性要打到每个 span 上。
+**正确答案：A**。同步代码先跑完；create_task 内部也是 call_soon 排队，FIFO，所以先注册的 soon 先执行。实际运行输出就是 sync、soon、task。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-一次调用输入 10000 token（其中 6000 命中缓存）、输出 500 token，单价输入 2.00、缓存 0.50、输出 8.00 美元 / 百万 token。费用？
+```python
+await asyncio.gather(ok_task(), bad_task())
+# bad_task 先抛异常，ok_task 会怎样？
+```
 
-- A. $0.02400
-- B. $0.01500
-- C. $0.01100
+- A. 被自动取消
+- B. 继续运行直到完成
+- C. 一起抛异常
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 206 天：(4000 × 2.00 + 6000 × 0.50 + 500 × 8.00) / 1e6 = (8000 + 3000 + 4000) / 1e6 = 0.015。
+**正确答案：B**。示例第 4 段实际输出：gather 抛出 "bad 挂了" 之后仍然打印了"完成 ok"。要联动取消用 TaskGroup。
 
 </details>
 
-### 4. 先作答
+### 4. 看代码，猜输出
 
-值班同学说"错误率告警一晚上响了 30 次，每次几分钟就恢复"。首先应该改什么？
+```python
+async def job():
+    try:
+        await asyncio.sleep(1)
+    finally:
+        print("cleanup")
 
-- A. 把阈值调到 50%
-- B. 给规则加 for 持续时间，并确认告的是用户能感知的症状
-- C. 关掉这条告警
+t = asyncio.create_task(job())
+t.cancel()          # 创建后立刻取消，中间没有 await
+try:
+    await t
+except asyncio.CancelledError:
+    print("cancelled")
+```
+
+- A. cleanup cancelled
+- B. cancelled
+- C. cleanup
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 207 天：for 防抖，症状优先；单纯调高阈值会漏掉真问题。
+**正确答案：B**。任务还没开始执行就被取消了，try 块根本没进去，finally 也不会执行，实际只输出 cancelled。如果 cancel 前先 await asyncio.sleep(0)，输出才是 cleanup、cancelled。
 
 </details>
 
-### 5. 先作答
+### 5. 看代码，猜输出
 
-改了系统提示后用录制的 Run 回放，报"第 1 步走偏"。这说明？
+```python
+r = await client.get("/x")   # 上游返回 500
+print(r.status_code, r.is_success)
+```
 
-- A. 回放坏了
-- B. 第 1 步的模型输入变了，从这里开始执行路径可能不同，需要人看一下新路径对不对
-- C. 新提示词一定更差
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。第 208 天：走偏不等于错，它告诉你哪些录制用例受到了改动的影响。
-
-</details>
-
-### 6. 先作答
-
-M30 验收"敏感字段脱敏"，最可靠的测试写法是？
-
-- A. 人工看几条 Trace
-- B. 用 InMemorySpanExporter 收集所有 span 属性，断言里面搜不到测试用的明文密钥和手机号
-- C. 检查 mask 函数有没有被调用
+- A. 抛出 HTTPStatusError
+- B. 500 False
+- C. 500 True
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 209 天：对最终导出的数据做断言，才能覆盖所有漏网路径（嵌套 dict、错误信息）。
+**正确答案：B**。httpx 默认不会因为状态码抛异常，和 fetch 一样，要调用 r.raise_for_status()。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 本周的一条主线怎么讲？</summary>
+<details><summary>1. GIL 是什么？影响了什么？</summary>
 
-指标和告警发现问题 → 按维度缩小范围 → 打开失败 Run 的 Trace 定位到步骤和输入 → 按 trace_id 查日志看细节 → 执行回放复现、分叉验证修复；成本从 generation 的 usage 算出并做预算熔断。
+CPython 的全局解释器锁，同一时刻只有一个线程执行字节码；CPU 密集用多线程没加速，IO 时会释放 GIL 所以 IO 密集仍有效。
 
 </details>
 
-<details><summary>2. 本周最容易错的 3 个点？</summary>
+<details><summary>2. 线程、进程、asyncio 怎么选？</summary>
 
-线程池或异步队列丢了 Trace 上下文；指标标签放高基数字段；回放时把有副作用的工具真的执行了。（写出你自己的版本）
+CPU 密集用多进程；IO 密集且依赖同步库用线程池；海量 IO 并发用 asyncio。
+
+</details>
+
+<details><summary>3. 为什么多进程代码要写 if __name__ == "__main__"？</summary>
+
+macOS / Windows 用 spawn 启动子进程会重新导入主模块，不加保护会重复创建进程。
+
+</details>
+
+<details><summary>4. Python 协程和 JS async 函数最大的区别？</summary>
+
+JS 调用即执行到第一个 await；Python 调用只返回协程对象，要 await 或 create_task 才会运行。
 
 </details>
 
 ## 动手任务
 
-在 `yoke-agent/docs/review/week30.md` 写周复盘：① 画出（或文字描述）M30 的一条 Trace 和"告警 → 指标 → Trace → 日志 → 回放"的排查路径；② 列出 YokeAgent 的指标清单（名字、类型、标签）和 3 条告警规则；③ 周测和模拟面试答错的题，每题写"错在哪 + 正确说法"；④ M30 还没做到的项（尾部采样、回放平台、成本看板页面）和计划；⑤ 下周目标（Agent 评测）。push 到 GitHub。
+1. 闭卷做 5 道题，错题写进 mistakes.md。
+2. 写 300 字周复盘：学会了什么、哪里卡住、下周怎么改。
+3. 更新项目页 M30 的证据；做一轮模拟面试。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位 AI Agent 平台研发岗的面试官，现在对我做"Agent 可观测性"方向的项目深挖模拟面试，时长 20 分钟。范围：OpenTelemetry 的 Trace / Span 与上下文传播、Langfuse 接入与脱敏、token 成本计算与预算熔断、日志指标告警设计、执行回放与走偏检测，以及我做的 M30（全链路 Trace + Run 和 Trace 双向跳转）。规则：先让我用 2 分钟介绍 M30，然后一次只问一个问题，根据我的回答连环追问 2～3 层；我答完不要立刻给标准答案，最后统一打分（满分 10 分），列出我答得最差的 3 个点和改进方向。
+你是资深技术面试官。今天复盘第 30 周「并发与 asyncio」，范围是：GIL、多线程与多进程；asyncio 事件循环：对照 JS Event Loop；async / await、Task 与 gather；超时、取消与 TaskGroup；Semaphore 并发上限与 httpx 异步请求。请一次只问一个问题，先问概念，再追项目里的落地和失败场景。我答完你再指出漏洞，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 4 张回忆卡能不看资料说清楚
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）
 - [ ] 能用自己的话向一个前端同事解释今天的内容

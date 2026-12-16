@@ -1,58 +1,58 @@
-# Langfuse 接入原理：Langfuse 本质是一个 OTLP 后端。按它的属性约定打 span，导出时它映射成 trace / generation / tool
-# 不联网：用一个"模拟 Langfuse 映射规则"的导出器代替 OTLPSpanExporter
-import contextvars
-import json
-import re
-
-from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
-from opentelemetry.trace import Status, StatusCode
-
-TRACE_ATTRS: contextvars.ContextVar[dict] = contextvars.ContextVar("trace_attrs", default={})
+"""asyncio 事件循环：对照 JS Event Loop 看执行顺序。"""
+import asyncio
+import time
 
 
-class PropagateAttrs(SpanProcessor):
-    # 对应 Langfuse SDK 的 propagate_attributes：user / session 要打到每个 span 上才能按用户筛选
-    def on_start(self, span, parent_context=None) -> None:
-        span.set_attributes(TRACE_ATTRS.get())
+async def greet(name: str) -> str:
+    print(f"   {name}: 函数体开始执行")
+    await asyncio.sleep(0)  # 主动让出控制权，对照 await Promise.resolve()
+    print(f"   {name}: await 之后继续")
+    return f"hi {name}"
 
 
-def mask(text: str) -> str:  # 对应 Langfuse(mask=...)：数据离开进程之前脱敏
-    return re.sub(r"1[3-9]\d{9}", "1**********", re.sub(r"sk-[\w-]{6,}", "sk-***", text))
+async def main() -> None:
+    loop = asyncio.get_running_loop()
+
+    # 1. 调用 async 函数只得到协程对象，函数体一行都没执行（JS 会同步执行到第一个 await）
+    print("1. 调用 greet() 不会执行")
+    coro = greet("A")
+    print("   拿到:", type(coro).__name__)
+    print("   await 之后才执行:", await coro)
+
+    # 2. create_task 把协程排进循环，当前协程让出时才轮到它
+    print("2. create_task")
+    task = asyncio.create_task(greet("B"))
+    print("   任务已创建，还没开始")
+    await asyncio.sleep(0)
+    print("   主协程让出一次后，B 跑到了第一个 await")
+    print("   结果:", await task)
+
+    # 3. call_soon / call_later 对照 queueMicrotask / setTimeout
+    print("3. 回调顺序")
+    loop.call_later(0.02, print, "   call_later 20ms")
+    loop.call_later(0.01, print, "   call_later 10ms")
+    loop.call_soon(print, "   call_soon（下一轮就跑）")
+    print("   同步代码先跑完")
+    await asyncio.sleep(0.05)
+
+    # 4. 并发等待：两个 sleep 是同时等的
+    print("4. 两个协程同时等待")
+
+    async def wait(name: str, sec: float) -> str:
+        await asyncio.sleep(sec)
+        print(f"   {name} 醒了")
+        return name
+
+    start = time.perf_counter()
+    print("   结果:", await asyncio.gather(wait("慢", 0.2), wait("快", 0.1)))
+    print("   总耗时接近 0.2 秒而不是 0.3 秒:", time.perf_counter() - start < 0.28)
+
+    # 5. 在协程里写 time.sleep 会卡住整个循环，别的协程全部停摆
+    print("5. 阻塞调用")
+    ticker = asyncio.create_task(wait("ticker", 0.01))
+    time.sleep(0.05)  # 错误示范：阻塞 50ms，ticker 到点了也跑不了
+    print("   time.sleep 结束时 ticker 完成了吗:", ticker.done())
+    await ticker
 
 
-class LangfuseLikeExporter(SpanExporter):
-    def __init__(self) -> None:
-        self.rows: list[str] = []
-
-    def export(self, spans) -> SpanExportResult:
-        for s in spans:
-            a = dict(s.attributes)
-            # 映射规则：显式 langfuse.observation.type 优先，其次有模型名就算 generation，否则 span
-            kind = a.get("langfuse.observation.type") or ("generation" if "gen_ai.request.model" in a else "span")
-            level = "ERROR" if s.status.status_code is StatusCode.ERROR else "DEFAULT"
-            usage = {k.split(".")[-1]: v for k, v in a.items() if k.startswith("gen_ai.usage.")}
-            io = mask(a.get("langfuse.observation.input", ""))
-            self.rows.append(f"{kind:<10} {s.name:<16} {level:<7} user={a.get('user.id')} "
-                             f"session={a.get('session.id')} usage={usage or '-'} input={io or '-'}")
-        return SpanExportResult.SUCCESS
-
-
-exporter = LangfuseLikeExporter()
-provider = TracerProvider()
-provider.add_span_processor(PropagateAttrs())
-provider.add_span_processor(SimpleSpanProcessor(exporter))
-tracer = provider.get_tracer("yoke.runtime")
-
-TRACE_ATTRS.set({"user.id": "u-polarbear", "session.id": "s-0712"})
-with tracer.start_as_current_span("agent.run", attributes={"langfuse.observation.type": "agent"}):
-    question = "我的手机号 13812345678，帮我查武汉 Agent 岗位"
-    with tracer.start_as_current_span("llm.plan") as span:
-        span.set_attributes({"gen_ai.request.model": "fake-4o", "gen_ai.usage.input_tokens": 812,
-                             "gen_ai.usage.output_tokens": 64,
-                             "langfuse.observation.input": json.dumps({"q": question}, ensure_ascii=False)})
-    with tracer.start_as_current_span("search_jobs", attributes={"langfuse.observation.type": "tool"}) as span:
-        span.set_attribute("langfuse.observation.input", '{"city": "武汉", "api_key": "sk-live-abc123"}')
-        span.set_status(Status(StatusCode.ERROR, "429 Too Many Requests"))
-
-print("\n".join(exporter.rows))   # 子 span 先结束，所以根 span 最后导出
+asyncio.run(main())  # 创建事件循环、跑完 main、关闭循环，对照 Node 进程自带的循环

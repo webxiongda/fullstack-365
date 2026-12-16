@@ -1,6 +1,7 @@
-挂载后 hook 链表: state -> ref -> effect
-setCount(count + 1) 调 3 次 -> 1
-setCount(c => c + 1) 调 3 次 -> 4
-定时器回调：闭包里 count=0，ref.current=4
-Bad 首次渲染 b = B
-Bad 第二次渲染 b = A （顺序错位，读到了第 1 个 Hook 的值）
+62^6 = 56800235584，62^7 = 3521614606208
+encode(0)=0，encode(61)=Z，encode(62)=10
+短码 a=1000000，b=1000001，c=1000000，a 和 c 相同：true
+decode(1000001) = 56800235585
+访问 /1000001 → 302 https://example.com/item/9527
+访问 /zzzzzzz → 404（布隆过滤器先挡掉不存在的码）
+共发号 2502 个，只访问数据库 3 次

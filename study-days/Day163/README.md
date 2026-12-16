@@ -1,20 +1,21 @@
-# Day 163 · Handoff 与路由
+# Day 163 · StateGraph：State、Node 与 Edge
 
-> 第 24 周 · Multi-Agent 模式 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-25（周二） ｜ 类型：课程日
+> 第 24 周 · LangGraph 可控工作流 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-06-01（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能区分路由、Handoff、子 Agent 当工具三种交接方式，会用 transfer_to_xxx 工具实现 Handoff，并处理上下文过滤、交接权限和来回踢皮球
+**今天学完你要能做到**：能用 StateGraph 定义 State、Node、Edge，理解"节点只返回要改的字段"的更新规则，会用 invoke / stream 运行，知道输入输出 Schema 和 compile 检查
 
-**为什么值得学**：客服、助手类产品几乎都是"前台分诊 + 专业 Agent 接手"；OpenAI Agents SDK、Swarm 的核心就是 Handoff，面试常问"多个 Agent 之间怎么交接、上下文怎么传"
+**为什么值得学**：StateGraph 是 LangGraph 一切功能的基础，状态怎么更新答不清，后面的 reducer、checkpoint 都会乱；YokeAgent 的 RunState 就是用它定义的
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 路由、Handoff、子 Agent 当工具有什么区别？
-2. Handoff 要管好哪三件事？
+1. LangGraph 节点怎么更新状态？
+2. stream_mode 的 values 和 updates 有什么区别？
+3. input_schema / output_schema 有什么用？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,42 +23,61 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Router 路由 | 开头分类一次，决定走哪个分支，之后不再改（第 159 天的 Routing 模式） |
-| Handoff 交接 | 当前 Agent 把**对话控制权**整个交给另一个 Agent，之后由对方直接回复用户 |
-| transfer_to_xxx | Handoff 的常见实现：把"交给某某"包装成一个工具，模型调用它就表示要交接 |
-| 输入过滤 input filter | 交接时决定把哪些历史带给下一个 Agent，比如去掉内部工具调用细节 |
-| 踢皮球 ping-pong | A 交给 B、B 又交回 A，来回转却没人解决 |
+| State Schema | 用 TypedDict（或 dataclass、Pydantic 模型）声明状态有哪些字段 |
+| 部分更新 | 节点返回一个 dict，只包含要改的字段，没返回的字段保持原值 |
+| START / END | 两个特殊节点：图的入口和出口 |
+| compile 编译 | 检查图的结构并生成可运行的对象，有 invoke、stream 等方法 |
+| input_schema / output_schema | 限制调用方能传入哪些字段、能看到哪些字段 |
+| stream_mode | 流式输出的粒度：values 完整状态、updates 增量、messages 模型 token 等 |
 
-**结论**：多个 Agent 之间交接有三种方式。**路由**是开头分一次；**Handoff** 是把控制权交出去，对方接着跟用户聊；**子 Agent 当工具**是"借用"一下，结果还回来，控制权不变。Handoff 用工具调用实现最自然，但要管好三件事：**带哪些上下文、谁能交给谁、最多交几次**。
+**结论**：写 LangGraph 就三步：定义 State，注册节点函数，用边把节点连起来，然后 `compile()`。关键规则只有一条：**节点读整份状态，返回要改的字段；框架负责把返回值合并回状态**。前端类比：Redux 的 reducer 返回新状态，而不是直接改 store；不同的是 LangGraph 的节点只返回变化的部分。
 
-**1. 三种方式对比**
+**1. 定义 State**
 
-|  | 路由 Router | Handoff 交接 | 子 Agent 当工具 |
-| --- | --- | --- | --- |
-| 谁做决定 | 代码规则或一次分类调用 | 当前 Agent 自己（调用 transfer 工具） | 主 Agent（调用工具） |
-| 控制权 | 一开始就定了 | 转移给新 Agent，由它回复用户 | 始终在主 Agent 手里 |
-| 能不能中途改 | 不能 | 能，可以继续往下交接 | 能，主 Agent 可以再调别的 |
-| 典型场景 | 工单分类、意图分发 | 客服：前台 → 退款专员 → 技术支持 | Supervisor 调研究员查资料 |
+- 推荐 `TypedDict`：轻量，节点里按 dict 读写。也可以用 `dataclass` 或 Pydantic `BaseModel`，Pydantic 会在**输入时**做运行时校验（传错类型会抛 ValidationError），代价是慢一点。
+- 字段要设计成"整个流程都需要共享的数据"，比如问题、意图、答案、步数。单个节点内部的临时变量不要放进来。
 
-**2. Handoff 就是一个工具调用**：第 10 周学过 Tool Calling，Handoff 只是把工具的含义换成"交给谁"。triage Agent 的工具列表里有 `transfer_to_billing`、`transfer_to_tech`，模型返回这个 tool_call，Runtime 就切换当前 Agent。OpenAI Agents SDK 里写法是 `Agent(name="triage", handoffs=[billing_agent])`，它自动生成名为 `transfer_to_billing` 的工具（以 openai-agents 0.27.0 为准，第 25 周细讲）。
+**2. 节点：读状态，返回更新**
 
-**3. 上下文带多少**
+```
+def classify(s: State) -> dict:
+    intent = "refund" if "退款" in s["question"] else "chat"
+    return {"intent": intent, "steps": s.get("steps", 0) + 1}   # 只返回要改的字段
+```
 
-- **全部带上**：最简单，但上一个 Agent 的内部推理、工具结果会干扰新 Agent，还浪费 token。
-- **过滤**：只带用户消息和交接说明（今天代码的 `handoff_filter`），OpenAI Agents SDK 提供了 `handoff_filters.remove_all_tools`。
-- **摘要**：交接时让当前 Agent 写一段"交接单"：用户是谁、要什么、已经做了什么。最省 token，也最像真人交班。
+- 没写 reducer 的字段（明天讲 reducer），返回值**直接覆盖**旧值。
+- **原地修改不生效**：`s["answer"] = "..."` 之后不 return，修改会丢失。今天代码的"原地修改"那一行，answer 仍然是"原值"。
+- 返回 State 里没有的键，以 1.3.2 为准会被直接忽略、不报错，所以拼错字段名很难发现。用类型检查器（第 29 周的 pyright）或单测来防。
+- 节点可以是 `async def`，配合 `ainvoke` / `astream` 使用，里面调用 httpx、MCP Client 都没问题。
 
-**4. 交接权限**：不是谁都能交给谁。把允许的交接画成一张有向图（triage 可以交给 billing 和 tech，billing 只能交回 triage），不在图里的交接直接拒绝。今天代码用每个 Agent 的 `tools` 列表表达这张图。这和第 18 周的工具权限是一回事：交接也是一种权限。
+**3. 边和编译**
 
-**5. 防止踢皮球**：今天代码故意让 tech 把"报错"推给 billing，billing 又推回 triage，第 3 次交接后达到 `MAX_HANDOFFS` 转人工，并打印完整的交接链 `triage -> tech -> billing -> triage`。除了次数上限，还可以检测"同一个 Agent 出现两次"就停。交接链要写进 Trace，事后能看出是哪个 Agent 的提示词写得不清楚。
+- `add_edge(START, "classify")` 指定入口，`add_edge("answer", END)` 指定出口。纯线性的流程可以用 `add_sequence` 一次连好。
+- `compile()` 会检查结构：边指向不存在的节点直接抛 `ValueError`（今天代码故意拼错了 clasify）。早报错比运行到一半报错好。
+- 编译结果是一个 Runnable：`invoke` 跑完返回最终状态，`stream` 逐步产出，还有 `ainvoke`、`astream`、`batch`。
 
-**6. 在 LangGraph 里**：每个 Agent 是一个节点（或子图），交接工具执行时返回 `Command(goto="billing", update=...)`；如果 Agent 是子图，要跳到父图的另一个节点，用 `Command(goto=..., graph=Command.PARENT)`。
+**4. stream_mode 选哪个**
 
-**前端类比**：路由像 **react-router 的路由表**，进来就决定渲染哪个页面；Handoff 像页面里点"转人工客服"，整个会话切到另一个组件接管；子 Agent 当工具像调用一个 hook 拿结果，页面还是原来的页面。
+| 模式 | 每次产出 | 用在哪 |
+| --- | --- | --- |
+| values | 每一步之后的完整状态 | 调试、看全貌 |
+| updates | {节点名: 该节点返回的更新} | 推给前端显示进度（YokeAgent 的 SSE 事件） |
+| messages | 节点里模型调用产生的 token | 打字机效果 |
+| custom | 节点里自己写出的任意数据 | 自定义进度事件 |
 
-**在 YokeAgent 里**：Agent 配置里有 `handoffs` 字段声明能交给谁；Runtime 在交接时执行输入过滤、记录交接链、检查次数上限；前端对话里显示"已为你转接到退款专员"。
+1.3.2 的 StreamMode 还有 checkpoints、tasks、debug、tools，可以传列表同时订阅多种。
 
-**面试这样答：**多 Agent 之间我分三种交接：路由是开头分类一次；Handoff 是把对话控制权交给另一个 Agent，由它继续回复用户；子 Agent 当工具是借用一下，结果返回给主 Agent。Handoff 我用 transfer_to_xxx 工具实现，交接时做三件事：过滤或摘要上下文，只带用户消息和交接单；按交接权限图检查能不能交；限制交接次数并检测循环，超过就转人工，交接链记进 Trace。
+**5. 输入输出 Schema**
+
+`StateGraph(State, input_schema=Input, output_schema=Output)`：内部状态有 4 个字段，调用方只需要传 question，只能拿到 answer。今天代码的"对外接口"一行只打印了 `{'answer': ...}`。这和后端接口区分请求模型、响应模型是一个道理（第 31 周的 AgentIn / AgentOut），内部字段不暴露给外部。
+
+**6. 常见坑**
+
+- 节点里原地改 list 再返回同一个对象，在并行或 checkpoint 场景下可能出现难排查的问题。保持第 27 周说的"不可变数据"习惯：返回新 list。
+- 忘了 `compile()` 就调用 invoke：StateGraph 本身只是"图纸"，没有 invoke 方法。
+- State 里放了不能序列化的对象（数据库连接、客户端实例）：下周加 checkpoint 时会失败。这类依赖放在节点外面，用闭包或 config 传入。
+
+**面试这样答：**StateGraph 由三部分组成：State 用 TypedDict 声明整张图共享的字段；节点是普通函数，读整份状态，只返回要修改的字段；边决定执行顺序，START 和 END 是入口出口。compile 时检查结构，生成可以 invoke 和 stream 的对象。没有 reducer 的字段按覆盖处理，原地修改状态不会生效。对外可以用 input_schema 和 output_schema 隐藏内部字段；给前端推进度我用 stream_mode="updates"，每次拿到某个节点的增量更新。
 
 ## 代码：一行一行敲
 
@@ -67,7 +87,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day163_handoff.py` | **你的练习文件**，从空行开始自己敲 |
+| `day135_stategraph.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -78,133 +98,147 @@ node study-days/day.js 163 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day163_handoff.py
+uv run --no-project --python 3.12 --with langgraph==1.3.2 python day135_stategraph.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 8 | `class Agent` |
-| 13 | `def respond()` |
-| 20 | `def transfer()` |
-| 34 | `def handoff_filter()` |
-| 39 | `def run()` |
+| 7 | `class State` |
+| 14 | `class Input` |
+| 18 | `class Output` |
+| 22 | `def classify()` |
+| 27 | `def answer()` |
+| 32 | `def build()` |
+| 52 | `def bad_node()` |
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
+### 分段参考（共 13 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# Handoff：当前 Agent 调用 transfer_to_xxx 工具，把"对话控制权 + 过滤后的历史"交给另一个 Agent
-from dataclasses import dataclass, field
+# StateGraph 三件套：State（共享状态）、Node（函数，返回要改的字段）、Edge（下一步去哪），以 langgraph==1.3.2 为准
+from typing import TypedDict
 ```
 
 #### 第 2 段 · 原文件第 4 行
 
 ```python
-MAX_HANDOFFS = 3
+from langgraph.graph import END, START, StateGraph
 ```
 
 #### 第 3 段 · 原文件第 7～11 行
 
 ```python
-@dataclass
-class Agent:
-    name: str
-    tools: list[str]
-    script: dict[str, dict] = field(default_factory=dict)   # 假模型：关键词 -> 固定的 tool_call / 回复
+class State(TypedDict):  # 整张图共享的一份状态，像一个全局 store
+    question: str
+    intent: str
+    answer: str
+    steps: int
 ```
 
-#### 第 4 段 · 原文件第 13～17 行
+#### 第 4 段 · 原文件第 14～15 行
 
 ```python
-    def respond(self, user_msg: str) -> dict:
-        for kw, out in self.script.items():
-            if kw in user_msg:
-                return out
-        return {"content": f"[{self.name}] 这个问题我处理不了"}
+class Input(TypedDict):  # 调用方只需要传 question
+    question: str
 ```
 
-#### 第 5 段 · 原文件第 20～21 行
+#### 第 5 段 · 原文件第 18～19 行
 
 ```python
-def transfer(to: str) -> dict:
-    return {"tool_call": {"name": f"transfer_to_{to}", "arguments": {"reason": f"需要 {to} 处理"}}}
+class Output(TypedDict):  # 调用方只看到 answer
+    answer: str
 ```
 
-#### 第 6 段 · 原文件第 24～31 行
+#### 第 6 段 · 原文件第 22～24 行
 
 ```python
-AGENTS = {
-    "triage": Agent("triage", ["transfer_to_billing", "transfer_to_tech"],
-                    {"退款": transfer("billing"), "报错": transfer("tech")}),
-    "billing": Agent("billing", ["refund", "transfer_to_triage"],
-                     {"退款": {"content": "[billing] 订单 1024 已退款 99 元"}, "报错": transfer("triage")}),
-    "tech": Agent("tech", ["search_logs", "transfer_to_billing"],
-                  {"报错": transfer("billing")}),   # 故意写错：tech 把报错又推给 billing
-}
+def classify(s: State) -> dict:
+    intent = "refund" if "退款" in s["question"] else "chat"
+    return {"intent": intent, "steps": s.get("steps", 0) + 1}  # 只返回要改的字段，其余保持不变
 ```
 
-#### 第 7 段 · 原文件第 34～36 行
+#### 第 7 段 · 原文件第 27～29 行
 
 ```python
-def handoff_filter(history: list[dict]) -> list[dict]:
-    # 交接时只带用户消息和交接说明，丢掉上一个 Agent 的内部工具细节，省 token 也防串味
-    return [m for m in history if m["role"] in ("user", "handoff")]
+def answer(s: State) -> dict:
+    text = "退款 7 天内原路返回" if s["intent"] == "refund" else "你好，我是 YokeAgent"
+    return {"answer": text, "steps": s["steps"] + 1}
 ```
 
-#### 第 8 段 · 原文件第 39～54 行
+#### 第 8 段 · 原文件第 32～39 行
 
 ```python
-def run(user_msg: str) -> None:
-    current, history, hops = "triage", [{"role": "user", "content": user_msg}], []
-    while True:
-        out = AGENTS[current].respond(user_msg)
-        call = out.get("tool_call")
-        if not call:
-            print(f"  {' -> '.join(['triage', *hops])} | {out['content']}")
-            return
-        target = call["name"].removeprefix("transfer_to_")
-        if f"transfer_to_{target}" not in AGENTS[current].tools:
-            print(f"  拒绝：{current} 没有交接给 {target} 的权限")
-            return
-        if len(hops) >= MAX_HANDOFFS:
-            print(f"  交接 {len(hops)} 次仍未解决，转人工：{' -> '.join(['triage', *hops])}")
-            return
-        history.append({"role": "tool", "content": f"{current} 内部推理和工具结果"})
+def build(with_schema: bool = False) -> StateGraph:
+    g = StateGraph(State, input_schema=Input, output_schema=Output) if with_schema else StateGraph(State)
+    g.add_node("classify", classify)  # 节点 = 名字 + 普通函数
+    g.add_node("answer", answer)
+    g.add_edge(START, "classify")  # 边 = 固定的下一步
+    g.add_edge("classify", "answer")
+    g.add_edge("answer", END)
+    return g
 ```
 
-#### 第 9 段 · 原文件第 55～58 行
+#### 第 9 段 · 原文件第 42～44 行
 
 ```python
-        history.append({"role": "handoff", "content": f"{current} -> {target}：{call['arguments']['reason']}"})
-        hops.append(target)
-        current = target
-        print(f"  {target} 收到 {len(handoff_filter(history))} 条上下文（原始 {len(history)} 条）")
+app = build().compile()  # compile 时检查结构：节点是否存在、有没有走不到的点
+print("完整状态:", app.invoke({"question": "我要退款"}))
+print("对外接口:", build(with_schema=True).compile().invoke({"question": "在吗"}))
 ```
 
-#### 第 10 段 · 原文件第 61～63 行
+#### 第 10 段 · 原文件第 46～48 行
 
 ```python
-for q in ["我要退款，订单 1024", "页面报错 500", "你们公司在哪"]:
-    print(f"用户：{q}")
-    run(q)
+print("逐步更新:")
+for chunk in app.stream({"question": "我要退款"}, stream_mode="updates"):
+    print("  ", chunk)
+```
+
+#### 第 11 段 · 原文件第 51～54 行
+
+```python
+# 坑 1：原地修改 state 不会生效，只有 return 的字段才会写回
+def bad_node(s: State) -> dict:
+    s["answer"] = "我是原地改的"
+    return {"steps": 1}
+```
+
+#### 第 12 段 · 原文件第 57～61 行
+
+```python
+g = StateGraph(State)
+g.add_node("bad", bad_node)
+g.add_edge(START, "bad")
+g.add_edge("bad", END)
+print("原地修改:", g.compile().invoke({"question": "q", "answer": "原值"}))
+```
+
+#### 第 13 段 · 原文件第 63～70 行
+
+```python
+# 坑 2：边指向不存在的节点，compile 时就报错
+g = StateGraph(State)
+g.add_node("classify", classify)
+g.add_edge(START, "clasify")  # 拼错
+try:
+    g.compile()
+except ValueError as e:
+    print("compile 报错:", e)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-用户：我要退款，订单 1024
-  billing 收到 2 条上下文（原始 3 条）
-  triage -> billing | [billing] 订单 1024 已退款 99 元
-用户：页面报错 500
-  tech 收到 2 条上下文（原始 3 条）
-  billing 收到 3 条上下文（原始 5 条）
-  triage 收到 4 条上下文（原始 7 条）
-  交接 3 次仍未解决，转人工：triage -> tech -> billing -> triage
-用户：你们公司在哪
-  triage | [triage] 这个问题我处理不了
+完整状态: {'question': '我要退款', 'intent': 'refund', 'answer': '退款 7 天内原路返回', 'steps': 2}
+对外接口: {'answer': '你好，我是 YokeAgent'}
+逐步更新:
+   {'classify': {'intent': 'refund', 'steps': 1}}
+   {'answer': {'answer': '退款 7 天内原路返回', 'steps': 2}}
+原地修改: {'question': 'q', 'answer': '原值', 'steps': 1}
+compile 报错: Found edge ending at unknown node `clasify`
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -212,92 +246,122 @@ for q in ["我要退款，订单 1024", "页面报错 500", "你们公司在哪"
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码，用户问"页面报错 500"
-# 最后一行输出是？
+# 今天的代码
+for chunk in app.stream({"question": "我要退款"}, stream_mode="updates"):
+    print(chunk)
+# 第一行输出是？
 ```
 
-- A. tech 给出排查结果
-- B. 交接 3 次仍未解决，转人工：triage -&gt; tech -&gt; billing -&gt; triage
-- C. 拒绝：tech 没有交接给 billing 的权限
+- A. {'classify': {'intent': 'refund', 'steps': 1}}
+- B. {'question': '我要退款', 'intent': 'refund', 'steps': 1}
+- C. {'intent': 'refund'}
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。tech 的工具里有 transfer_to_billing，交接被允许；billing 又交回 triage，triage 再想交给 tech 时已经交接 3 次，转人工。
+**正确答案：A**。updates 模式按 {节点名: 返回的更新} 产出，只含节点返回的字段。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-# "我要退款"这次，billing 收到几条上下文？
-#   billing 收到 ? 条上下文（原始 3 条）
+def bad_node(s):
+    s["answer"] = "我是原地改的"
+    return {"steps": 1}
+# 初始 answer 是 "原值"，结束后 answer 是？
 ```
 
-- A. 1
-- B. 2
-- C. 3
+- A. 我是原地改的
+- B. 原值
+- C. KeyError
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。历史里有用户消息、triage 的内部工具结果、交接说明 3 条，过滤掉 tool 后剩 2 条。
+**正确答案：B**。只有 return 的字段会写回状态，原地修改被丢弃，输出是 {..., "answer": "原值", "steps": 1}。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-Handoff 和"子 Agent 当工具"最大的区别？
+```python
+# StateGraph(State, input_schema=Input, output_schema=Output)
+# Output 只有 answer 字段，invoke 返回？
+```
 
-- A. Handoff 不用工具调用
-- B. Handoff 转移对话控制权，由新 Agent 直接回复用户；当工具时结果返回给主 Agent，控制权不变
-- C. 没有区别
+- A. 完整的 4 个字段
+- B. {'answer': '你好，我是 YokeAgent'}
+- C. None
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。这是两者的本质区别，决定了谁来跟用户说最后一句话。
+**正确答案：B**。output_schema 决定调用方能看到的字段，内部的 intent、steps 被隐藏。
 
 </details>
 
-### 4. 先作答
+### 4. 看代码，猜输出
 
-OpenAI Agents SDK 0.27.0 里 Agent(name="triage", handoffs=[billing]) 会给 triage 生成什么工具名？
+```python
+g.add_edge(START, "clasify")   # 拼错了
+g.compile()
+```
 
-- A. handoff_billing
-- B. transfer_to_billing
-- C. billing
+- A. 正常编译，运行时才报错
+- B. compile 时抛 ValueError: Found edge ending at unknown node
+- C. 自动纠正成 classify
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。实际运行 handoff(billing).tool_name 得到 transfer_to_billing。
+**正确答案：B**。compile 会检查边两端的节点是否存在，问题在启动时就暴露。
+
+</details>
+
+### 5. 先作答
+
+节点返回了 {"anwser": "..."}（字段名拼错），在 langgraph 1.3.2 里会怎样？
+
+- A. 抛 InvalidUpdateError
+- B. 被忽略，不报错，answer 没有更新
+- C. 自动新增一个 anwser 字段
+
+<details><summary>答案与解析</summary>
+
+**正确答案：B**。State 里不存在的键会被忽略，所以这类错误要靠类型检查和测试发现。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 路由、Handoff、子 Agent 当工具有什么区别？</summary>
+<details><summary>1. LangGraph 节点怎么更新状态？</summary>
 
-路由开头分一次不再改；Handoff 把对话控制权交给新 Agent；当工具是借用，结果返回主 Agent，控制权不变。
+读整份状态，返回只包含要改字段的 dict；没有 reducer 的字段直接覆盖，原地修改不会生效。
 
 </details>
 
-<details><summary>2. Handoff 要管好哪三件事？</summary>
+<details><summary>2. stream_mode 的 values 和 updates 有什么区别？</summary>
 
-上下文带多少（过滤或交接单摘要）、交接权限（谁能交给谁）、交接次数和循环检测（超限转人工，交接链进 Trace）。
+values 每步给完整状态，适合调试；updates 只给 {节点名: 增量}，适合推给前端显示进度。
+
+</details>
+
+<details><summary>3. input_schema / output_schema 有什么用？</summary>
+
+限制调用方能传入和看到的字段，内部状态不暴露，类似接口的请求模型和响应模型。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 加一个"同一个 Agent 在交接链里出现第二次就停"的检测，对比它和 `MAX_HANDOFFS` 哪个先触发；② 把 `handoff_filter` 换成"交接单"：交接时生成一条 `{"role": "handoff", "content": "用户要 X，已做 Y"}`，新 Agent 只收到用户消息 + 交接单；③ 修好 tech 的脚本，让"页面报错 500"由 tech 直接回复。交付：代码 + 运行输出。
+用 StateGraph 写一个"问答前置检查"图：State 有 `question`、`lang`、`blocked`、`answer` 四个字段；节点 ① `detect_lang`：含中文就是 zh 否则 en；② `safety`：含"密码"就 blocked=True；③ `reply`：按 lang 和 blocked 生成回答。要求：用 input_schema 只接收 question、output_schema 只返回 answer；用 `stream_mode="updates"` 打印每一步；故意写一个原地修改的节点，验证它不生效。交付：代码 + 输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天用纯 Python 模拟了多 Agent 的 Handoff（transfer_to_xxx 工具、上下文过滤、交接次数上限），代码如下（粘贴）。请你扮演做智能客服平台的面试官，给我一个"用户先问退款、中途又问发票、最后投诉"的场景，让我设计 Agent 划分和交接规则，并追问上下文怎么传、怎么防止踢皮球。一次一个问题，不要直接给出设计方案。
+我刚学了 LangGraph 的 StateGraph（State、节点返回部分更新、边、compile、stream_mode、输入输出 Schema）。请你出 5 道"看代码说输出"的题，每题给一小段 StateGraph 代码，重点考：没返回的字段保持原值、原地修改不生效、拼错字段名被忽略、output_schema 过滤字段、updates 和 values 的区别。一次给一道，我答完你再告诉我对错和原因，不要一次给出所有答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 163 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

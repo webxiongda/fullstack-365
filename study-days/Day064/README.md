@@ -1,81 +1,59 @@
-# Day 064 · JSON Schema 与 Structured Output
+# Day 064 · 线程生命周期与 synchronized
 
-> 第 10 周 · 结构化输出与工具调用 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-02-15（周一） ｜ 类型：课程日
+> 第 10 周 · 并发基础与线程池 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-22（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能写出给模型用的 JSON Schema，说清 JSON Mode 和 Structured Output 的区别，并在服务端用 jsonschema 校验模型输出
+**今天学完你要能做到**：会用 4 种方式启动线程，能说清线程的 6 种状态和它们之间怎么转换
 
-**为什么值得学**：Agent 的每一步决策、工具参数、抽取结果都要变成程序能用的 JSON；"怎么让模型稳定输出 JSON"是 AI 应用面试的高频题，也是 YokeAgent 工具系统的基础
+**为什么值得学**：并发是大厂 Java 面试的必考大块，线程状态和 sleep / wait 区别是第一道题；后面的线程池、锁全建立在这之上
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. JSON Mode 和 Structured Output 的区别？
-2. strict 模式对 Schema 有什么要求？
-3. 有了 Structured Output 为什么还要服务端校验？
+1. 线程有哪 6 种状态？
+2. sleep 和 wait 的区别？
+3. 怎么正确停止一个线程？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-| 名词 | 一句话人话解释 |
-| --- | --- |
-| JSON Schema | 描述"一个 JSON 应该长什么样"的标准，本身也是 JSON，类似 TS 的类型声明但能在运行时校验 |
-| JSON Mode | 只保证模型输出是**合法 JSON**，不保证字段对 |
-| Structured Output | 把 Schema 交给模型服务，**保证输出符合这个 Schema** |
-| strict 模式 | Structured Output 的严格开关，对 Schema 写法有额外要求 |
-| 约束解码 | 生成每个 token 时屏蔽会违反 Schema 的候选，从源头保证格式 |
-| additionalProperties | 是否允许 Schema 里没写的字段，设成 false 就是"不许多字段" |
+**结论**：Java 里真正启动线程的只有一种办法：`Thread.start()`。Runnable、Callable、线程池都只是"给线程准备任务"的不同写法。
 
-**结论**：让模型输出 JSON 有三档可靠性：**prompt 里要求**（经常出错）< **JSON Mode**（保证能解析，不保证字段）< **Structured Output + strict**（保证符合 Schema）。但无论哪一档，**服务端都要再校验一次**，因为业务规则（如标题长度、数值范围）不一定被厂商完整支持，换个不支持的模型也会退化。
+**和 JS 的根本区别**：JS 主线程只有一个，靠事件循环轮流执行回调，同一时刻只有一段 JS 在跑；Web Worker 之间默认不共享内存，靠 postMessage 传消息。Java 的多个线程**共享同一个堆**，可以同时读写同一个对象，并发问题就是从这里来的。
 
-**1. JSON Schema 常用关键字**
-
-| 关键字 | 作用 | TS 对照 |
+| 写法 | 特点 | 什么时候用 |
 | --- | --- | --- |
-| type | string / number / integer / boolean / array / object / null | 基础类型 |
-| properties + required | 有哪些字段、哪些必填 | `{ a: string; b?: number }` |
-| enum | 只能取这几个值 | `'low' \| 'high'` |
-| items / minItems | 数组元素类型和最少个数 | `string[]` |
-| maxLength / minimum / maximum | 字符串长度、数值范围 | 无，要靠 zod |
-| additionalProperties: false | 不允许多余字段 | 精确对象类型 |
-| $defs + $ref / anyOf | 复用子结构 / 多选一 | 类型别名 / 联合类型 |
+| 继承 Thread | 占用了唯一的继承名额，任务和线程绑死 | 基本不用 |
+| 实现 Runnable | 任务和线程分离，没有返回值 | 简单后台任务 |
+| Callable + FutureTask | 有返回值，能抛受检异常，`get()` 阻塞等结果 | 要拿结果的任务 |
+| 线程池 ExecutorService | 复用线程，控制并发数 | **生产环境的标准做法**（第 10 周细讲） |
+| 虚拟线程（Java 21） | JVM 调度的轻量线程，可以开几十万个 | 大量 IO 等待的任务 |
 
-**2. 两种接口写法（以 openai 3.66.0 为准）**
+**start 和 run 的区别**：`start()` 让 JVM 新建一个操作系统线程，再在新线程里调 `run()`；直接调 `run()` 只是普通方法调用，还在当前线程执行（代码里打印的是 main）。同一个 Thread 对象 start 两次会抛 `IllegalThreadStateException`。
 
-```
-# JSON Mode：只保证是 JSON，prompt 里必须提到 "JSON"
-client.chat.completions.create(model=..., messages=...,
-    response_format={"type": "json_object"})
+**6 种状态**（`Thread.State` 枚举）：
 
-# Structured Output：把 Schema 交给模型服务
-client.chat.completions.create(model=..., messages=...,
-    response_format={"type": "json_schema",
-                     "json_schema": {"name": "task_plan", "schema": PLAN_SCHEMA, "strict": True}})
-```
+| 状态 | 什么时候进入 |
+| --- | --- |
+| NEW | new 出来还没 start |
+| RUNNABLE | start 之后。包含操作系统层面的"就绪"和"运行中"，**阻塞在 Socket IO 上也显示 RUNNABLE** |
+| BLOCKED | 等 synchronized 的锁 |
+| WAITING | 无限期等待：`wait()`、`join()`、`LockSupport.park()` |
+| TIMED_WAITING | 有超时的等待：`sleep(n)`、`wait(n)`、`join(n)` |
+| TERMINATED | run 执行完或抛出异常 |
 
-- **strict 的两条硬规则**（今天代码的 `strict_problems` 检查的就是这两条）：每个 object 都要写 `additionalProperties: false`；**所有字段都必须出现在 required 里**。"可选字段"要写成 `"type": ["string", "null"]`，让模型显式输出 null。
-- strict 只支持 JSON Schema 的一个子集，部分校验关键字（如长度、数值范围、正则）在不同厂商、不同版本里支持程度不同，以厂商文档为准，**不支持的规则放到服务端校验**。
-- 模型可能拒答（安全原因），OpenAI 会在消息的 `refusal` 字段里说明，这时 content 为空，代码要处理。
-- 很多国内厂商目前只支持 JSON Mode 或工具调用，YokeAgent 网关要做降级：支持 strict 就用，不支持就 JSON Mode + 服务端校验 + 失败重试（第 67 天）。
+- **sleep 和 wait**：sleep 是 Thread 的静态方法，**不释放锁**，到时间自己醒；wait 是 Object 的方法，必须在 synchronized 里调用，**会释放锁**，要等 notify 或超时，醒来后还要重新抢锁。
+- **BLOCKED 和 WAITING**：BLOCKED 是"想进门但门锁着"；WAITING 是"进过门了，主动出来等通知"。用 ReentrantLock 等锁时显示的是 WAITING，不是 BLOCKED，因为它底层用的是 park。
+- **中断**：`interrupt()` 只是设置一个标志，礼貌地请求停止。线程在 sleep / wait / join 时会立刻抛 `InterruptedException` 并清除标志。catch 住之后要么退出，要么调用 `Thread.currentThread().interrupt()` 恢复标志，**不要空 catch**。
+- **不要用 stop()**：它会强行释放所有锁，对象可能停在一半的状态，已经被废弃。
 
-**3. 约束解码是怎么"保证"的**
+**jstack 是什么**：JDK 自带的命令，`jstack ` 打印这个 Java 进程里所有线程的调用栈和状态（叫“线程快照”），线上卡住、CPU 飙高时先用它看线程在干什么。注意它显示的是 Java 层面的状态，所以等 socket 数据的线程也显示 RUNNABLE。第 145 天会细讲排查流程。
 
-模型每一步都输出下一个 token 的概率分布（第 58 天）。约束解码在采样前，根据 Schema 和已经生成的内容，把会导致格式非法的 token 概率置为 0。比如已经生成了 `{"priority": "`，下一个 token 只允许是 low / medium / high 的开头。所以它保证的是**格式**，不保证**内容对**：priority 一定是三选一，但选得对不对仍然是模型的判断。
-
-**4. 服务端校验（今天的代码）**
-
-- `Draft202012Validator.check_schema` 先检查 Schema 本身有没有写错，写在启动时。
-- `iter_errors` 一次拿到**所有**错误，而不是遇到第一个就停；每个错误的 `path` 指出字段位置，`validator` 指出违反的规则（required、enum、additionalProperties、maxLength…）。
-- 校验结果可以原样回传给模型让它修正，这就是第 67 天"校验失败重试"的输入。
-- 前端类比：和用 ajv 校验接口返回、用 zod 校验表单是一回事，下周起我们主要用 Pydantic 生成 Schema，不手写。
-
-**在 YokeAgent 里**：Agent 的"规划结果""运行总结""工具参数"都有 Schema；Schema 同时用于三件事：告诉模型格式、服务端校验、生成前端展示表单。
-
-**面试这样答：**让模型稳定输出 JSON 我分三档：prompt 约束最不可靠；JSON Mode 只保证能解析；Structured Output 把 JSON Schema 交给模型服务，用约束解码保证输出符合 Schema，strict 模式要求每个对象关闭额外字段、所有字段都必填，可选字段用 null 联合类型表达。它保证格式但不保证内容正确，而且部分关键字各厂商支持不一，所以服务端一定用 jsonschema 或 Pydantic 再校验一次，把错误路径和规则回传给模型重试；不支持 strict 的厂商在网关层降级成 JSON Mode 加校验。
+**面试这样答：**创建线程本质只有 Thread.start 一种，Runnable、Callable 是定义任务的方式，Callable 能拿返回值；生产中用线程池，Java 21 的 IO 密集场景可以用虚拟线程。线程有 6 种状态：NEW、RUNNABLE、BLOCKED、WAITING、TIMED_WAITING、TERMINATED。等 synchronized 锁是 BLOCKED，wait、join、park 是 WAITING，带超时的是 TIMED_WAITING。sleep 不释放锁，wait 释放锁而且必须在 synchronized 里调用。停止线程用 interrupt 配合检查标志，不用 stop。
 
 ## 代码：一行一行敲
 
@@ -84,8 +62,8 @@ client.chat.completions.create(model=..., messages=...,
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day64_json_schema.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `ThreadLifecycle.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -96,116 +74,113 @@ node study-days/day.js 64 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with jsonschema==4.26.0 python day64_json_schema.py
+java ThreadLifecycle.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 20 | `def strict_problems()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# JSON Schema 校验模型输出 + 检查 Schema 是否满足 OpenAI Structured Output 的 strict 要求
-import json
+```java
+import java.util.concurrent.*;
 ```
 
-#### 第 2 段 · 原文件第 4 行
+#### 第 2 段 · 原文件第 3～8 行
 
-```python
-from jsonschema import Draft202012Validator
+```java
+public class ThreadLifecycle {
+    // 自旋等待：直到线程真的进入目标状态再打印，保证输出确定
+    static void waitState(Thread t, Thread.State s) {
+        while (t.getState() != s) Thread.onSpinWait();
+        System.out.println(t.getName() + " 现在是 " + s);
+    }
 ```
 
-#### 第 3 段 · 原文件第 6～17 行
+#### 第 3 段 · 原文件第 10～17 行
 
-```python
-# 让模型把需求拆成任务计划时要求的输出格式
-PLAN_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "title": {"type": "string", "maxLength": 20},
-        "priority": {"type": "string", "enum": ["low", "medium", "high"]},
-        "steps": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-        "owner": {"type": ["string", "null"]},  # strict 模式下"可选"要写成"可以为 null"
-    },
-    "required": ["title", "priority", "steps", "owner"],
-    "additionalProperties": False,
+```java
+    public static void main(String[] args) throws Exception {
+        // 方式 1：Runnable（最常用，任务和线程分离）
+        int[] box = new int[1];
+        Thread t1 = new Thread(() -> box[0] = 1 + 2, "runnable-线程");
+        System.out.println(t1.getName() + " 刚 new 出来是 " + t1.getState());
+        t1.start();
+        t1.join();                                            // 等它跑完再读结果
+        System.out.println("t1 结果 = " + box[0] + "，状态 " + t1.getState());
+```
+
+#### 第 4 段 · 原文件第 19～22 行
+
+```java
+        // 方式 2：Callable + FutureTask，能拿返回值、能抛异常
+        FutureTask<Integer> task = new FutureTask<>(() -> 10 * 10);
+        new Thread(task, "callable-线程").start();
+        System.out.println("Callable 返回 = " + task.get()); // get 会阻塞到结果出来
+```
+
+#### 第 5 段 · 原文件第 24～27 行
+
+```java
+        // 方式 3：Java 21 虚拟线程，写法和普通线程一样
+        Thread vt = Thread.ofVirtual().name("虚拟线程").start(() -> box[0] = 42);
+        vt.join();
+        System.out.println(vt.getName() + " 是虚拟线程 " + vt.isVirtual() + "，结果 = " + box[0]);
+```
+
+#### 第 6 段 · 原文件第 29～31 行
+
+```java
+        // run() 和 start() 的区别：run 只是普通方法调用，在当前线程执行
+        Thread t2 = new Thread(() -> System.out.println("run() 里当前线程是 " + Thread.currentThread().getName()), "t2");
+        t2.run();
+```
+
+#### 第 7 段 · 原文件第 33～41 行
+
+```java
+        // 演示 BLOCKED / WAITING / TIMED_WAITING 三种等待状态
+        Object lock = new Object();
+        Thread blocked = new Thread(() -> { synchronized (lock) { } }, "抢锁线程");
+        Thread waiting = new Thread(() -> {
+            synchronized (lock) { try { lock.wait(); } catch (InterruptedException ignored) { } }
+        }, "wait线程");
+        Thread sleeping = new Thread(() -> {
+            try { Thread.sleep(60_000); } catch (InterruptedException e) { System.out.println("sleep线程 被中断，提前醒来"); }
+        }, "sleep线程");
+```
+
+#### 第 8 段 · 原文件第 43～56 行
+
+```java
+        waiting.start();
+        waitState(waiting, Thread.State.WAITING);             // wait() 会释放锁
+        synchronized (lock) {
+            blocked.start();
+            waitState(blocked, Thread.State.BLOCKED);         // main 拿着锁，它只能排队
+            lock.notifyAll();                                 // 唤醒 wait线程，它要等 main 释放锁
+        }
+        sleeping.start();
+        waitState(sleeping, Thread.State.TIMED_WAITING);
+        sleeping.interrupt();                                 // 中断是"礼貌地请求停止"
+        for (Thread t : new Thread[]{blocked, waiting, sleeping}) t.join();
+        System.out.println("全部结束：" + blocked.getState() + " " + waiting.getState() + " " + sleeping.getState());
+    }
 }
-```
-
-#### 第 4 段 · 原文件第 20～33 行
-
-```python
-def strict_problems(schema: dict, path: str = "$") -> list[str]:
-    # strict 模式的两条硬规则：每个 object 都要关掉额外字段、所有字段都必须出现在 required 里
-    probs = []
-    if schema.get("type") == "object":
-        if schema.get("additionalProperties") is not False:
-            probs.append(f"{path} 没写 additionalProperties: false")
-        missing = sorted(set(schema.get("properties", {})) - set(schema.get("required", [])))
-        if missing:
-            probs.append(f"{path} 有字段不在 required 里: {missing}")
-        for k, sub in schema.get("properties", {}).items():
-            probs += strict_problems(sub, f"{path}.{k}")
-    if schema.get("type") == "array":
-        probs += strict_problems(schema["items"], f"{path}[]")
-    return probs
-```
-
-#### 第 5 段 · 原文件第 36～39 行
-
-```python
-Draft202012Validator.check_schema(PLAN_SCHEMA)  # Schema 本身写错会直接抛异常
-print("PLAN_SCHEMA strict 检查:", strict_problems(PLAN_SCHEMA) or "通过")
-loose = {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "integer"}}, "required": ["a"]}
-print("loose strict 检查:", strict_problems(loose))
-```
-
-#### 第 6 段 · 原文件第 41～56 行
-
-```python
-validator = Draft202012Validator(PLAN_SCHEMA)
-replies = {
-    "合格": '{"title": "接入 Redis", "priority": "high", "steps": ["加依赖", "写缓存"], "owner": null}',
-    "多字段+枚举错": '{"title": "接入 Redis", "priority": "urgent", "steps": ["加依赖"], "owner": null, "eta": 3}',
-    "缺字段+空数组+超长": '{"title": "一个超级超级超级超级超级超级超级超级长的标题", "priority": "low", "steps": []}',
-    "不是 JSON": '好的，计划如下：1. 加依赖',
-}
-for name, text in replies.items():
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        print(f"[{name}] JSON 解析失败: 第 {e.colno} 列")
-        continue
-    errors = sorted(validator.iter_errors(data), key=lambda e: (list(e.path), e.validator))
-    if not errors:
-        print(f"[{name}] 通过 -> steps={data['steps']}")
-```
-
-#### 第 7 段 · 原文件第 57～59 行
-
-```python
-    for e in errors:  # path 指出哪个字段，validator 指出违反了哪条规则
-        loc = "$" + "".join(f".{p}" for p in e.path)
-        print(f"[{name}] 位置 {loc} 规则 {e.validator}: {e.message}")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-PLAN_SCHEMA strict 检查: 通过
-loose strict 检查: ['$ 没写 additionalProperties: false', "$ 有字段不在 required 里: ['b']"]
-[合格] 通过 -> steps=['加依赖', '写缓存']
-[多字段+枚举错] 位置 $ 规则 additionalProperties: Additional properties are not allowed ('eta' was unexpected)
-[多字段+枚举错] 位置 $.priority 规则 enum: 'urgent' is not one of ['low', 'medium', 'high']
-[缺字段+空数组+超长] 位置 $ 规则 required: 'owner' is a required property
-[缺字段+空数组+超长] 位置 $.steps 规则 minItems: [] should be non-empty
-[缺字段+空数组+超长] 位置 $.title 规则 maxLength: '一个超级超级超级超级超级超级超级超级长的标题' is too long
-[不是 JSON] JSON 解析失败: 第 1 列
+runnable-线程 刚 new 出来是 NEW
+t1 结果 = 3，状态 TERMINATED
+Callable 返回 = 100
+虚拟线程 是虚拟线程 true，结果 = 42
+run() 里当前线程是 main
+wait线程 现在是 WAITING
+抢锁线程 现在是 BLOCKED
+sleep线程 现在是 TIMED_WAITING
+sleep线程 被中断，提前醒来
+全部结束：TERMINATED TERMINATED TERMINATED
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -213,93 +188,94 @@ loose strict 检查: ['$ 没写 additionalProperties: false', "$ 有字段不在
 ### 1. 看代码，猜输出
 
 ```python
-loose = {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "integer"}}, "required": ["a"]}
-print(strict_problems(loose))
+Thread t = new Thread(() -> System.out.println(Thread.currentThread().getName()), "worker");
+t.run();
 ```
 
-- A. []
-- B. 只报缺 additionalProperties
-- C. 报两条：缺 additionalProperties: false，b 不在 required 里
+- A. worker
+- B. main
+- C. Thread-0
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。strict 模式要求关闭额外字段，并且所有字段都必须在 required 里。
+**正确答案：B**。run() 只是普通方法调用，在当前线程（main）执行。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-# 回复里 priority 是 "urgent"，还多了 "eta": 3
-for e in validator.iter_errors(data): print(e.validator)
+Thread t = new Thread(() -> {});
+t.start();
+t.start();
 ```
 
-- A. 只打印 enum
-- B. 打印 additionalProperties 和 enum 两条
-- C. 抛出 ValidationError
+- A. 正常运行两次
+- B. 抛 IllegalThreadStateException
+- C. 第二次被忽略
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。iter_errors 返回所有错误，不会遇到第一个就停；validate() 才会直接抛第一个错误。
+**正确答案：B**。线程只能启动一次，状态不是 NEW 就不能再 start。
 
 </details>
 
 ### 3. 先作答
 
-JSON Mode（response_format={"type": "json_object"}）能保证什么？
+线程 A 在 synchronized(lock) 里调用了 Thread.sleep(5000)，线程 B 想进入 synchronized(lock)，B 处于什么状态？
 
-- A. 字段完全符合 Schema
-- B. 输出是能解析的 JSON，但字段和取值不保证
-- C. 内容一定正确
+- A. TIMED_WAITING
+- B. BLOCKED
+- C. RUNNABLE
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。JSON Mode 只管语法；要保证结构用 Structured Output，要保证业务规则还得服务端校验。
+**正确答案：B**。sleep 不释放锁，B 在等锁，所以是 BLOCKED。A 才是 TIMED_WAITING。
 
 </details>
 
 ### 4. 先作答
 
-strict 模式下，一个"可以不填"的 owner 字段应该怎么写？
+线程正在 socket.read() 上等对方发数据，jstack 里看到的状态是？
 
-- A. 不放进 required
-- B. 放进 required，type 写成 ["string", "null"]
-- C. 加 "optional": true
+- A. BLOCKED
+- B. WAITING
+- C. RUNNABLE
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。strict 要求所有字段必填，"可选"用允许 null 来表达。
+**正确答案：C**。Java 的 RUNNABLE 包含了操作系统层面的 IO 阻塞，这是排查线上问题时常见的误判点。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. JSON Mode 和 Structured Output 的区别？</summary>
+<details><summary>1. 线程有哪 6 种状态？</summary>
 
-JSON Mode 只保证是合法 JSON；Structured Output 把 Schema 交给模型服务，用约束解码保证输出符合 Schema。
-
-</details>
-
-<details><summary>2. strict 模式对 Schema 有什么要求？</summary>
-
-每个 object 写 additionalProperties: false；所有字段都在 required 里，可选字段用 null 联合类型。
+NEW、RUNNABLE、BLOCKED（等 synchronized 锁）、WAITING（wait / join / park）、TIMED_WAITING（带超时的等待）、TERMINATED。
 
 </details>
 
-<details><summary>3. 有了 Structured Output 为什么还要服务端校验？</summary>
+<details><summary>2. sleep 和 wait 的区别？</summary>
 
-它只保证格式不保证内容；部分关键字厂商不支持；换模型可能降级。服务端校验后把错误回传重试。
+sleep 是 Thread 的静态方法，不释放锁；wait 是 Object 的方法，必须在 synchronized 里调用，会释放锁，被 notify 后要重新抢锁。
+
+</details>
+
+<details><summary>3. 怎么正确停止一个线程？</summary>
+
+调用 interrupt() 设置中断标志，线程里检查标志或在 InterruptedException 中退出；不要用已废弃的 stop()。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 给 `PLAN_SCHEMA` 加一个嵌套字段 `risks`：对象数组，每项有 `level`（low / high）和 `desc`；② 让 `strict_problems` 能检查到嵌套对象，故意漏写一处 additionalProperties 验证它能报出 `$.risks[]`；③ 再写 2 条假回复覆盖新字段的错误。交付：代码 + 运行输出。
+写 `Download.java`：用 Callable 模拟下载 3 个文件（每个任务返回文件名和"大小"，大小写死），分别用 3 个线程执行，最后按文件名顺序打印结果和总大小。再加一个"取消下载"：第 3 个任务里用 `while (!Thread.currentThread().isInterrupted())` 循环，main 调用 interrupt 后它要打印"已取消"并退出。输出必须每次一样。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-今天学了 JSON Schema、JSON Mode 和 Structured Output，我写了一个 strict 规则检查器和 jsonschema 校验（粘贴代码）。请你扮演面试官，依次问我：约束解码的原理、strict 模式的限制、为什么还要服务端校验、国内模型不支持时怎么降级。一次一个问题，我答完你只指出漏洞，不要直接给答案。
+我刚学了 Java 线程的创建和 6 种状态。请给我 5 个代码片段，每段让我说出某个线程在某一时刻的状态（NEW / RUNNABLE / BLOCKED / WAITING / TIMED_WAITING / TERMINATED）。一次给一段，我回答后你再讲对错和原因，不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

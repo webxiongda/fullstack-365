@@ -1,45 +1,58 @@
-# 场景题演示：线上"Token 成本暴涨"排查。拿一次 Run 的步骤日志，自动找出死循环、上下文膨胀和最贵的一步
-from collections import Counter
+# 密钥管理：模型只看到 secret:// 引用，执行时由 Broker 按工具授权注入；日志统一脱敏；审计日志用哈希链防篡改
+import hashlib
+import json
+import re
 
-# 一次线上 Run 的步骤日志（真实数据来自 Trace / 执行日志表）
-STEPS = [
-    {"n": 1, "tool": "search_docs", "args": "退款政策", "prompt": 1200, "out": 150, "result_chars": 3000},
-    {"n": 2, "tool": "read_page", "args": "doc-17", "prompt": 2100, "out": 120, "result_chars": 42000},
-    {"n": 3, "tool": "search_docs", "args": "退款 时效", "prompt": 12600, "out": 130, "result_chars": 2800},
-    {"n": 4, "tool": "search_docs", "args": "退款 时效", "prompt": 13400, "out": 130, "result_chars": 2800},
-    {"n": 5, "tool": "search_docs", "args": "退款 时效", "prompt": 14200, "out": 130, "result_chars": 2800},
-    {"n": 6, "tool": "search_docs", "args": "退款 时效", "prompt": 15000, "out": 130, "result_chars": 2800},
-]
-PRICE_IN, PRICE_OUT = 2.0, 8.0          # 每百万 token 美元（示意）
-CHARS_PER_TOKEN = 4                     # 粗估：真实项目用 tokenizer 计数
+VAULT = {"github_token": "ghp_demo1234567890abcdef", "openai_key": "sk-demo-abcdefghijklmnop"}  # 假值，模拟 Vault
+GRANTS = {"git_push": {"github_token"}, "llm_call": {"openai_key"}}  # 哪个工具能用哪把钥匙
 
 
-def diagnose(steps: list[dict]) -> list[str]:
-    findings = []
-    calls = Counter((s["tool"], s["args"]) for s in steps)
-    for (tool, args), cnt in sorted(calls.items()):
-        if cnt >= 3:                    # 同一工具同样参数 ≥ 3 次：典型死循环
-            findings.append(f"死循环：{tool}({args!r}) 重复 {cnt} 次 → 加重复调用检测，第 2 次直接返回缓存并提示模型换思路")
-    big = max(steps, key=lambda s: s["result_chars"])
-    est = big["result_chars"] // CHARS_PER_TOKEN
-    if est > 5000:                      # 单个工具结果过大，之后每一步都要重复付费
-        later = sum(1 for s in steps if s["n"] > big["n"])
-        findings.append(f"上下文膨胀：第 {big['n']} 步 {big['tool']} 返回约 {est} token，后面 {later} 步每步都重复带上"
-                        f" → 工具结果截断 / 摘要，原文放外部存储按需取")
-    growth = [b["prompt"] - a["prompt"] for a, b in zip(steps, steps[1:])]
-    findings.append(f"每步 prompt 增量：{growth}")
-    return findings
+def resolve_secret(tool: str, ref: str) -> str:
+    name = ref.removeprefix("secret://")
+    if name not in GRANTS.get(tool, set()):
+        raise PermissionError(f"{tool} 无权使用 {name}")
+    return VAULT[name]
 
 
-cost = [(s["prompt"] * PRICE_IN + s["out"] * PRICE_OUT) / 1e6 for s in STEPS]
-total = sum(cost)
-print(f"本次 Run 共 {len(STEPS)} 步，成本 {total:.4f} 美元")
-top = max(range(len(cost)), key=lambda i: cost[i])
-print(f"最贵的一步：第 {STEPS[top]['n']} 步 {cost[top]:.4f} 美元（占 {cost[top] / total:.0%}）")
-for f in diagnose(STEPS):
-    print("-", f)
+SECRET_RE = re.compile(r"(ghp_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9-]{8,})")
 
-# 修复后：重复调用第 2 次起走缓存并终止循环，大结果截断到 2000 字符
-fixed_prompt = [1200, 2100, 3200, 4000]
-fixed = sum((p * PRICE_IN + 130 * PRICE_OUT) / 1e6 for p in fixed_prompt)
-print(f"修复后预估：{len(fixed_prompt)} 步，{fixed:.4f} 美元，下降 {1 - fixed / total:.0%}")
+
+def redact(text: str) -> str:
+    return SECRET_RE.sub(lambda m: m.group(0)[:4] + "***", text)
+
+
+class AuditLog:
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+
+    def append(self, actor: str, action: str, result: str) -> None:
+        prev = self.rows[-1]["hash"] if self.rows else "0" * 64
+        row = {"seq": len(self.rows) + 1, "actor": actor, "action": redact(action), "result": result, "prev": prev}
+        row["hash"] = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        self.rows.append(row)
+
+    def verify(self) -> str:
+        prev = "0" * 64
+        for r in self.rows:
+            body = {k: v for k, v in r.items() if k != "hash"}
+            digest = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            if r["prev"] != prev or r["hash"] != digest:
+                return f"第 {r['seq']} 条被篡改"
+            prev = r["hash"]
+        return f"完整，共 {len(self.rows)} 条"
+
+
+log = AuditLog()
+for tool, ref in [("git_push", "secret://github_token"), ("web_fetch", "secret://github_token")]:
+    try:
+        token = resolve_secret(tool, ref)
+        log.append("agent:yoke-dev", f"{tool} 使用 {ref}，Authorization: Bearer {token}", "ok")
+    except PermissionError as e:
+        log.append("agent:yoke-dev", f"{tool} 申请 {ref}", f"denied: {e}")
+log.append("user:polarbear", "审批通过 run-42 的 send_email", "ok")
+
+for r in log.rows:
+    print(r["seq"], r["actor"], r["action"], "|", r["result"], "|", r["hash"][:12])
+print("校验:", log.verify())
+log.rows[1]["result"] = "ok"   # 有人想把"被拒绝"改成"成功"，掩盖越权
+print("篡改后校验:", log.verify())

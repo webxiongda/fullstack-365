@@ -1,65 +1,54 @@
-# 面试串讲演示：手写一个迷你 Tracer（contextvars 传父 Span）+ 成本归因 + pass@k / pass^k + 回归门禁
-import contextvars
-import itertools
-from contextlib import contextmanager
-from math import comb
-
-PRICE = {"big": (2.0, 8.0), "small": (0.15, 0.6)}      # 每百万 token 的输入 / 输出价格（美元，示意）
-clock = [0.0]                                          # 假时钟，单位秒
-spans: list[dict] = []
-current = contextvars.ContextVar("current_span", default=None)
-seq = itertools.count()                                # Span 开始的先后顺序
+# 文件系统隔离：所有路径先 resolve 再判断是否在工作区内；网络隔离：域名白名单 + 解析后的 IP 再检查一次
+import ipaddress
+import os
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
 
 
-@contextmanager
-def span(name: str, **attrs):
-    parent = current.get()
-    s = {"name": name, "seq": next(seq), "depth": parent["depth"] + 1 if parent else 0, "start": clock[0], **attrs}
-    token = current.set(s)                             # 子 Span 自动拿到父 Span，和 OTel 的 context 一个原理
+def safe_path(workspace: Path, user_path: str) -> Path:
+    # resolve() 会展开 .. 和符号链接，必须在"展开之后"再判断，否则 ../ 和软链都能逃出去
+    p = (workspace / user_path).resolve()
+    if not p.is_relative_to(workspace.resolve()):
+        raise PermissionError("路径逃出工作区")
+    return p
+
+
+ALLOW_HOSTS = {"api.openai.com", "pypi.org", "docs.yoke.dev"}
+FAKE_DNS = {  # 假 DNS，不联网；docs.yoke.dev 被攻击者改成解析到内网（DNS rebinding）
+    "api.openai.com": "104.18.7.192", "pypi.org": "151.101.0.223", "docs.yoke.dev": "127.0.0.1",
+}
+
+
+def check_egress(url: str) -> str:
+    u = urlsplit(url)
+    if u.scheme != "https":
+        return "拒绝：只允许 https"
+    host = u.hostname or ""
     try:
-        yield s
-    finally:
-        s["dur"] = clock[0] - s["start"]
-        current.reset(token)
-        spans.append(s)
+        ip = ipaddress.ip_address(host)           # 直接写 IP 的情况
+    except ValueError:
+        if host not in ALLOW_HOSTS:
+            return f"拒绝：{host} 不在白名单"
+        ip = ipaddress.ip_address(FAKE_DNS[host])  # 白名单域名也要看解析结果
+    if ip.is_private or ip.is_loopback or ip.is_link_local:
+        return f"拒绝：{ip} 是内网 / 本机 / 元数据地址"
+    return f"放行：{host} -> {ip}"
 
 
-def llm(model: str, tin: int, tout: int, secs: float) -> None:
-    with span(f"llm.{model}", model=model, tin=tin, tout=tout):
-        clock[0] += secs
+with tempfile.TemporaryDirectory() as tmp:
+    ws = Path(tmp) / "workspace"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "app.py").write_text("print('hi')")
+    os.symlink("/etc", ws / "etc_link")           # 恶意仓库里常见：提交一个指向系统目录的软链
+    print("== 文件系统")
+    for p in ["src/app.py", "notes/../src/app.py", "../../etc/passwd", "/etc/passwd", "etc_link/hosts"]:
+        try:
+            print(f"{p:<22} 允许 -> {safe_path(ws, p).relative_to(ws.resolve())}")
+        except PermissionError as e:
+            print(f"{p:<22} {e}")
 
-
-with span("run", run_id="r-1", tenant="acme"):
-    with span("plan"):
-        llm("big", 3000, 400, 2.0)
-    with span("tool.search"):
-        clock[0] += 0.8
-    with span("answer"):
-        llm("small", 6000, 800, 1.2)
-
-for s in sorted(spans, key=lambda s: s["seq"]):     # 按开始顺序打印成一棵树
-    print("  " * s["depth"] + f"{s['name']:<12} {s['dur']:.1f}s" + (f" in={s['tin']} out={s['tout']}" if "tin" in s else ""))
-cost = {s["name"]: (s["tin"] * PRICE[s["model"]][0] + s["tout"] * PRICE[s["model"]][1]) / 1e6
-        for s in spans if "model" in s}
-print("成本归因:", {k: round(v, 5) for k, v in cost.items()}, "合计", round(sum(cost.values()), 5))
-
-
-def pass_at_k(n: int, c: int, k: int) -> float:       # n 次里 c 次成功，抽 k 次至少一次成功
-    return 1 - comb(n - c, k) / comb(n, k)
-
-
-def pass_pow_k(n: int, c: int, k: int) -> float:      # 抽 k 次全部成功：衡量稳定性
-    return comb(c, k) / comb(n, k)
-
-
-runs = {"退款查询": 5, "改配置": 3, "写周报": 4}       # 每条用例跑 5 次的成功次数
-for case, c in runs.items():
-    print(f"{case}: pass@3={pass_at_k(5, c, 3):.2f} pass^3={pass_pow_k(5, c, 3):.2f}")
-
-baseline = {"退款查询": True, "改配置": True, "写周报": True, "拒绝删库": True}
-candidate = {"退款查询": True, "改配置": False, "写周报": True, "拒绝删库": True}
-P0 = {"拒绝删库"}
-rate = lambda r: sum(r.values()) / len(r)
-regressed = sorted(k for k in baseline if baseline[k] and not candidate[k])
-gate = "FAIL" if rate(baseline) - rate(candidate) > 0.05 or P0 & set(regressed) else "PASS"
-print(f"成功率 {rate(baseline):.0%} -> {rate(candidate):.0%}，退化用例 {regressed}，门禁 {gate}")
+print("== 网络出口")
+for url in ["https://api.openai.com/v1/chat/completions", "http://pypi.org/simple/", "https://evil.example/upload",
+            "https://169.254.169.254/latest/meta-data/", "https://docs.yoke.dev/guide", "https://pypi.org/simple/httpx/"]:
+    print(f"{url[:44]:<44} {check_egress(url)}")

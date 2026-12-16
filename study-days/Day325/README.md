@@ -1,21 +1,21 @@
-# Day 325 · 薄弱点补强（三）
+# Day 325 · 场景题：技术选型
 
-> 第 47 周 · 投递与面试（二） ｜ 阶段 P6 · 投递与面试
-> 日期：2027-11-03（周三） ｜ 类型：课程日
+> 第 47 周 · 面试冲刺（二） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-11-10（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：按"薄弱点 → 补强方法 → 检验题"补齐一个示例短板：asyncio 的超时、取消和 TaskGroup，能讲清用户点"停止"后正在跑的工具调用怎么停下、资源怎么释放
+**今天学完你要能做到**：用"约束 → 候选 → 加权对比 → 风险和退路 → 验证"答技术选型题，能说清 MQ、向量库等常见选型的取舍
 
-**为什么值得学**："用户点停止后后端怎么办""一个并行工具报错其他的怎么办"是 Agent 开发岗的高频追问；前端同学熟悉 AbortController，但 Python 的取消是协作式的，吞掉 CancelledError 会让停止按钮失效
+**为什么值得学**：选型题考的是判断力，高级岗和总监面必问；只说"A 比 B 好"不说约束和代价，会被认为没做过决策
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 补强一个薄弱点的 4 步？
-2. asyncio 取消的三条规则？
-3. 用户点停止后端怎么做？
+1. 技术选型的五步框架？
+2. Kafka、RocketMQ、RabbitMQ 怎么选？
+3. 团队对选型有分歧怎么办？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,68 +23,39 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 薄弱点 | 面试里被问倒、或者自己讲不清的具体知识点，要细到"哪个问题的哪一层" |
-| 协作式取消 | 取消不会强行打断代码，而是在下一个 await 处抛出 CancelledError，代码要配合往外抛 |
-| asyncio.timeout | Python 3.11+ 的超时上下文，到时间就取消里面的任务并抛 TimeoutError |
-| TaskGroup | Python 3.11+ 的结构化并发：组里一个任务失败，其他任务自动取消，异常打包成 ExceptionGroup |
-| except* | 专门用来捕获 ExceptionGroup 里某一类异常的语法 |
+| HNSW | 向量索引：多层“近邻图”，像跳表一样从上层粗找到下层细找 |
+| pgvector / Milvus | 前者是 PostgreSQL 的向量插件，后者是独立的向量数据库 |
+| SEO | 让搜索引擎能抓到并排好名次，要求 HTML 里直接有内容 |
+| CSR / SSR / SSG | 浏览器渲染 / 服务器每次渲染 / 构建时提前生成静态页 |
+| PoC | 概念验证：用小规模真实数据先试一遍再决定 |
+| 灰度 | 新版本先给一小部分流量，没问题再逐步放大 |
+| ADR | 架构决策记录：写下当时的选项、选择和理由 |
 
-**结论**：补强薄弱点不是"再看一遍"，而是走完 4 步：**写清症状 → 补原理 → 写 demo 并改进项目 → 用检验题闭卷过关**。今天用一个示例短板走一遍完整流程，第 326 天再走一个，以后你按同样格式处理自己的错题。
+**先说结论**：**没有最好的技术，只有在当前约束下最合适的**。选型题的标准答案永远从"看场景"开始，以"怎么验证、怎么退回"结束。
 
-#### 1. 薄弱点卡（示例）
+**五步框架**：① 先说约束（数据量、QPS、团队熟悉度、运维能力、预算、上线时间）→ ② 列 2～3 个候选 → ③ 先排除不满足硬约束的候选（一票否决项，比如业务必须有死信队列，没有的直接出局），再按维度加权打分（今天的代码）→ ④ 说风险和退路（选错了换的成本有多大）→ ⑤ 说怎么验证（PoC、压测、灰度）。
 
-| 项 | 内容 |
-| --- | --- |
-| 来源 | 模拟面试 / 真实面试的追问："用户点停止，后端正在跑的 3 个并行工具调用怎么停？" |
-| 当时的回答 | "前端断开 SSE，后端检测到就停了" |
-| 差在哪 | 断开连接不等于任务停止；没讲取消怎么传到工具、资源在哪释放、取消后状态怎么记 |
-| 对应课程 | 第 25 天（超时、取消与 TaskGroup）、第 193 天（优先级、取消与超时传播） |
-| 补强目标 | 能画出取消的传播路径，能写出不吞取消的工具包装函数 |
+**常见选型速查**
 
-#### 2. 补原理：对照 JS 理解
-
-| 场景 | JS / Node | Python asyncio |
+| 场景 | 候选 | 怎么选 |
 | --- | --- | --- |
-| 发出取消 | `controller.abort()` | `task.cancel()` |
-| 被取消方怎么知道 | 监听 `signal`，fetch 抛 AbortError | 在下一个 await 处抛 `CancelledError` |
-| 超时 | `AbortSignal.timeout(ms)` | `async with asyncio.timeout(s)` |
-| 一个失败全部停 | Promise.all 只是拒绝，其他请求还在跑 | TaskGroup 会真的取消兄弟任务 |
-| 清理 | `finally` | `finally`（取消时也会执行） |
+| 消息队列 | Kafka / RocketMQ / RabbitMQ | 日志、埋点等超高吞吐选 Kafka；业务消息要事务消息、延迟消息、重试死信选 RocketMQ；量小、路由复杂、团队熟悉选 RabbitMQ |
+| 向量库 | pgvector / Milvus / Elasticsearch | 百万级以内、想少一套运维选 pgvector；千万级以上、需要多种索引选 Milvus；已经有 ES 又要关键词 + 向量混合检索选 ES |
+| 缓存一致性 | 先更新库再删缓存 / 延迟双删 / 订阅 binlog | 大多数场景先更新库再删缓存；对一致性要求高用 binlog 订阅异步删除，代价是多一套组件 |
+| 渲染方式 | CSR / SSR / SSG | 后台系统 CSR；需要 SEO 和首屏的内容页 SSR；内容基本不变的文档站 SSG |
+| 架构 | 单体 / 微服务 | 团队 10 人以下、业务还在变，先模块化单体；团队变大、模块发布节奏不同再拆 |
 
-三条必须记住的规则：
+**连环追问链**（起点："你的项目为什么用 pgvector，不用 Milvus"）
 
-- **捕获 CancelledError 之后必须重新 raise**。它在 3.8 以后继承 BaseException，就是为了不被 `except Exception` 误吞。今天代码第 4 段演示了吞掉的后果：`cancelled = False`，上层以为任务正常结束。
-- **资源释放放 finally**：HTTP 连接、沙箱容器、文件锁，不管成功、失败、取消都要释放。
-- **取消要传到最底层**：工具里如果调用了同步阻塞代码（例如 `time.sleep`、同步 requests），取消要等它返回才生效，所以工具层要全异步，或者放线程池并设超时。
+| 层 | 追问 | 答题要点 |
+| --- | --- | --- |
+| 1 | 为什么选它？ | 说约束：文档块约【N】万条、团队一个人、已有 PostgreSQL，少一套组件少一份运维 |
+| 2 | 它的瓶颈在哪？ | 数据量到千万级时 HNSW 索引内存占用大、构建慢，过滤条件多时召回率下降 |
+| 3 | 到什么时候会换？ | 给出可量化的触发条件：数据量超过【X】、P99 检索延迟超过【Y ms】 |
+| 4 | 换的成本怎么降？ | 代码里抽象 VectorStore 接口，业务只依赖接口；双写一段时间对比召回率再切换 |
+| 5 | 团队有人坚持要用 Milvus 怎么办？ | 不争论好坏，拿同一份评估集做 PoC 对比效果、延迟和运维成本，用数据决定，并写进 ADR |
 
-#### 3. 落到 YokeAgent：停止一个 run 的完整路径
-
-```
-前端点"停止" ──▶ POST /runs/{id}/cancel（不是靠断开 SSE）
-      │ 写状态 cancelling，发取消信号（Redis pub/sub 或任务表标记）
-      ▼
-Worker 收到 ──▶ run_task.cancel()
-      │ TaskGroup 里正在跑的工具一起被取消
-      ▼
-每个工具 finally：释放连接 / 销毁沙箱
-      ▼
-Run 状态写成 cancelled，Checkpoint 保留（可以"继续"）
-      ▼
-SSE 推送 run.cancelled 事件，前端更新按钮状态
-```
-
-注意区分三种结束：**timeout**（单个工具超时，Agent 可以继续下一步或换工具）、**failed**（工具报错且无法恢复）、**cancelled**（用户主动停止）。三种状态在 Trace 和前端上展示都不一样。
-
-#### 4. 检验题（闭卷，答对 3 题才算补完）
-
-| 题目 | 标准答案 |
-| --- | --- |
-| 为什么 CancelledError 不继承 Exception？ | 避免被 `except Exception` 误吞，保证取消能传上去 |
-| TaskGroup 和 gather 的区别？ | gather 默认一个失败不会取消其他任务；TaskGroup 一个失败就取消兄弟任务并抛 ExceptionGroup |
-| 工具里有同步阻塞调用，取消会怎样？ | 要等阻塞调用返回才能在下一个 await 生效；改成异步库或 `asyncio.to_thread` 加超时 |
-| 前端断开 SSE，后端任务要不要停？ | 不一定，看产品语义；长任务通常继续跑、支持重连补发，停止必须走显式的 cancel 接口 |
-
-**面试这样答：**（题目：用户点停止，正在并行执行的工具调用怎么处理？）停止走显式的 cancel 接口，不靠断开 SSE。Worker 收到后取消 run 对应的 Task，因为工具是放在 TaskGroup 里并行跑的，取消会传到每个工具，在它们下一个 await 处抛 CancelledError；工具包装层在 finally 里释放连接和沙箱，捕获取消后一定重新抛出，不然上层会以为它正常完成。最后把 run 标成 cancelled、保留 Checkpoint，并推送事件给前端。超时、失败、取消是三种不同状态，分开记录。
+**面试这样答：**"选型我先看约束。我们文档块在百万以内，团队只有我一个后端，已经在用 PostgreSQL，所以选 pgvector，少一套组件。它的瓶颈是数据到千万级后索引内存和构建时间，所以我定了触发条件：数据量超过【X】或 P99 检索超过【Y ms】就评估迁移 Milvus。代码里检索抽象成 VectorStore 接口，迁移时双写对比，再灰度切换。"
 
 ## 代码：一行一行敲
 
@@ -93,8 +64,8 @@ SSE 推送 run.cancelled 事件，前端更新按钮状态
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day325_cancel.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `TechPick.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -105,226 +76,174 @@ node study-days/day.js 325 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day325_cancel.py
+java TechPick.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 5 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 7 | `def tool()` |
-| 21 | `def bad_tool()` |
-| 29 | `def main()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 薄弱点补强：用户点"停止"、工具超时、一个工具报错时，asyncio 怎么把取消传下去
-import asyncio
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 4 行
+#### 第 2 段 · 原文件第 3～6 行
 
-```python
-log: list[str] = []
+```java
+// 技术选型的"加权打分表"：把拍脑袋变成可讨论的数字
+// 场景：AI 知识库的"文档入库异步任务"要选一个消息队列
+public class TechPick {
+    record Criterion(String name, int weight) {}
 ```
 
-#### 第 3 段 · 原文件第 7～18 行
+#### 第 3 段 · 原文件第 8～21 行
 
-```python
-async def tool(name: str, seconds: float, fail: bool = False) -> str:
-    try:
-        await asyncio.sleep(seconds)  # 模拟调用外部 API
-        if fail:
-            raise ValueError(f"{name} 参数错误")
-        log.append(f"{name} 完成")
-        return name
-    except asyncio.CancelledError:
-        log.append(f"{name} 被取消")
-        raise  # 必须重新抛出，否则上层以为它正常结束
-    finally:
-        log.append(f"{name} 释放连接")  # 不管成功、失败、取消都会执行
+```java
+    public static void main(String[] args) {
+        // 权重由业务决定：入库任务每秒只有百级，最看重重试 / 死信和运维成本
+        List<Criterion> cs = List.of(
+                new Criterion("吞吐上限", 20),
+                new Criterion("延迟 / 重试 / 死信", 25),
+                new Criterion("运维成本", 25),
+                new Criterion("团队熟悉度", 20),
+                new Criterion("社区与云托管", 10));
+        // 每项 1～5 分，分数要能说出依据，不能凭感觉
+        Map<String, int[]> scores = new LinkedHashMap<>();
+        scores.put("Kafka", new int[]{5, 2, 2, 3, 5});
+        scores.put("RocketMQ", new int[]{4, 5, 3, 3, 4});
+        scores.put("RabbitMQ", new int[]{3, 4, 4, 4, 3});
+        scores.put("Redis Stream", new int[]{3, 2, 5, 5, 4});
 ```
 
-#### 第 4 段 · 原文件第 21～26 行
+#### 第 4 段 · 原文件第 23～32 行
 
-```python
-async def bad_tool() -> str:
-    try:
-        await asyncio.sleep(1)
-    except asyncio.CancelledError:
-        return "吞掉了取消"  # 反例：取消信号到这里就断了
-    return "正常结束"
+```java
+        int totalW = cs.stream().mapToInt(Criterion::weight).sum();
+        System.out.println("权重合计：" + totalW);
+        List<Map.Entry<String, Double>> result = new ArrayList<>();
+        for (var e : scores.entrySet()) {
+            double sum = 0;
+            for (int i = 0; i < cs.size(); i++) sum += cs.get(i).weight() * e.getValue()[i];
+            result.add(Map.entry(e.getKey(), sum / totalW)); // 加权平均，满分 5
+        }
+        result.sort(Map.Entry.<String, Double>comparingByValue().reversed());
+        for (var r : result) System.out.printf("%-12s %.2f%n", r.getKey(), r.getValue());
 ```
 
-#### 第 5 段 · 原文件第 29～36 行
+#### 第 5 段 · 原文件第 34～45 行
 
-```python
-async def main() -> None:
-    print("== 1. 单个工具超时 ==")
-    try:
-        async with asyncio.timeout(0.05):
-            await tool("search", 0.5)
-    except TimeoutError:
-        print("search 超时，标记 timeout，Agent 继续下一步")
-    print(log); log.clear()
-```
-
-#### 第 6 段 · 原文件第 38～46 行
-
-```python
-    print("== 2. TaskGroup：一个失败，兄弟任务一起取消 ==")
-    try:
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(tool("read_file", 0.01))
-            tg.create_task(tool("run_tests", 0.5))
-            tg.create_task(tool("lint", 0.03, fail=True))
-    except* ValueError as eg:
-        print("捕获：", [str(e) for e in eg.exceptions])
-    print(log); log.clear()
-```
-
-#### 第 7 段 · 原文件第 48～56 行
-
-```python
-    print("== 3. 用户点停止：取消整个 run ==")
-    run = asyncio.create_task(tool("deploy", 0.5))
-    await asyncio.sleep(0.02)
-    run.cancel()
-    try:
-        await run
-    except asyncio.CancelledError:
-        print("run 状态：cancelled =", run.cancelled())
-    print(log); log.clear()
-```
-
-#### 第 8 段 · 原文件第 58～62 行
-
-```python
-    print("== 4. 反例：吞掉 CancelledError ==")
-    t = asyncio.create_task(bad_tool())
-    await asyncio.sleep(0.02)
-    t.cancel()
-    print("结果：", await t, "| cancelled =", t.cancelled())
-```
-
-#### 第 9 段 · 原文件第 65 行
-
-```python
-asyncio.run(main())
+```java
+        // 敏感性检查：如果业务变成"每秒十万级日志"，吞吐权重拉高，结论会不会变？
+        int[] w2 = {50, 5, 15, 10, 20};
+        String best = null;
+        double bestScore = -1;
+        for (var e : scores.entrySet()) {
+            double sum = 0;
+            for (int i = 0; i < w2.length; i++) sum += w2[i] * e.getValue()[i];
+            if (sum / 100 > bestScore) { bestScore = sum / 100; best = e.getKey(); }
+        }
+        System.out.printf("换成日志场景后第一名：%s %.2f%n", best, bestScore);
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-== 1. 单个工具超时 ==
-search 超时，标记 timeout，Agent 继续下一步
-['search 被取消', 'search 释放连接']
-== 2. TaskGroup：一个失败，兄弟任务一起取消 ==
-捕获： ['lint 参数错误']
-['read_file 完成', 'read_file 释放连接', 'lint 释放连接', 'run_tests 被取消', 'run_tests 释放连接']
-== 3. 用户点停止：取消整个 run ==
-run 状态：cancelled = True
-['deploy 被取消', 'deploy 释放连接']
-== 4. 反例：吞掉 CancelledError ==
-结果： 吞掉了取消 | cancelled = False
+权重合计：100
+RocketMQ     3.80
+Redis Stream 3.75
+RabbitMQ     3.70
+Kafka        3.10
+换成日志场景后第一名：Kafka 4.20
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# 第 2 段 TaskGroup 里，run_tests 最后的状态是？
-```
+回答技术选型题，第一句话最好说什么？
 
-- A. 完成
-- B. 被取消
-- C. 超时
-- D. 参数错误
+- A. "我觉得 Kafka 最好"
+- B. "先看场景约束：数据量、QPS、团队和运维能力"
+- C. "大厂都用 Kafka"
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。lint 在 0.03 秒报错，TaskGroup 立即取消还在跑的 run_tests，日志里是"run_tests 被取消"和"run_tests 释放连接"。
+**正确答案：B**。选型的前提是约束，不先说约束，后面所有结论都站不住。
 
 </details>
 
 ### 2. 先作答
 
-# 第 4 段反例的输出是？
+TechPick 中，入库任务场景排第一的是 RocketMQ；把权重整组换成日志场景（吞吐 50、重试死信 5、运维 15、熟悉度 10、社区 20）后第一名变成？
 
-- A. 结果： 正常结束 | cancelled = False
-- B. 结果： 吞掉了取消 | cancelled = False
-- C. 结果： 吞掉了取消 | cancelled = True
-- D. 抛出 CancelledError
+- A. RocketMQ
+- B. Kafka
+- C. RabbitMQ
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。协程捕获 CancelledError 后 return，Task 被当成正常完成，cancelled() 是 False，停止按钮就失效了。
+**正确答案：B**。权重反映业务重点，日志场景最看重吞吐，Kafka 得分最高。这就是敏感性检查：约束一变，结论跟着变。
 
 </details>
 
 ### 3. 先作答
 
-下面哪种写法会让"停止"失效？
+加权打分后前两名只差 0.05 分，应该怎么决定？
 
-- A. except asyncio.CancelledError: log(); raise
-- B. finally: await close()
-- C. except asyncio.CancelledError: return None
-- D. async with asyncio.timeout(5): ...
+- A. 选分高的，0.05 也是赢
+- B. 看有没有一票否决项（如缺死信队列），再用 PoC 验证
+- C. 随便选一个
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。捕获取消后不重新抛出，取消信号就断在这一层。
+**正确答案：B**。分数接近说明差别不在打分维度上，要看硬约束和实测数据。
 
 </details>
 
 ### 4. 先作答
 
-和 asyncio.gather 相比，TaskGroup 在一个任务失败时会？
+怎么降低"选错技术"的代价？
 
-- A. 什么都不做
-- B. 取消组内其他任务，并抛出 ExceptionGroup
-- C. 自动重试失败任务
-- D. 只记录日志
+- A. 选最流行的就不会错
+- B. 业务代码依赖抽象接口，迁移时双写对比、灰度切换
+- C. 一开始就把所有候选都接上
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。TaskGroup 是结构化并发，失败会取消兄弟任务；gather 默认不会。
+**正确答案：B**。可替换的设计让选型从"一次定终身"变成"可以低成本纠正"。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 补强一个薄弱点的 4 步？</summary>
+<details><summary>1. 技术选型的五步框架？</summary>
 
-写清症状和来源 → 补原理（对照已会的知识）→ 写 demo 并改进项目 → 闭卷检验题过关。
-
-</details>
-
-<details><summary>2. asyncio 取消的三条规则？</summary>
-
-捕获 CancelledError 后必须 raise；资源在 finally 释放；工具层要全异步，阻塞调用会延迟取消生效。
+约束 → 2～3 个候选 → 加权对比 → 风险和退路 → PoC / 压测 / 灰度验证。
 
 </details>
 
-<details><summary>3. 用户点停止后端怎么做？</summary>
+<details><summary>2. Kafka、RocketMQ、RabbitMQ 怎么选？</summary>
 
-显式 cancel 接口 → 取消 run 的 Task，TaskGroup 传到工具 → finally 释放资源 → 状态写 cancelled、保留 Checkpoint → 推事件。
+超高吞吐日志选 Kafka；业务消息要事务、延迟、死信选 RocketMQ；量小、路由灵活、团队熟悉选 RabbitMQ。
+
+</details>
+
+<details><summary>3. 团队对选型有分歧怎么办？</summary>
+
+不争论好坏，用同一份评估集做 PoC，对比效果、延迟、运维成本，用数据决定并写进 ADR。
 
 </details>
 
 ## 动手任务
 
-① 从你的"求职"页记录或第 310～311 天的面试复盘里，挑一个真实被问倒的点，按"薄弱点卡"表格填写（没有就用今天的示例）；② 跑今天的代码，再自己加第 5 段：用 `asyncio.to_thread(time.sleep, 1)` 模拟同步阻塞工具，观察取消要多久才生效，把结论写进卡片；③ 闭卷做 4 道检验题，答错的标红，3 天后再做一次。交付：一张填好的薄弱点卡 + 加了第 5 段的代码和输出。
+① 挑你主线项目里的一个真实选型（向量库、缓存、MQ 任选），在 `docs/adr-001.md` 按五步框架写一份 ADR。② 把你的候选和打分填进 `TechPick.java` 跑一遍，再改一组权重做敏感性检查，把两次结果都写进 ADR。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我正在补强一个薄弱点：asyncio 的超时、取消和 TaskGroup（具体场景：用户点停止后 Agent 后端怎么停下并行的工具调用）。请你当考官，不要讲解知识，只做三件事：① 先问我 4 个由浅入深的问题，一次一个；② 我答完每题后，只告诉我"对 / 不完整 / 错"，不完整时给一个提示词让我再想；③ 最后让我写一段 10 行以内的工具包装函数，检查我是否在 finally 里释放资源、是否重新抛出了 CancelledError。
+你是百度的技术总监。请问我"你的 YokeAgent 知识库为什么用现在的向量库 / 消息队列"，然后连环追问：瓶颈在哪 → 什么时候换 → 换的成本 → 团队有人反对怎么办。一次一个问题。我如果只说优点不说代价，或者没有给出可量化的触发条件，请直接指出，不要替我回答。
 ```
 
 ## 完成标准（今天算学会的证据）

@@ -1,58 +1,75 @@
-# 沙箱原理模拟：子进程 + 资源限制 + 超时 + 干净环境变量 + 临时工作目录（真实项目换成 docker run）
-import os
-import resource
-import signal
-import subprocess
-import sys
-import tempfile
-import threading
+"""Pydantic v2：在边界上校验 + 序列化（对照 zod 的 parse / safeParse）。"""
+from typing import Literal
 
-LIMITS = {"cpu_s": 1, "mem_mb": 128, "file_mb": 1}
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
-def set_limits() -> None:
-    # fork 之后、exec 之前在子进程里执行，只限制子进程，不影响父进程
-    resource.setrlimit(resource.RLIMIT_CPU, (LIMITS["cpu_s"], LIMITS["cpu_s"]))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (LIMITS["file_mb"] << 20,) * 2)
-    try:  # Linux 上生效；macOS 不支持 RLIMIT_AS，靠下面的峰值内存检查兜底
-        resource.setrlimit(resource.RLIMIT_AS, (LIMITS["mem_mb"] << 20,) * 2)
-    except (ValueError, OSError):
-        pass
+class ToolSpec(BaseModel):
+    name: str = Field(min_length=1, pattern=r"^[a-z_]+$")
+    timeout_s: float = Field(default=10.0, gt=0, le=60)
 
 
-def run_untrusted(code: str, wall_s: float, clean_env: bool = True) -> str:
-    env = {"PATH": "/usr/bin:/bin"} if clean_env else dict(os.environ)
-    with tempfile.TemporaryDirectory() as work:  # 每次一个新目录，跑完整个删掉
-        p = subprocess.Popen([sys.executable, "-I", "-c", code], cwd=work, env=env, text=True,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=set_limits)
-        timer = threading.Timer(wall_s, p.kill)  # 墙钟超时：sleep 不占 CPU，RLIMIT_CPU 管不到
-        timer.start()
-        out = p.stdout.read()
-        _, status, usage = os.wait4(p.pid, 0)    # 拿到这个子进程自己的资源用量
-        timer.cancel()
-        p.stdout.close()
-        p.returncode = rc = os.waitstatus_to_exitcode(status)
-    peak_mb = usage.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
-    if rc == -signal.SIGKILL:
-        return "超时被杀（墙钟超时）"
-    if rc == -signal.SIGXCPU:
-        return "CPU 超限被杀（SIGXCPU）"
-    if "MemoryError" in out or peak_mb > LIMITS["mem_mb"]:
-        return "内存超限"
-    if "File too large" in out:
-        return "写文件超限（EFBIG）"
-    return f"退出码 {rc}，输出 {out.strip()}"
+class AgentConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # 多传字段直接报错，对照 zod 的 .strict()
+
+    name: str
+    model: Literal["deepseek-chat", "qwen-max"] = "deepseek-chat"
+    max_steps: int = Field(default=10, ge=1, le=50)
+    budget_usd: float = Field(default=1.0, gt=0, alias="budgetUsd")  # 前端传驼峰
+    tools: list[ToolSpec] = []
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("名字不能为空")
+        return v
+
+    @model_validator(mode="after")
+    def check_tools(self) -> "AgentConfig":
+        names = [t.name for t in self.tools]
+        if len(names) != len(set(names)):
+            raise ValueError("工具名重复")
+        return self
 
 
-os.environ["OPENAI_API_KEY"] = "sk-demo-not-real"  # 模拟宿主机上的真实密钥
-CASES = [
-    ("正常代码", "print(sum(range(10)))", 20, True),
-    ("继承环境变量", "import os; print('OPENAI_API_KEY' in os.environ)", 20, False),
-    ("清空环境变量", "import os; print('OPENAI_API_KEY' in os.environ)", 20, True),
-    ("死循环", "while True: pass", 60, True),
-    ("sleep 100 秒", "import time; time.sleep(100)", 1, True),
-    ("吃 400MB 内存", "x = b'a' * (400 << 20); print('分配成功')", 60, True),
-    ("写 5MB 文件", "open('big.bin', 'wb').write(b'0' * (5 << 20))", 20, True),
-]
-for name, code, wall_s, clean in CASES:
-    print(f"[{name}] {run_untrusted(code, wall_s, clean)}")
+# 1. 合法输入：字符串 "8" 会被宽松转换成 int（lax 模式）
+cfg = AgentConfig.model_validate(
+    {"name": "  coder ", "max_steps": "8", "budgetUsd": 0.5, "tools": [{"name": "search"}]}
+)
+print(repr(cfg.name), cfg.max_steps, type(cfg.max_steps).__name__)
+print(cfg.model_dump())
+print(cfg.model_dump_json(by_alias=True, exclude_defaults=True))
+
+# 2. 非法输入：一次性收集所有错误，每个错误带字段路径
+try:
+    AgentConfig.model_validate(
+        {"name": "x", "model": "gpt-9", "max_steps": 100, "tools": [{"name": "Bad Name", "timeout_s": 0}], "foo": 1}
+    )
+except ValidationError as e:
+    print(e.error_count(), "个错误")
+    for err in e.errors():
+        print(" ", ".".join(str(p) for p in err["loc"]), "|", err["type"])
+
+# 3. model_validator：跨字段规则
+try:
+    AgentConfig(name="a", budgetUsd=1, tools=[ToolSpec(name="s"), ToolSpec(name="s")])
+except ValidationError as e:
+    print(e.errors()[0]["msg"])
+
+
+# 4. strict 模式：不做类型转换（对照 zod 默认就是 strict）
+class StrictStep(BaseModel):
+    model_config = ConfigDict(strict=True)
+    index: int
+
+
+try:
+    StrictStep(index="1")  # type: ignore[arg-type]
+except ValidationError as e:
+    print(e.errors()[0]["type"])
+
+# 5. 自动生成 JSON Schema：后面做工具调用直接用
+schema = ToolSpec.model_json_schema()
+print(schema["required"], schema["properties"]["timeout_s"])

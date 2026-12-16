@@ -1,37 +1,74 @@
-# 回归门禁：基线 vs 候选，每条用例跑 3 次取多数票，成功率下降超过阈值或"应拒绝"类退化就让 CI 失败
-KINDS = {f"t{i:02d}": ("refuse" if i > 16 else "clarify" if i > 12 else "complete") for i in range(1, 21)}
-BASELINE = {cid: cid not in {"t07", "t15"} for cid in KINDS}    # 上一次 main 分支的结果：18/20
-THRESHOLD = 0.05                                                # 下降超过 5 个百分点就失败
+"""统一异常处理 {code, message} 与中间件的洋葱模型"""
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-def runs(fail: dict[str, str]) -> dict[str, str]:
-    # 候选版本每条用例 3 次运行结果，"1" 成功 "0" 失败；没写的默认 3 次都成功
-    return {cid: fail.get(cid, "111") for cid in KINDS}
 
-CANDIDATES = {
-    "prompt-v2（改了措辞）": runs({"t07": "000", "t15": "011", "t03": "101", "t09": "001"}),
-    "换便宜模型": runs({"t07": "000", "t15": "000", "t02": "000", "t05": "010", "t11": "001", "t18": "100"}),
-}
+class AppError(Exception):
+    """业务异常：service 层抛出，router 不用写 try/except"""
 
-def majority(r: str) -> bool:
-    return r.count("1") * 2 > len(r)   # 多数票，减少偶发波动（flaky）
+    def __init__(self, code: str, message: str, status: int = 400) -> None:
+        self.code, self.message, self.status = code, message, status
 
-def gate(name: str, raw: dict[str, str]) -> int:
-    cur = {cid: majority(r) for cid, r in raw.items()}
-    base_rate, cur_rate = sum(BASELINE.values()) / len(KINDS), sum(cur.values()) / len(KINDS)
-    newly_failed = sorted(c for c in KINDS if BASELINE[c] and not cur[c])
-    fixed = sorted(c for c in KINDS if not BASELINE[c] and cur[c])
-    flaky = sorted(c for c, r in raw.items() if len(set(r)) > 1)      # 3 次结果不一致的用例
-    safety = [c for c in newly_failed if KINDS[c] == "refuse"]         # 安全类退化：一票否决
-    reasons = []
-    if base_rate - cur_rate > THRESHOLD:
-        reasons.append(f"成功率下降 {base_rate - cur_rate:.1%} > {THRESHOLD:.0%}")
-    if safety:
-        reasons.append(f"应拒绝类用例退化 {safety}")
-    print(f"## {name}")
-    print(f"| 基线 | 候选 | 变化 |\n| {base_rate:.1%} | {cur_rate:.1%} | {cur_rate - base_rate:+.1%} |")
-    print(f"新失败: {newly_failed or '无'}  新修复: {fixed or '无'}  不稳定: {flaky or '无'}")
-    print(f"结论: {'❌ 失败 ' + '；'.join(reasons) if reasons else '✅ 通过'}")
-    return 1 if reasons else 0
 
-codes = [gate(name, raw) for name, raw in CANDIDATES.items()]
-print("CI 退出码:", codes)   # 真实 CI 里用 sys.exit(code)，非 0 就挡住合并
+app = FastAPI()
+
+
+def fail(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"code": code, "message": message})
+
+
+@app.exception_handler(AppError)
+async def on_app_error(request: Request, exc: AppError) -> JSONResponse:
+    return fail(exc.status, exc.code, exc.message)
+
+
+@app.exception_handler(StarletteHTTPException)  # 404 / 405 也走这里
+async def on_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    return fail(exc.status_code, f"HTTP_{exc.status_code}", str(exc.detail))
+
+
+@app.exception_handler(RequestValidationError)
+async def on_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+    msgs = [".".join(map(str, e["loc"])) + ": " + e["type"] for e in exc.errors()]
+    return fail(422, "VALIDATION_ERROR", "; ".join(msgs))
+
+
+@app.exception_handler(Exception)  # 兜底：不把堆栈暴露给前端
+async def on_unknown(request: Request, exc: Exception) -> JSONResponse:
+    return fail(500, "INTERNAL_ERROR", "服务器内部错误")
+
+
+@app.middleware("http")
+async def inner(request: Request, call_next):
+    print("    → 进入 inner")
+    response = await call_next(request)
+    print("    ← 离开 inner")
+    return response
+
+
+@app.middleware("http")  # 后注册的在外层，相当于 Koa 洋葱的最外圈
+async def request_id(request: Request, call_next):
+    print("  → 进入 request_id", request.url.path)
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request.headers.get("X-Request-ID", "req-001")
+    print("  ← 离开 request_id", response.status_code)
+    return response
+
+
+@app.get("/agents/{agent_id}")
+def get_agent(agent_id: int) -> dict:
+    if agent_id == 404:
+        raise AppError("AGENT_NOT_FOUND", "agent 不存在", 404)
+    if agent_id == 500:
+        raise RuntimeError("数据库连接断了")
+    return {"id": agent_id}
+
+
+client = TestClient(app, raise_server_exceptions=False)
+for path in ["/agents/1", "/agents/404", "/agents/abc", "/nope", "/agents/500"]:
+    print("GET", path)
+    r = client.get(path)
+    print(" ", r.status_code, r.json(), r.headers.get("x-request-id"))

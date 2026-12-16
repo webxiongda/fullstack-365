@@ -1,5 +1,7 @@
-可用工具: ['kb__search', 'calc__add']
-step 1 kb__search({"query": "MCP"}) -> YokeAgent 第 19 周学 MCP，共 5 节课
-step 2 calc__add({"a": 5, "b": "两"}) -> [工具错误] Error executing tool add: 1 validation error for addArguments
-step 3 calc__add({"a": 5, "b": 2}) -> 7
-step 4 最终回答: MCP 一共 5 节课，加上 2 天项目和复盘，第 19 周共 7 天。
+动态在前: 第二次请求命中前缀 0 字符
+稳定在前: 第二次请求命中前缀 4500 字符
+字段顺序不同 key 相同: True | temperature=0.7: None
+acme 退款多久能到账呢 -> 命中 sim=0.93 最像「退款多久能到账」
+acme 上海明天天气怎么样 -> 未命中 sim=0.78 最像「北京明天天气怎么样」
+acme 多久能退款到账 -> 未命中 sim=0.72 最像「退款多久能到账」
+globex 退款多久能到账 -> 未命中 sim=0.00 最像「」

@@ -1,13 +1,20 @@
-r1 start    -> running
-r1 wait     -> waiting
-r1 resume   -> running
-r1 succeed  -> succeeded
-拒绝: succeeded --resume--> ?
-拒绝: succeeded --cancel--> ?
-worker-a 用旧状态 pending 做条件更新，影响行数 = 0
-r1 事件日志:
-   (1, 'pending', 'start', 'running', 'worker-a')
-   (2, 'running', 'wait', 'waiting', 'worker-a')
-   (3, 'waiting', 'resume', 'running', 'api')
-   (4, 'running', 'succeed', 'succeeded', 'worker-a')
-终态: ['cancelled', 'failed', 'succeeded']
+     0 -> False
+   0.0 -> False
+    '' -> False
+   '0' -> True
+    [] -> False
+    {} -> False
+  None -> False
+   [0] -> True
+   ' ' -> True
+TypeError: can only concatenate str (not "int") to str
+11 2 ababab
+3.5 3 -4 2
+18446744073709551616 100000000000000000001
+0.30000000000000004 False
+0.3
+2 4 0.12
+2 True
+True False True
+True True
+str

@@ -1,21 +1,21 @@
-# Day 187 · 事件溯源与执行日志
+# Day 187 · 模块、包与 import 机制
 
-> 第 27 周 · 持久化执行 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-06-18（周五） ｜ 类型：课程日
+> 第 27 周 · Python 速通（对照 TS） ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-06-25（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用"只追加事件 + 纯函数折叠"实现事件溯源：算出当前状态、回到任意时刻、用快照加速、从同一份事件生成不同的读模型
+**今天学完你要能做到**：能把代码拆成包和模块，说清 import 的执行与缓存机制、相对导入、循环导入和 python -m 的用法
 
-**为什么值得学**：Agent 的执行过程本身就是一串事件（调模型、调工具、审批），把它们完整记下来，审计、回放调试、前端时间线、token 账单都能从中算出来；M27 要求"每次状态变化写事件日志"
+**为什么值得学**：YokeAgent 会按 api / services / tools / runtime 分包，import 出问题是 Python 新人最常见的报错；"循环导入怎么解决"在面试里常被问到
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 事件溯源和 Redux 的对应关系？
-2. 事件多了查询慢怎么办？
-3. Agent 平台一般怎么落地事件溯源？
+1. import 一个模块时发生了什么？
+2. 循环导入怎么解决？
+3. 什么时候要用 python -m？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,60 +23,68 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 事件溯源 Event Sourcing | 不存"现在是什么样"，只存"发生过什么"；现在的样子由事件从头算出来 |
-| 事件 | 已经发生的事实，用过去式命名：RunCreated、StepCompleted，写进去就不改 |
-| 折叠 fold | 从空状态开始，把事件一条条喂给 `apply(state, event)`，得到当前状态 |
-| 快照 Snapshot | 某个 seq 时的状态存一份，下次从快照往后折叠，不用从第一条开始 |
-| 投影 / 读模型 | 从事件流算出来、专门给某个查询用的表，比如"每个工具花了多少 token" |
+| 模块 module | 一个 .py 文件就是一个模块，相当于一个 ES 模块文件 |
+| 包 package | 带 __init__.py 的目录，相当于带 index.ts 的文件夹 |
+| __init__.py | import 包时执行的文件，常用来"重新导出"，类似 index.ts 桶文件 |
+| sys.modules | 已加载模块的缓存 dict，相当于 Node 的 require.cache |
+| sys.path | Python 找模块的目录列表，类似 Node 的模块解析路径 |
+| 相对导入 | from . import x / from ..config import Y，只能在包内使用 |
+| python -m | 把模块当脚本运行：python -m yoke.cli，能正确识别包结构 |
 
-**结论**：事件溯源就是 **Redux 搬到了后端数据库**：事件是 action，`apply` 是 reducer，当前状态 = `events.reduce(apply, {})`。今天代码里 7 条事件折叠出 `status=succeeded、steps=3、tokens=2500`；只折叠到 seq=3 就回到了"刚写完草稿"那一刻；快照和全量重放结果一致。好处是审计、回放、多种报表都免费得到；代价是查询要靠投影、事件格式要长期兼容。大多数 Agent 平台用的是折中方案：**状态表 + 同事务追加的事件日志表**。
+**结论**：import 做三件事：**找到文件 → 第一次执行它的顶层代码 → 把模块对象存进 sys.modules**。之后再 import 直接拿缓存，这点和 ES Module 一样；不一样的是 `from x import y` 拿到的是**当时的值**，不是 ESM 那种实时绑定。
 
-**1. 两种存法对比**
+#### 1. 包的目录结构（src 布局）
 
-|  | 状态存储（UPDATE） | 事件存储（只 INSERT） |
+```
+yoke-agent/
+├── pyproject.toml
+└── src/yoke_agent/          # 导入名：yoke_agent
+    ├── __init__.py          # import yoke_agent 时执行
+    ├── cli.py               # yoke_agent.cli
+    ├── config.py
+    └── tools/
+        ├── __init__.py      # from .search import search  （桶文件）
+        └── search.py        # yoke_agent.tools.search
+```
+
+- uv sync 会把项目本身以"可编辑模式"装进 .venv，所以在任何地方都能 `import yoke_agent`，改代码不用重装。
+- 没有 __init__.py 的目录也能被导入（命名空间包），但普通项目一律写上，避免奇怪的查找行为。
+
+#### 2. import 的几种写法
+
+| Python | ES Module | 说明 |
 | --- | --- | --- |
-| 表里是什么 | runs 一行，status 被反复覆盖 | events 很多行，每次变化追加一行 |
-| "为什么变成 failed" | 不知道，旧值没了 | 按 seq 看事件就知道 |
-| 回到某个时刻 | 做不到 | 折叠到那个 seq 即可 |
-| 查询当前状态 | 直接查，快 | 要折叠或查投影 |
-| 新加一种报表 | 可能要改写入逻辑 | 写一个新投影，把历史事件重放一遍 |
+| `import json` | `import * as json from 'json'` | 用的时候写 `json.dumps` |
+| `from json import dumps` | `import { dumps } from 'json'` | 直接拿名字 |
+| `from json import dumps as to_json` | `import { dumps as toJson }` | 起别名 |
+| `from .search import search` | `import { search } from './search'` | 相对导入，只能在包内 |
+| `__all__ = ["search"]` | `export { search }` | 只影响 `from x import *` |
 
-**2. 几条规则**
+Python 没有 export 关键字，**模块里所有顶层名字默认都能被导入**。下划线开头（`_helper`）是"内部使用"的约定，`import *` 不会导入它，但写明名字还是能导入。
 
-- **事件不可改**：写错了也不 UPDATE，而是追加一条更正事件（如 `TokensAdjusted`）。和会计记账一样，不涂改只冲正。
-- **apply 必须是纯函数**：不能在里面发请求、读时间。否则重放结果会变，这和昨天 Temporal 的确定性要求一样。
-- **乐观并发**：`(run_id, seq)` 做主键，追加时声明"我看到的最后一条是 expected_seq"。两个 Worker 都想写 seq=7，后到的触发唯一约束冲突，必须重新读取再决定。今天代码就是这样拦住重复追加的。
+#### 3. 执行与缓存
 
-**3. 快照**：一个 Run 有几千条事件时，每次查询都从头折叠很慢。每 N 条存一个快照，读取时"快照 + 之后的事件"。快照只是缓存，可以随时删掉再从事件重建，所以一定要有"快照结果 = 全量重放结果"的测试（今天代码打印了 True）。
+- 模块的顶层代码只在**第一次** import 时执行一次，之后从 sys.modules 拿。所以模块级变量天然是单例，配置对象、数据库连接池常放在模块顶层。
+- import 包里的子模块时，会从外到内依次执行：`from yoke.tools import search` 先执行 `yoke/__init__.py`，再执行 `yoke/tools/__init__.py`。
+- **不是实时绑定**：`from config import MAX` 是把 MAX 当时指向的值绑定到当前模块，之后 `config.MAX = 10` 不会影响你手里的 MAX。想看到最新值就 `import config` 后用 `config.MAX`。写测试 mock 时也是这个原因：要 patch "使用方模块里的名字"，而不是定义的地方。
 
-**4. 投影（读模型）**：同一份事件可以算出很多张表：前端的执行时间线、按工具统计 token、按租户算账单、失败原因排行。代码最后的 `usage` 就是一个投影。投影可以异步更新（最终一致），算错了删掉重算即可。
+#### 4. 三个最常见的 import 报错
 
-**5. 事件表怎么设计**（PostgreSQL 参考，未运行）：
+| 报错 | 原因 | 解决 |
+| --- | --- | --- |
+| `attempted relative import with no known parent package` | 用 `python yoke/tools/search.py` 直接运行包内文件，它的 __name__ 是 __main__，不知道自己在哪个包里 | 在项目根用 `python -m yoke.tools.search`，或者走 `[project.scripts]` 入口 |
+| `cannot import name 'A' from partially initialized module 'a'` | **循环导入**：a 导入 b，b 又从 a 导入名字，此时 a 还没执行完 | 把公共部分抽到第三个模块；或者改成 `import a` 在用到时再取 `a.A`；或者把 import 挪到函数里 |
+| 标准库功能"消失"了 | 自己的文件叫 `json.py` / `random.py`，脚本目录在 sys.path 最前面，挡住了标准库 | 别用标准库名字给文件命名 |
 
-```
-CREATE TABLE run_events (
-  run_id   uuid NOT NULL,
-  seq      int  NOT NULL,
-  type     text NOT NULL,          -- RunCreated / ModelCalled / ToolCalled / ApprovalGranted ...
-  data     jsonb NOT NULL,         -- 事件内容，带 schema 版本号 v
-  actor    text NOT NULL,          -- worker-a / api / user:42
-  trace_id text,                   -- 和第 30 周的 Trace 串起来
-  at       timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (run_id, seq)
-);
-```
+#### 5. sys.path：Python 去哪找模块
 
-事件格式会演进：给 `data` 加版本号，读取时把旧版本转换成新版本（叫 upcaster），而不是改历史数据。
+顺序大致是：**被运行脚本所在目录**（用 -m 时是当前目录）→ 环境变量 PYTHONPATH → 标准库 → .venv 的 site-packages。和 Node 不同，它不会顺着目录往上找。遇到"明明装了却找不到"，先打印 `sys.executable` 看用的是哪个解释器，再看 `sys.path`。
 
-**6. 和 Agent 的关系**
+#### 在 YokeAgent 里用在哪
 
-- 第 145 天 LangGraph 的时间旅行、昨天 Temporal 的 Event History，本质都是事件溯源；
-- Agent 执行日志按事件记：模型调用（模型、token、耗时）、工具调用（参数、结果摘要、幂等键）、状态转换、审批，前端时间线直接订阅事件流（SSE）；
-- 出了线上问题，拿事件流在本地**回放**，配合假模型就能复现（第 30 周的执行回放、第 31 周的回归测试都会用到）。
+项目按层分包：`yoke_agent/api`（路由）、`services`（业务）、`tools`（工具）、`runtime`（Agent 循环）。依赖方向只能自上而下，tools 不能反过来 import api，这样从结构上避免循环导入。tools 包的 __init__.py 统一导出所有工具，注册表只 import 这一处。
 
-**7. 什么时候不要做纯事件溯源**：查询复杂、团队不熟悉、事件格式变化频繁时，完整 ES 会拖慢开发。推荐的折中：`runs` 表照常存当前状态，状态变化时**同一个事务**里往 `run_events` 追加一条，既能直接查当前状态，又有完整历史。要把事件推给前端或消息队列时，用这张表做 Outbox，后台进程按 seq 读出来再发送，避免"数据库写成功了、消息没发出去"。
-
-**面试这样答：**事件溯源是只追加不可变的事件，当前状态由一个纯函数把事件从头折叠出来，相当于后端版的 Redux。它天然支持审计、回到任意时刻、用同一份事件生成多个读模型；事件多了用快照加速，快照只是缓存可以重建；并发追加靠 run_id 加 seq 的唯一约束做乐观并发。代价是查询要靠投影、事件格式要做版本兼容。在 Agent 平台里我用折中方案：状态表存当前状态，同事务追加事件日志，事件同时用于前端时间线、token 统计和故障回放。
+**面试这样答：**import 时 Python 按 sys.path 找到模块，第一次导入执行顶层代码并缓存到 sys.modules，之后重复导入直接用缓存。包是带 __init__.py 的目录，包内用相对导入，运行包内模块要用 python -m。from x import y 绑定的是当时的对象，不是实时绑定。循环导入的根本解法是调整依赖方向、抽公共模块，临时办法是延迟到函数内导入。
 
 ## 代码：一行一行敲
 
@@ -86,7 +94,7 @@ CREATE TABLE run_events (
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day187_event_sourcing.py` | **你的练习文件**，从空行开始自己敲 |
+| `day05_modules.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -97,136 +105,115 @@ node study-days/day.js 187 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day187_event_sourcing.py
+python day05_modules.py
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 15 | `def append()` |
-| 23 | `def apply()` |
-| 40 | `def load()` |
-
-### 分段参考（共 9 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～6 行
 
 ```python
-# 事件溯源：只追加事件，当前状态 = 把事件从头"折叠"一遍；还能回到任意时刻、按事件重建读模型
-import json
-import sqlite3
+# 第 5 天：模块、包与 import 机制
+# 为了单文件可运行，先在临时目录里生成一个小包，再 import 它
+import importlib
+import sys
+import tempfile
+from pathlib import Path
 ```
 
-#### 第 2 段 · 原文件第 5～12 行
+#### 第 2 段 · 原文件第 8～19 行
 
 ```python
-db = sqlite3.connect(":memory:")
-db.executescript("""
-CREATE TABLE events (
-  run_id TEXT NOT NULL, seq INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL,
-  PRIMARY KEY (run_id, seq)            -- (run_id, seq) 唯一：并发追加时第二个写入者会冲突
-);
-CREATE TABLE snapshots (run_id TEXT PRIMARY KEY, seq INTEGER, state TEXT);
-""")
+FILES = {
+    "yoke/__init__.py": 'print("执行 yoke/__init__.py")\nVERSION = "0.1.0"\n',
+    "yoke/tools/__init__.py": "from .search import search\n__all__ = ['search']\n",
+    "yoke/tools/search.py": (
+        'print("执行 search.py，__name__ =", __name__)\n'
+        "from ..config import MAX_RESULTS\n"
+        "def search(q: str) -> str:\n"
+        "    return f'搜索 {q}，最多 {MAX_RESULTS} 条'\n"
+        "def _helper() -> None: ...\n"
+    ),
+    "yoke/config.py": 'print("执行 config.py")\nMAX_RESULTS = 3\n',
+}
 ```
 
-#### 第 3 段 · 原文件第 15～20 行
+#### 第 3 段 · 原文件第 21～27 行
 
 ```python
-def append(run_id: str, expected_seq: int, type_: str, **data) -> int:
-    seq = expected_seq + 1               # 乐观并发：调用方声明"我看到的最后一条是 expected_seq"
-    db.execute("INSERT INTO events VALUES (?, ?, ?, ?)",
-               (run_id, seq, type_, json.dumps(data, ensure_ascii=False)))
-    db.commit()
-    return seq
+with tempfile.TemporaryDirectory() as root:
+    for rel, text in FILES.items():
+        path = Path(root, rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    sys.path.insert(0, root)  # 相当于把目录加进模块搜索路径
+    sys.dont_write_bytecode = True
 ```
 
-#### 第 4 段 · 原文件第 23～37 行
+#### 第 4 段 · 原文件第 29～30 行
 
 ```python
-def apply(state: dict, type_: str, data: dict) -> dict:
-    # 纯函数：旧状态 + 事件 -> 新状态（和 Redux reducer 一个意思）
-    match type_:
-        case "RunCreated":
-            return {"status": "pending", "goal": data["goal"], "steps": 0, "tokens": 0}
-        case "StepCompleted":
-            return {**state, "status": "running", "steps": state["steps"] + 1,
-                    "tokens": state["tokens"] + data["tokens"]}
-        case "ApprovalRequested":
-            return {**state, "status": "waiting"}
-        case "ApprovalGranted":
-            return {**state, "status": "running", "approver": data["by"]}
-        case "RunSucceeded":
-            return {**state, "status": "succeeded"}
-    return state
+    print("--- 第一次 import ---")
+    from yoke.tools import search  # 会依次执行 yoke、yoke.tools、search、config
 ```
 
-#### 第 5 段 · 原文件第 40～49 行
+#### 第 5 段 · 原文件第 32 行
 
 ```python
-def load(run_id: str, upto: int | None = None, use_snapshot: bool = True) -> tuple[dict, int]:
-    state, seq = {}, 0
-    snap = db.execute("SELECT seq, state FROM snapshots WHERE run_id = ?", (run_id,)).fetchone()
-    if use_snapshot and snap and (upto is None or snap[0] <= upto):
-        seq, state = snap[0], json.loads(snap[1])   # 从快照开始，只折叠快照之后的事件
-    rows = db.execute("SELECT seq, type, data FROM events WHERE run_id = ? AND seq > ? AND seq <= ? ORDER BY seq",
-                      (run_id, seq, upto if upto is not None else 1 << 62))
-    for seq, type_, data in rows:
-        state = apply(state, type_, json.loads(data))
-    return state, seq
+    print(search("uv"))
 ```
 
-#### 第 6 段 · 原文件第 52～60 行
+#### 第 6 段 · 原文件第 34～35 行
 
 ```python
-s = append("r1", 0, "RunCreated", goal="写周报")
-s = append("r1", s, "StepCompleted", tool="search", tokens=800)
-s = append("r1", s, "StepCompleted", tool="write", tokens=1500)
-s = append("r1", s, "ApprovalRequested", action="send_email")
-state, last = load("r1")
-db.execute("INSERT INTO snapshots VALUES ('r1', ?, ?)", (last, json.dumps(state, ensure_ascii=False)))
-s = append("r1", s, "ApprovalGranted", by="polarBear")
-s = append("r1", s, "StepCompleted", tool="send_email", tokens=200)
-s = append("r1", s, "RunSucceeded")
+    print("--- 第二次 import ---")
+    import yoke.tools.search  # 已在 sys.modules 缓存里，不会再执行
 ```
 
-#### 第 7 段 · 原文件第 62～64 行
+#### 第 7 段 · 原文件第 37 行
 
 ```python
-print("当前状态:", load("r1"))
-print("回到 seq=3:", load("r1", upto=3))
-print("快照与全量重放一致:", load("r1") == load("r1", use_snapshot=False))
+    print("yoke.tools.search" in sys.modules, yoke.VERSION)
 ```
 
-#### 第 8 段 · 原文件第 66～69 行
+#### 第 8 段 · 原文件第 39～42 行
 
 ```python
-try:                                      # 另一个 Worker 也以为最后一条是 seq=6，想追加
-    append("r1", 6, "StepCompleted", tool="dup", tokens=1)
-except sqlite3.IntegrityError:
-    print("并发追加冲突：seq=7 已存在，需要重新读取再决定")
+    # from 包 import * 只导入 __all__ 里列出的名字
+    ns: dict[str, object] = {}
+    exec("from yoke.tools import *", ns)
+    print(sorted(k for k in ns if not k.startswith("__")))
 ```
 
-#### 第 9 段 · 原文件第 71～76 行
+#### 第 9 段 · 原文件第 44～46 行
 
 ```python
-# 读模型（投影）：从同一份事件流算出"每个工具花了多少 token"，加新报表不用改写入逻辑
-usage: dict[str, int] = {}
-for (data,) in db.execute("SELECT data FROM events WHERE type = 'StepCompleted' ORDER BY seq"):
-    d = json.loads(data)
-    usage[d["tool"]] = usage.get(d["tool"], 0) + d["tokens"]
-print("按工具的 token 投影:", usage)
+    # 两种 import 方式拿到的是同一个对象
+    mod = importlib.import_module("yoke.config")
+    print(mod is sys.modules["yoke.config"], mod.MAX_RESULTS)
+```
+
+#### 第 10 段 · 原文件第 48～50 行
+
+```python
+    # 直接运行的文件 __name__ 是 "__main__"
+    print("当前文件 __name__ =", __name__)
+    sys.path.remove(root)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-当前状态: ({'status': 'succeeded', 'goal': '写周报', 'steps': 3, 'tokens': 2500, 'approver': 'polarBear'}, 7)
-回到 seq=3: ({'status': 'running', 'goal': '写周报', 'steps': 2, 'tokens': 2300}, 3)
-快照与全量重放一致: True
-并发追加冲突：seq=7 已存在，需要重新读取再决定
-按工具的 token 投影: {'search': 800, 'write': 1500, 'send_email': 200}
+--- 第一次 import ---
+执行 yoke/__init__.py
+执行 search.py，__name__ = yoke.tools.search
+执行 config.py
+搜索 uv，最多 3 条
+--- 第二次 import ---
+True 0.1.0
+['search']
+True 3
+当前文件 __name__ = __main__
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -234,94 +221,96 @@ print("按工具的 token 投影:", usage)
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码
-print("当前状态:", load("r1"))
-# tokens 是多少？
+# config.py
+MAX = 3
+
+# main.py
+from config import MAX
+import config
+config.MAX = 10
+print(MAX, config.MAX)
 ```
 
-- A. 2300
-- B. 2500
-- C. 2700
+- A. 10 10
+- B. 3 10
+- C. 3 3
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。三次 StepCompleted 分别是 800、1500、200，合计 2500；seq 返回 7。
+**正确答案：B**。from import 把当时的值绑定到 main 的 MAX 上，后续改 config.MAX 不影响它。和 ESM 的实时绑定不同。
 
 </details>
 
 ### 2. 先作答
 
-# load("r1", upto=3) 得到的 status 是？
+search.py 里有 from ..config import X，在项目根直接运行 python yoke/tools/search.py，结果？
 
-- A. pending
-- B. running
-- C. waiting
+- A. 正常运行
+- B. ImportError: attempted relative import with no known parent package
+- C. ModuleNotFoundError: yoke
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。前 3 条是 RunCreated、两次 StepCompleted，第 4 条 ApprovalRequested 才变成 waiting，所以 seq=3 时是 running。
+**正确答案：B**。直接运行时文件是 __main__，没有父包信息；要用 python -m yoke.tools.search。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-# 另一个 Worker 以为最后一条是 seq=6，调用 append("r1", 6, ...)
-# 会发生什么？
-```
+项目根目录有个自己写的 json.py（只有一行 print），另一个脚本里 import json 后调用 json.dumps，会怎样？
 
-- A. 写入 seq=7，覆盖旧事件
-- B. 主键 (run_id, seq) 冲突，抛 IntegrityError，需要重新读取
-- C. 自动改成 seq=8 写入
+- A. 正常调用标准库
+- B. 导入的是你的 json.py，dumps 不存在报 AttributeError
+- C. 报循环导入
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。seq=7 已经存在，唯一约束拦住了这次追加，这就是事件溯源的乐观并发控制。
+**正确答案：B**。脚本所在目录排在 sys.path 最前面，同名文件挡住了标准库。
 
 </details>
 
 ### 4. 先作答
 
-关于快照，下面哪个说法对？
+两个文件都写了 import yoke，yoke/__init__.py 里的 print 会执行几次？
 
-- A. 快照是唯一的真实数据，事件可以删
-- B. 快照只是缓存，可以删掉再从事件重建
-- C. 有了快照就不需要 apply 函数
+- A. 0 次
+- B. 1 次
+- C. 2 次
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。事件才是事实来源，快照只是加速读取，所以要测试"快照结果 = 全量重放结果"。
+**正确答案：B**。第一次导入后模块缓存在 sys.modules，再导入直接复用，不会重复执行顶层代码。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 事件溯源和 Redux 的对应关系？</summary>
+<details><summary>1. import 一个模块时发生了什么？</summary>
 
-事件 = action，apply = reducer，当前状态 = 把事件从头 reduce 一遍；事件不可改，只能追加更正事件。
-
-</details>
-
-<details><summary>2. 事件多了查询慢怎么办？</summary>
-
-定期存快照，读取时从快照往后折叠；快照只是缓存，可以从事件重建，要测试两者一致。
+按 sys.path 找文件 → 第一次执行顶层代码 → 模块对象缓存到 sys.modules；之后再导入直接拿缓存。
 
 </details>
 
-<details><summary>3. Agent 平台一般怎么落地事件溯源？</summary>
+<details><summary>2. 循环导入怎么解决？</summary>
 
-折中方案：状态表存当前状态，同一事务追加事件日志；事件用于审计、时间线、token 投影和故障回放。
+根本上调整依赖方向或抽出公共模块；临时可以改成 import 模块再用属性访问，或把 import 挪到函数内部。
+
+</details>
+
+<details><summary>3. 什么时候要用 python -m？</summary>
+
+运行包内带相对导入的模块时；-m 会按包路径导入，__package__ 正确，相对导入才能工作。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 新增一个 `TokensAdjusted` 事件（data 里带 `delta`，可以是负数），追加一条 `delta=-300`，验证当前状态的 tokens 变成 2200，而原来的 StepCompleted 事件没有被修改；② 再写一个投影：统计每个 `status` 持续了多少条事件（例如 running 出现在几条事件之后），打印成 dict。交付：代码 + 输出。
+在第 183 天的 `hello-py` 项目里：① 建 `src/hello_py/tools/` 包，放 `search.py` 和 `read.py` 两个模块，各写一个函数；② 在 `tools/__init__.py` 统一导出，并写 `__all__`；③ 在 `src/hello_py/__init__.py` 的 main 里 `from .tools import search, read` 调用它们，`uv run hello-py` 跑通；④ 故意制造一次循环导入，把报错原文贴进笔记，再用"抽公共模块"的办法修好。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了事件溯源，用 sqlite 写了"只追加事件、折叠出当前状态、快照、投影"的例子（粘贴）。请你扮演资深后端面试官，问我：事件溯源和普通状态表的取舍、快照怎么保证正确、事件格式变了怎么办、Agent 执行日志为什么适合用事件、什么时候不该用。每次一个问题，听完回答再追问，不要直接给答案。
+我今天学了 Python 的模块、包和 import。请你出 3 个"排查 import 报错"的场景题（给出目录结构、运行命令和报错信息），让我判断原因并说出修复方法。一次一题，我答完你点评，答错只给方向提示。最后让我用 1 分钟讲清"Python import 和 ES Module 的区别"，并指出我漏掉的点。
 ```
 
 ## 完成标准（今天算学会的证据）

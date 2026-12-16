@@ -1,74 +1,60 @@
-# 子图：检索子图共享父图的 key，直接当节点挂上去；审查子图状态不同，在节点函数里做输入输出转换
-import operator
-from typing import Annotated, TypedDict
+# 元数据过滤与多租户知识库：先过滤再算相似度（pre-filter），对比先检索再过滤（post-filter）
+import hashlib, math
+from dataclasses import dataclass, field
 
-from langgraph.graph import END, START, StateGraph
+def embed(text: str, dim: int = 32) -> list[float]:
+    # 假 Embedding：字符二元组哈希到固定维度再归一化，结果确定，不调模型
+    v = [0.0] * dim
+    for a, b in zip(text, text[1:]):
+        v[int(hashlib.md5((a + b).encode()).hexdigest(), 16) % dim] += 1
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
 
+def cos(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
 
-class Parent(TypedDict):
-    question: str
-    docs: Annotated[list[str], operator.add]
-    answer: str
+@dataclass
+class Chunk:
+    id: str
+    text: str
+    meta: dict = field(default_factory=dict)   # tenant_id / kb_id / dept / allow_roles / updated
 
+DB = [
+    Chunk("g1", "globex 报销规则：住宿每晚上限 800 元", {"tenant_id": "globex", "dept": "财务", "allow_roles": ["member", "admin"]}),
+    Chunk("g2", "globex 报销规则：机票必须经济舱", {"tenant_id": "globex", "dept": "财务", "allow_roles": ["member", "admin"]}),
+    Chunk("g3", "globex 报销规则：餐补每天 100 元", {"tenant_id": "globex", "dept": "财务", "allow_roles": ["member", "admin"]}),
+    Chunk("a1", "acme 报销规则：住宿每晚上限 500 元", {"tenant_id": "acme", "dept": "财务", "allow_roles": ["member", "admin"]}),
+    Chunk("a2", "acme 高管薪酬与报销规则", {"tenant_id": "acme", "dept": "人事", "allow_roles": ["admin"]}),
+    Chunk("a3", "acme 请假流程：提前一天在系统提交", {"tenant_id": "acme", "dept": "人事", "allow_roles": ["member", "admin"]}),
+]
+VECS = {c.id: embed(c.text) for c in DB}
 
-# ---- 子图 1：检索（和父图共享 question / docs）----
-def rewrite(s: Parent) -> dict:
-    return {"question": s["question"].replace("咋", "如何")}  # 假模型：查询改写
+def match(meta: dict, where: dict) -> bool:
+    for k, v in where.items():
+        val = meta.get(k)
+        ok = v in val if isinstance(val, list) else val == v   # 列表字段按"包含"判断，类似 Postgres 的 @>
+        if not ok:
+            return False
+    return True
 
+def search(query: str, user: dict, k: int = 3, where: dict | None = None, pre: bool = True) -> list[str]:
+    if not user.get("tid"):
+        raise PermissionError("没有租户上下文，拒绝检索")      # 宁可报错也不能查全库
+    must = {"tenant_id": user["tid"], "allow_roles": user["role"], **(where or {})}
+    q = embed(query)
+    if pre:   # 先过滤再排序：结果一定是 k 条（只要候选够）
+        pool = [c for c in DB if match(c.meta, must)]
+        return [c.id for c in sorted(pool, key=lambda c: -cos(q, VECS[c.id]))[:k]]
+    top = sorted(DB, key=lambda c: -cos(q, VECS[c.id]))[:k]    # 先取全库 top k 再过滤：被别家占了位置
+    return [c.id for c in top if match(c.meta, must)]
 
-def search(s: Parent) -> dict:
-    return {"docs": [f"doc:{s['question']}#1", f"doc:{s['question']}#2"]}
-
-
-rg = StateGraph(Parent)
-rg.add_node("rewrite", rewrite)
-rg.add_node("search", search)
-rg.add_edge(START, "rewrite")
-rg.add_edge("rewrite", "search")
-retrieve_graph = rg.compile()
-
-
-# ---- 子图 2：审查（自己的状态，和父图没有公共 key）----
-class Review(TypedDict):
-    draft: str
-    issues: list[str]
-
-
-def lint(s: Review) -> dict:
-    return {"issues": [] if "来源" in s["draft"] else ["缺少引用来源"]}
-
-
-vg = StateGraph(Review)
-vg.add_node("lint", lint)
-vg.add_edge(START, "lint")
-review_graph = vg.compile()
-
-
-# ---- 父图 ----
-def answer(s: Parent) -> dict:
-    return {"answer": f"{s['question']}：见 {len(s['docs'])} 篇文档"}
-
-
-def review(s: Parent) -> dict:
-    out = review_graph.invoke({"draft": s["answer"], "issues": []})  # 父状态 → 子状态
-    fixed = s["answer"] + "（来源：" + "、".join(s["docs"]) + "）" if out["issues"] else s["answer"]
-    return {"answer": fixed}  # 子状态 → 父状态
-
-
-pg = StateGraph(Parent)
-pg.add_node("retrieve", retrieve_graph)  # 编译好的子图直接当节点
-pg.add_node("answer", answer)
-pg.add_node("review", review)
-pg.add_edge(START, "retrieve")
-pg.add_edge("retrieve", "answer")
-pg.add_edge("answer", "review")
-pg.add_edge("review", END)
-app = pg.compile()
-
-for ns, update in app.stream({"question": "咋做断点续跑", "docs": [], "answer": ""}, stream_mode="updates", subgraphs=True):
-    where = "父图" if not ns else "子图 " + ns[0].split(":")[0]  # ns 里带随机 task id，只取节点名
-    print(where, "|", list(update)[0], "->", list(update.values())[0])
-
-final = app.invoke({"question": "咋做断点续跑", "docs": [], "answer": ""})
-print("最终答案:", final["answer"])
-print("父图节点:", sorted(n for n in app.get_graph().nodes if not n.startswith("__")))
+alice = {"tid": "acme", "role": "member"}
+print("全库相似度 top3:", [c.id for c in sorted(DB, key=lambda c: -cos(embed("报销规则 住宿"), VECS[c.id]))[:3]])
+print("post-filter:", search("报销规则 住宿", alice, pre=False))
+print("pre-filter :", search("报销规则 住宿", alice))
+print("加 dept=人事:", search("报销规则", alice, where={"dept": "人事"}))
+print("admin 查人事:", search("报销规则", {"tid": "acme", "role": "admin"}, where={"dept": "人事"}))
+try:
+    search("报销规则", {"role": "member"})
+except PermissionError as e:
+    print("无租户:", e)

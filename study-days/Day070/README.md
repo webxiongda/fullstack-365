@@ -1,53 +1,55 @@
-# Day 070 · 复盘日：结构化输出与工具调用（闭卷 + 模拟面试）
+# Day 070 · 复盘日：并发基础与线程池（闭卷 + 模拟面试）
 
-> 第 10 周 · 结构化输出与工具调用 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-02-21（周日） ｜ 类型：复盘日
+> 第 10 周 · 并发基础与线程池 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-28（周日） ｜ 类型：复盘日
 
 ## 先说结论
 
-**今天学完你要能做到**：闭卷复盘第 10 周：JSON Schema 与 Structured Output、Tool Calling 调用链、并行调用与错误回传、Pydantic 校验重试、Token 成本
+**今天学完你要能做到**：闭卷复盘第 10 周「并发基础与线程池」，能讲清 5 个主题并说出本周项目证据
 
-**为什么值得学**：结构化输出和工具调用是"AI 应用"和"Agent"之间的桥，面试里 Agent 架构题的前半段都从这里问起；把 M10 讲清楚，下阶段的 Agent Loop 只是把它放进循环
+**为什么值得学**：不复盘就会“学过但讲不出”；面试考的是提取和表达，不是重读
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 4 个问题：
 
-1. 用 1 分钟讲清 YokeAgent 的一次工具调用
-2. 本周最容易错的 3 个点？
+1. 线程有哪 6 种状态？
+2. sleep 和 wait 的区别？
+3. 怎么正确停止一个线程？
+4. synchronized 锁的是什么？
 
 都能说清 → 直接跳到「自测题」和「动手任务」，用闭卷作答验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-今天是**复盘日（约 2 小时）**，**先闭卷，再看笔记**：
-
-1. **10 分钟**：白纸画出一次带工具的对话：messages 怎么变（user → assistant(tool_calls) → tool × N → assistant），每一步谁在执行、在哪里校验、错误怎么回到模型、usage 记在哪。
-2. **15 分钟**：做下面的周测，再到"复习"页把本周回忆卡过一遍。
-3. **15 分钟**：对照第 64～68 天内容，找出白纸上漏掉的点和做错的题。
-4. **30 分钟**：到"面试"页做一轮 **Agent 架构** 模拟面试（重点工具调用链和错误恢复），时间够再做一轮 **LLM 与 RAG**（重点结构化输出和成本）。
-5. **10 分钟**：错题写进错题本，补完 M10 没做完的验收项。
+**今天不学新知识**，把第 10 周「并发基础与线程池」闭卷过一遍。判断标准只有一个：能不能不看资料，把下面 5 个主题讲给一个前端同事听。
 
 #### 本周知识地图
 
-| 天 | 必须能说出来的 | 最常见的错 |
-| --- | --- | --- |
-| 64 Structured Output | 三档可靠性；strict 两条规则；约束解码保证格式不保证内容；服务端再校验 | 以为 JSON Mode 能保证字段；可选字段不放 required |
-| 65 Tool Calling | 两轮请求；arguments 是字符串；assistant 消息要放回；tool_call_id 配对；tool_choice | 漏放 assistant 消息；让模型做权限判断 |
-| 66 并行与错误 | gather 并发 + 单独超时；结果按调用顺序；错误结构化回传；有副作用不并行 | 失败的调用不回 tool 消息；把异常抛给用户 |
-| 67 Pydantic 重试 | 一处定义生成 Schema 并校验；原输出 + 错误回传；2～3 次上限；只做无害清洗 | 字段带默认值导致不在 required；无限重试 |
-| 68 Token 成本 | 三段计费公式；usage 为准；Decimal；多轮平方增长；预扣与降级 | 用估算值计费；用 float 算钱 |
+1. 线程生命周期与 synchronized
+2. volatile、JMM 与 CAS
+3. ThreadLocal 与内存泄漏
+4. 线程池参数、拒绝策略与监控
+5. CompletableFuture 聚合查询
 
-#### 怎么判断自己掌握了
+#### 闭卷三问（先作答，再看回忆卡）
 
-- 能不看资料写出一次工具调用的两轮 messages（含 tool_call_id）。
-- 能写出校验失败重试循环的骨架，并说出为什么要把错误输出也放回历史。
-- 能当场算出"1500 输入（1024 命中缓存）+ 200 输出"的费用。
-- 周测 6 题对 5 题以上，错的题能说清为什么。
+1. 线程有哪 6 种状态？
+2. sleep 和 wait 的区别？
+3. 怎么正确停止一个线程？
 
-#### 模拟面试建议
+#### 复盘流程（2 小时）
 
-去"面试"页选 **Agent 架构**。这部分面试官最爱问"出错了怎么办"：参数错了、工具超时了、模型编了个工具名、一直调工具停不下来、成本超了。练习时每个异常场景都按"怎么发现 → 怎么回传或拦截 → 上限是多少 → 记录在哪"四步回答，并落到 M10 的代码上。
+1. 30 分钟：闭卷做下面的 5 道题，不查资料。
+2. 30 分钟：把错题和没讲清的概念写成 3 条「下周要补」。
+3. 30 分钟：更新项目页 / 简历：这周新增了什么证据、什么数据。
+4. 30 分钟：做一轮 AI 模拟面试，重点讲这周的项目和取舍。
+
+#### 下周预习
+
+下周主题是「微服务协作、MQ 与幂等」。先花 10 分钟看标题，写下 3 个你猜会讲的问题，带着问题上课。
+
+**面试这样答：**我能把「并发基础与线程池」讲成一条线：为什么需要、怎么做、失败了怎么办、在 140 万用户业务里怎么取舍。每个点都有一个项目或数据作为证据。
 
 ## 今天没有新代码
 
@@ -55,123 +57,126 @@
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-strict 模式下，下面哪个 Schema 会被拒绝？
+```python
+Thread t = new Thread(() -> System.out.println(Thread.currentThread().getName()), "worker");
+t.run();
+```
 
-- A. 所有字段都在 required 里，additionalProperties: false
-- B. 有一个字段不在 required 里
-- C. 可选字段写成 ["string", "null"] 且在 required 里
+- A. worker
+- B. main
+- C. Thread-0
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。strict 要求所有字段都必填，可选用 null 联合类型表达。
+**正确答案：B**。run() 只是普通方法调用，在当前线程（main）执行。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-模型返回 tool_calls 后，下一轮请求的 messages 末尾应该是？
+```python
+synchronized (new Object()) { count++; }
+多个线程执行，count 安全吗？
+```
 
-- A. 只有 tool 消息
-- B. 带 tool_calls 的 assistant 消息，后面跟每个调用对应的 tool 消息
-- C. 一条新的 user 消息
+- A. 安全
+- B. 不安全，每次锁的都是新对象，等于没加锁
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。assistant 消息和 tool 消息必须配对出现。
+**正确答案：B**。锁对象必须是所有线程共享的同一个对象，一般用 private final Object lock。
 
 </details>
 
 ### 3. 看代码，猜输出
 
 ```python
-# 第 66 天：4 个工具并发，完成顺序 c3、c2、c1、c4
-# gather 返回结果的顺序是？
+int data = 0; volatile boolean ready = false;
+线程 A：data = 42; ready = true;
+线程 B：if (ready) print(data);
+如果 B 打印了，打印出的值可能是？
 ```
 
-- A. c3、c2、c1、c4
-- B. c1、c2、c3、c4
-- C. 随机
+- A. 只可能是 42
+- B. 可能是 0 或 42
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。gather 按传参顺序返回结果。
+**正确答案：A**。volatile 写之前的普通写，对读到这个 volatile 值的线程都可见（happens-before）。B 读到 ready 为 true 时才会打印，打印的一定是 42。
 
 </details>
 
-### 4. 看代码，猜输出
+### 4. 先作答
 
-```python
-# 第 67 天：{"label": "Bug", "priority": 9, "summary": "登录报 500", "confidence": 0.9}
-# 回传的错误类型里不包括哪个？
-```
+想让任务不丢，同时在高峰时自动让上游变慢，选哪种拒绝策略？
 
-- A. literal_error
-- B. less_than_equal
-- C. json_invalid
+- A. DiscardPolicy
+- B. CallerRunsPolicy
+- C. DiscardOldestPolicy
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。这次是合法 JSON，错在字段：literal_error、less_than_equal、extra_forbidden。
+**正确答案：B**。提交线程自己执行任务，就没空继续提交新任务，形成反压。缺点是如果提交线程是 Tomcat 线程，接口会变慢。
 
 </details>
 
 ### 5. 先作答
 
-Agent 起始历史 800 token、每轮新增 500，5 轮累计输入多少？
+先查 userId，再用 userId 异步查积分，第二步本身返回 CompletableFuture，用哪个方法？
 
-- A. 2800
-- B. 9000
-- C. 4500
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。每轮重发完整历史：800+1300+1800+2300+2800=9000。
-
-</details>
-
-### 6. 先作答
-
-查询数据库工具的 tenant_id 放在哪里最安全？
-
-- A. 工具参数里，由模型填写
-- B. 从当前登录用户的上下文取，不暴露给模型
-- C. 写在 system prompt 里让模型记住
+- A. thenApply
+- B. thenCompose
+- C. thenCombine
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。模型的参数不可信，权限相关的值只能来自服务端的登录态。
+**正确答案：B**。thenApply 会得到 CompletableFuture&lt;CompletableFuture&lt;T&gt;&gt; 嵌套；thenCompose 负责拍平，类似 then 里 return 一个 Promise。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 用 1 分钟讲清 YokeAgent 的一次工具调用</summary>
+<details><summary>1. 线程有哪 6 种状态？</summary>
 
-带 Pydantic 生成的 tools 请求 → 模型返回 tool_calls → 注册表找工具、校验参数、用登录态做权限 → gather 并发执行、错误结构化回传 → 追加 assistant 和 tool 消息再请求 → 最终回答；每次调用记日志和 usage，循环和重试都有上限。
+NEW、RUNNABLE、BLOCKED（等 synchronized 锁）、WAITING（wait / join / park）、TIMED_WAITING（带超时的等待）、TERMINATED。
 
 </details>
 
-<details><summary>2. 本周最容易错的 3 个点？</summary>
+<details><summary>2. sleep 和 wait 的区别？</summary>
 
-arguments 是字符串要校验；失败的调用也要回 tool 消息；Pydantic 默认值让字段不在 required。（写出你自己的版本）
+sleep 是 Thread 的静态方法，不释放锁；wait 是 Object 的方法，必须在 synchronized 里调用，会释放锁，被 notify 后要重新抢锁。
+
+</details>
+
+<details><summary>3. 怎么正确停止一个线程？</summary>
+
+调用 interrupt() 设置中断标志，线程里检查标志或在 InterruptedException 中退出；不要用已废弃的 stop()。
+
+</details>
+
+<details><summary>4. synchronized 锁的是什么？</summary>
+
+一个对象：实例方法锁 this，静态方法锁 Class 对象，代码块锁括号里指定的对象。
 
 </details>
 
 ## 动手任务
 
-在 `yoke-agent/docs/review/week10.md` 写周复盘：① 用文字或图写出 M10 一次多工具调用的 messages 变化；② 周测和模拟面试里答错的题，每题写"错在哪 + 正确说法"；③ M10 验收标准完成情况，没完成的写原因和补做时间；④ 用今天的价格表估算你 M10 演示一次的费用；⑤ 下周目标（模型网关）。push 到 GitHub。
+1. 闭卷做 5 道题，错题写进 mistakes.md。
+2. 写 300 字周复盘：学会了什么、哪里卡住、下周怎么改。
+3. 更新项目页 M10 的证据；做一轮模拟面试。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位 Agent 平台方向的面试官，现在对我做"结构化输出与工具调用"方向的模拟面试，时长 20 分钟。范围：JSON Schema 与 Structured Output（strict、约束解码）、Tool Calling 完整调用链、并行工具调用与错误回传、Pydantic 生成 Schema 与校验失败重试、Token 计数与成本控制，并结合我的 YokeAgent M10 项目追问。规则：一次只问一个问题，根据我的回答连环追问 2～3 层，重点问异常场景；我答完不要立刻给标准答案，最后统一打分（满分 10 分），列出我答得最差的 3 个点和改进方向。
+你是资深技术面试官。今天复盘第 10 周「并发基础与线程池」，范围是：线程生命周期与 synchronized；volatile、JMM 与 CAS；ThreadLocal 与内存泄漏；线程池参数、拒绝策略与监控；CompletableFuture 聚合查询。请一次只问一个问题，先问概念，再追项目里的落地和失败场景。我答完你再指出漏洞，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 4 张回忆卡能不看资料说清楚
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）
 - [ ] 能用自己的话向一个前端同事解释今天的内容

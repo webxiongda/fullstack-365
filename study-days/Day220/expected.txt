@@ -1,7 +1,15 @@
-第 1 次连接（服务端只剩 seq 4～8）:
-  收到 [4, 5]，读到 seq=5 时网络断了
-第 2 次连接 Last-Event-ID=5:
-  补发 [6, 7, 8]
-收到的 seq: [4, 5, 6, 7, 8]
-另一个客户端很久才回来 Last-Event-ID=1:
-  收到 reset -> 丢弃本地状态，GET /runs/r1 拉快照
+① 回放某个 run（无索引）
+  SCAN steps
+  USE TEMP B-TREE FOR ORDER BY
+② 加联合索引 (run_id, seq) 后
+  SEARCH steps USING INDEX idx_steps_run_seq (run_id=?)
+③ 只查索引里有的列：覆盖索引
+  SEARCH steps USING COVERING INDEX idx_steps_run_seq (run_id=?)
+④ 跳过最左列，只按 seq 查
+  SCAN steps
+⑤ 对索引列做运算
+  SCAN steps
+⑥ 范围查询
+  SEARCH steps USING INDEX idx_steps_run_seq (run_id>? AND run_id<?)
+回放结果前 3 步: [(1, 'tool'), (2, 'llm'), (3, 'tool')]
+总行数: 20000

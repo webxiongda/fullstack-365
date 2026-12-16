@@ -1,15 +1,7 @@
-接入 get_logs 参数={'service': 'string', 'lines': 'integer'} 必填=['service']
-接入 restart 参数={'service': 'string'} 必填=['service']
-拒绝接入 translate：描述里有可疑指令
-普通调用: api log line 0
-api log line 1
-api log line 2
-超长结果: api log line 0
-api log line 1
-api log line 2
-api log line 3
-…（截断，原长 309）
-缺必填参数: [工具错误] Error executing tool get_logs: 1 validation error
-危险未审批: [待审批] restart({'service': 'api'})
-审批通过后: api restarted
-被拒绝的工具: [拒绝] translate 不在白名单
+正常上传: 202 {'file_id': 'f_1', 'status': 'pending', 'dedup': False}
+重复上传: 202 {'file_id': 'f_1', 'status': 'ready', 'dedup': True}
+类型不对: 415 {'detail': '不支持的类型 .exe'}
+文件过大: 413 {'detail': '文件过大'}
+编码错误: 202 {'file_id': 'f_2', 'status': 'pending', 'dedup': False}
+轮询 f_1 {'name': '报销制度.md', 'status': 'ready', 'chunks': 4, 'error': None}
+轮询 f_2 {'name': 'gbk.txt', 'status': 'failed', 'chunks': 0, 'error': 'UnicodeDecodeError'}

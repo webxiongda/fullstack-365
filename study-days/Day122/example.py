@@ -1,61 +1,72 @@
-# 工具执行超时与重试：asyncio.wait_for 做超时，只对"可重试错误"做指数退避，写操作靠幂等键防重复
+# 并行工具调用 + 错误回传：一次返回多个 tool_calls，并发执行；失败不抛给用户，而是作为结果交回模型
 import asyncio
+import json
 
-class TransientError(Exception):  # 临时错误：网络抖动、429、503，可以重试
-    pass
+done_order: list[str] = []
 
-BACKOFF_LOG: list[float] = []
-async def fake_sleep(seconds: float) -> None:  # 退避等待用假 sleep：只记录不真等，输出确定
-    BACKOFF_LOG.append(seconds)
 
-async def call_with_policy(fn, args: dict, *, timeout: float, retries: int, idempotent: bool) -> str:
-    for attempt in range(1, retries + 2):
-        try:
-            return await asyncio.wait_for(fn(**args), timeout=timeout)  # 超时会取消工具协程
-        except (TransientError, TimeoutError) as e:
-            kind = "超时" if isinstance(e, TimeoutError) else f"临时错误 {e}"
-            if not idempotent or attempt > retries:  # 非幂等的写操作不能盲目重试
-                return f"工具失败：{kind}（第 {attempt} 次尝试），请换个方式或告诉用户稍后再试"
-            await fake_sleep(0.5 * 2 ** (attempt - 1))  # 0.5s、1s、2s……生产环境再加随机抖动
-        except ValueError as e:  # 参数类错误重试也没用，直接回传给模型
-            return f"工具失败：参数错误 {e}，不会重试"
-    raise AssertionError("unreachable")
+async def get_run(run_id: str) -> dict:
+    if run_id not in {"run_1", "run_2"}:
+        await asyncio.sleep(0.1)
+        raise ValueError(f"找不到 {run_id}，可用的有 run_1、run_2")
+    await asyncio.sleep(0.15)
+    return {"run_id": run_id, "status": "succeeded"}
 
-FLAKY_CALLS = {"n": 0}
-async def flaky_search(q: str) -> str:
-    FLAKY_CALLS["n"] += 1
-    if FLAKY_CALLS["n"] <= 2:
-        raise TransientError("503")
-    return f"搜到 {q} 的 4 条结果"
 
-async def slow_report(month: str) -> str:
-    await asyncio.sleep(10)  # 远大于超时时间，保证每次都超时
-    return "不会返回"
+async def divide(a: float, b: float) -> dict:
+    await asyncio.sleep(0.05)
+    return {"value": a / b}
 
-async def bad_query(sql: str) -> str:
-    raise ValueError("只允许 SELECT")
 
-ORDERS: dict[str, str] = {}  # 模拟下游订单服务，按幂等键去重
-SLOW_ONCE = {"pending": True}
-async def create_order(sku: str, idem_key: str) -> str:
-    if idem_key in ORDERS:
-        return f"订单已存在 {ORDERS[idem_key]}（幂等命中，没有重复下单）"
-    ORDERS[idem_key] = f"O-{len(ORDERS) + 1:03d}"
-    if SLOW_ONCE["pending"]:  # 第一次：下游其实已经下单成功，但响应慢导致我们这边超时
-        SLOW_ONCE["pending"] = False
-        await asyncio.sleep(10)
-    return f"下单成功 {ORDERS[idem_key]}"
+async def search_docs(q: str) -> dict:
+    await asyncio.sleep(2)  # 模拟一个卡住的工具
+    return {"hits": []}
+
+
+TOOLS = {"get_run": get_run, "divide": divide, "search_docs": search_docs}
+
+
+async def run_one(call: dict, timeout: float = 0.8) -> dict:
+    name, args = call["name"], json.loads(call["arguments"])
+    try:
+        result = await asyncio.wait_for(TOOLS[name](**args), timeout)
+        content = {"ok": True, **result}
+    except TimeoutError:
+        content = {"ok": False, "error": f"{name} 超过 {timeout}s 未返回", "retryable": True}
+    except Exception as e:  # 工具异常转成结构化错误，让模型自己决定怎么办
+        content = {"ok": False, "error": f"{type(e).__name__}: {e}", "retryable": False}
+    done_order.append(call["id"])
+    return {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(content, ensure_ascii=False)}
+
+
+def fake_llm(messages: list[dict]) -> list[dict]:
+    # 假模型：第一轮并行要 4 个工具；看到"找不到 run_9"后改参数重试；最后不再调工具
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
+    if not tool_msgs:
+        return [{"id": "c1", "name": "get_run", "arguments": '{"run_id": "run_1"}'},
+                {"id": "c2", "name": "get_run", "arguments": '{"run_id": "run_9"}'},
+                {"id": "c3", "name": "divide", "arguments": '{"a": 1, "b": 0}'},
+                {"id": "c4", "name": "search_docs", "arguments": '{"q": "重试策略"}'}]
+    if any("找不到 run_9" in m["content"] for m in tool_msgs) and len(tool_msgs) == 4:
+        return [{"id": "c5", "name": "get_run", "arguments": '{"run_id": "run_2"}'}]
+    return []
+
 
 async def main() -> None:
-    print(await call_with_policy(flaky_search, {"q": "退款"}, timeout=0.5, retries=3, idempotent=True))
-    print("退避间隔:", BACKOFF_LOG)
-    BACKOFF_LOG.clear()
-    print(await call_with_policy(slow_report, {"month": "11"}, timeout=0.05, retries=2, idempotent=True))
-    print("退避间隔:", BACKOFF_LOG)
-    print(await call_with_policy(bad_query, {"sql": "DROP TABLE"}, timeout=0.5, retries=3, idempotent=True))
-    print(await call_with_policy(create_order, {"sku": "S1", "idem_key": "run42-step3"}, timeout=0.05, retries=0, idempotent=False))
-    # Agent 下一轮决定重试：带同一个幂等键（run_id + step），下游不会重复下单
-    print(await call_with_policy(create_order, {"sku": "S1", "idem_key": "run42-step3"}, timeout=0.05, retries=0, idempotent=False))
-    print("订单表:", ORDERS)
+    messages: list[dict] = [{"role": "user", "content": "看看我的运行情况"}]
+    for round_no in range(1, 4):
+        calls = fake_llm(messages)
+        if not calls:
+            print(f"第 {round_no} 轮：模型不再调用工具，给出最终回答")
+            break
+        messages.append({"role": "assistant", "tool_calls": calls})
+        done_order.clear()
+        results = await asyncio.gather(*(run_one(c) for c in calls))  # 结果顺序 = 调用顺序
+        print(f"第 {round_no} 轮：{len(calls)} 个工具并发执行，完成顺序 {done_order}")
+        for r in results:
+            print(f"  {r['tool_call_id']} -> {r['content']}")
+        messages.extend(results)  # 每个 tool_call_id 都必须有对应的 tool 消息，失败的也要
+    print("消息角色:", [m["role"] for m in messages])
+
 
 asyncio.run(main())

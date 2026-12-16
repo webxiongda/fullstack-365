@@ -1,21 +1,21 @@
-# Day 324 · 面试复盘（四）
+# Day 324 · 场景题：线上故障
 
-> 第 47 周 · 投递与面试（二） ｜ 阶段 P6 · 投递与面试
-> 日期：2027-11-02（周二） ｜ 类型：课程日
+> 第 47 周 · 面试冲刺（二） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-11-09（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：用一份"项目深挖面"示例面经做复盘：能顺着"断点续跑"这一个亮点接住 7 层追问，讲清 Checkpoint 存什么、崩溃窗口在哪、幂等键怎么生成、第三方不支持幂等怎么办
+**今天学完你要能做到**：用"止血 → 定位 → 根因 → 复盘"四步答线上故障题，能说出 CPU 100%、OOM、接口变慢的排查命令
 
-**为什么值得学**：项目深挖是转型候选人最容易挂的一轮：面试官会挑简历上最亮的一句往下挖，挖到第三、四层答不出"为什么"，就会被判断为"项目是照着教程做的"
+**为什么值得学**：线上故障题能直接看出你有没有真正维护过系统；先止血再定位是面试官最在意的意识，一上来就说"看日志"会扣分
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 为什么 Checkpoint 不能保证工具不重复？
-2. 幂等键怎么生成？
-3. 项目深挖每个亮点要准备什么？
+1. 线上故障处理四步？
+2. CPU 100% 怎么定位到代码？
+3. 频繁 Full GC 怎么查？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,56 +23,40 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 项目深挖面 | 面试官盯住你简历上的一个项目或一句亮点，一层层追问实现细节、原因和边界 |
-| 崩溃窗口 | "副作用已经发生、但进度还没记下来"的那一小段时间，崩在这里就会重复执行 |
-| 幂等键 | 给每次副作用一个固定编号，同一个编号第二次来就直接返回第一次的结果 |
-| 至少一次 | 保证任务不丢，但可能执行多次；要靠幂等把"多次"变成"效果上一次" |
-| 对账 / 查询确认 | 对方不支持幂等时，重试前先查"上次到底成功没有"，再决定要不要重做 |
+| 老年代 / Full GC | 存活久的对象放老年代；Full GC 回收整个堆，停顿最长 |
+| MAT | 分析堆快照的工具，找出谁占内存最多 |
+| Arthas | 阿里开源的线上诊断工具，不重启就能看线程、方法耗时 |
+| RT | Response Time，接口响应时间 |
+| lag | 消费组落后的消息条数 = 最新位点 - 已消费位点 |
+| top -H 的 PID 列 | 加 -H 后这一列显示的是线程 ID，就是代码里的 tid |
 
-**结论**：项目深挖不怕你没做过所有东西，怕的是**说不清自己做过的东西为什么这样做**。准备方法是：对简历上每个亮点，自己先往下问 5～7 层，每层都准备"**做法 + 原因 + 边界 / 代价**"三句话。下面是一份**为教学整理的示例面经**。
+**先说结论**：线上出故障，**第一件事是恢复服务，不是找原因**。回滚、摘流量、扩容、降级都比定位快，留好现场再慢慢查。
 
-#### 示例面经：Agent 开发岗一面项目深挖（40 分钟）
+**四步框架**：① 止血（回滚最近发布、摘掉异常节点、开降级开关）→ ② 定位（看监控确定时间点和范围，再用命令看现场）→ ③ 根因（找到代码或配置的具体原因，能复现）→ ④ 复盘（补监控告警、加测试、改规范，写故障报告）。
 
-简历原句："基于 LangGraph Checkpoint 实现断点续跑，进程被杀后从最后一步恢复，已执行工具不重复（12 个崩溃场景测试全部通过）"。示例候选人前两层答得很好，第 3 层开始只会说"LangGraph 自带的"，第 5 层答不出，面试官评价"用过但没想透"。
+**常见故障速查**
 
-#### 追问链 + 标准答案
+| 现象 | 先看什么 | 常用命令 / 工具 | 常见根因 |
+| --- | --- | --- | --- |
+| CPU 100% | 哪个线程最忙 | `top -Hp pid` → `printf '%x'` → `jstack`；Arthas `thread -n 3` | 死循环、正则回溯、频繁 GC |
+| 内存涨、频繁 Full GC | GC 频率和老年代占用 | `jstat -gcutil pid 1000`、`jmap -dump` + MAT | 本地缓存无上限、一次查全表、ThreadLocal 没清 |
+| 接口 RT 飙升 | 慢在哪一段 | 链路追踪、慢 SQL 日志、连接池监控 | 缺索引、连接池打满、下游超时没设、锁等待 |
+| Redis 变慢 | 大 key / 热 key | `redis-cli --bigkeys`、`SLOWLOG GET` | 一个 key 存了几 MB、KEYS 命令 |
+| MQ 堆积 | 消费速度和报错 | 消费组 lag 监控 | 消费者报错重试、单条处理太慢 |
 
-| 层 | 追问 | 标准答案（做法 + 原因 + 边界） |
+**连环追问链**（起点："线上某接口突然超时，CPU 100%，你怎么处理"）
+
+| 层 | 追问 | 答题要点 |
 | --- | --- | --- |
-| 1 | 断点续跑怎么做的？ | 每个节点执行完，把 State 和"下一步是谁"写进 Checkpoint（PostgreSQL）；Worker 重启后按 thread_id 读最新 Checkpoint 继续。原因是长任务几十步，从头跑既慢又贵 |
-| 2 | Checkpoint 里存什么？ | 消息历史、业务状态、待执行节点、步数和 token 计数；不存大文件，只存引用。太大会拖慢每一步的写入 |
-| 3 | 工具执行完、Checkpoint 还没写就崩了呢？ | 这就是崩溃窗口：恢复后会**重新执行这一步**，所以必须是"至少一次 + 幂等"。今天的代码演示了这个窗口：没有幂等键时邮件发了 2 封 |
-| 4 | 幂等键怎么生成？ | 用 `run_id + 步骤序号 + 工具名`（必要时加参数哈希），**重放时能算出同一个值**；不能用随机 UUID 或时间戳，否则每次都是新键 |
-| 5 | 第三方 API 不支持幂等键呢？ | 三种办法：① 调用前在本地写"意图记录"，恢复时先**查询对方确认**是否已成功；② 能拿到对方的业务单号就用单号去重；③ 实在不能确认的高危操作（转账、发通知给客户）转人工确认 |
-| 6 | 重放时模型输出不一样怎么办？ | 已完成步骤的模型输出也存在 Checkpoint 里，恢复时**直接用记录**，不重新调用模型；只有崩溃那一步会重新调用，所以这一步之后的路径可能变，这是可接受的 |
-| 7 | 怎么证明它真的可靠？ | 12 个崩溃场景的测试：在每个节点前后注入异常、杀进程，断言恢复后最终状态一致、外部副作用次数等于 1；放进 CI |
+| 1 | 第一步做什么？ | 看是否刚发布过，是就先回滚；否则把异常节点摘出负载均衡，保留现场给排查 |
+| 2 | 怎么找到问题代码？ | top -Hp 找最忙线程 ID，转十六进制，在 jstack 里按 nid 找到线程栈，从上往下找第一行业务代码 |
+| 3 | 栈顶是 GC 线程怎么办？ | 说明是内存问题导致频繁 GC，转去看 jstat 和堆 dump，找占内存最多的对象 |
+| 4 | 找到是正则回溯，怎么修？ | 改写正则去掉嵌套量词，输入先做长度校验；Java 9+ 正则仍可能回溯，关键入口要加超时或用简单字符串判断 |
+| 5 | 怎么防止再发生？ | CPU 和 RT 告警阈值、发布灰度、正则和 SQL 的代码规范检查、写故障复盘并全组分享 |
 
-#### 这份面经暴露的三类问题
+前端类比：页面白屏时先回滚 CDN 上的版本，再用 Sentry 堆栈定位，和后端是一个思路。
 
-| 症状 | 面试官的判断 | 补强 |
-| --- | --- | --- |
-| "LangGraph 自带的" | 只会用框架，不懂原理 | 能脱离框架讲清机制，今天的代码就是不用框架的版本 |
-| 第 5 层沉默 | 没考虑过真实外部系统 | 准备"查询确认 + 人工兜底"的说法和一个例子 |
-| 说不出测试怎么做 | "12 个场景"可能是编的 | 把测试文件名和一个用例背下来，能现场打开仓库 |
-
-#### 自己出追问链的方法
-
-```
-亮点原句：____________________
-第 1 层  怎么做的？           -> 做法
-第 2 层  数据 / 状态长什么样？ -> 数据结构
-第 3 层  最坏情况会怎样？     -> 失败模式（崩溃、并发、超时）
-第 4 层  为什么这样设计？     -> 原因 + 放弃的方案
-第 5 层  外部条件变了呢？     -> 边界（第三方、规模、成本）
-第 6 层  有什么代价？         -> 取舍
-第 7 层  怎么证明？           -> 测试 / 数据 / 线上指标
-```
-
-面试时注意三点：每层先给一句结论再展开；不会的层直说"这一层我没做，我会这样设计……"，比硬编强得多；全程说"我"做了什么，不要说"我们"。
-
-**今天的代码**：不依赖 LangGraph 的最小断点续跑：Checkpoint 只在副作用成功后推进，在"工具执行完、Checkpoint 未写"处注入崩溃。对比开关幂等键时邮件发出的数量。
-
-**面试这样答：**（题目：你的断点续跑怎么保证工具不重复执行？）Checkpoint 只能保证"不丢"，保证不了"不重复"，因为工具执行完、Checkpoint 还没写的时候崩溃，恢复后这一步一定会再执行一次。所以我把语义定成至少一次加幂等：每次工具调用用 run_id、步骤序号和工具名生成幂等键，重放时能算出同一个键，工具层先查键再执行。对不支持幂等的第三方，调用前先记意图，恢复时先查询对方确认；转账这类无法确认的操作转人工。我用 12 个注入崩溃的测试验证，副作用次数都是 1。
+**面试这样答：**"我会先止血：确认是否刚发布，是就回滚；不是就摘掉问题节点、保留现场。然后定位：top -Hp 找到最耗 CPU 的线程，把线程 ID 转十六进制，在 jstack 里找到对应的栈，往下找第一行业务代码。上次我们遇到的是邮箱校验正则回溯，改了正则并加了长度校验。最后补了 CPU 告警和正则规范检查，并写了复盘文档。"
 
 ## 代码：一行一行敲
 
@@ -81,8 +65,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day324_resume_idem.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `CpuTriage.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -93,210 +77,185 @@ node study-days/day.js 324 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day324_resume_idem.py
+java CpuTriage.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 5 | `class Crash` |
-| 10 | `class World` |
-| 15 | `def send_email()` |
-| 28 | `def run()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 项目深挖面最爱问的窗口：工具执行完、Checkpoint 还没写，进程就崩了
-from dataclasses import dataclass, field
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 5～6 行
+#### 第 2 段 · 原文件第 3～12 行
 
-```python
-class Crash(Exception):
-    pass
+```java
+// 线上故障模拟："接口超时 + CPU 100%"的定位过程
+// 真实命令：top -Hp <pid> → printf '%x' <tid> → jstack <pid> | grep -A 10 nid=0x...
+public class CpuTriage {
+    // 第 1 步拿到的 top -H 输出：线程 ID 和 CPU 占用
+    static final String TOP_H = """
+            PID   %CPU  COMMAND
+            23452 97.3  java
+            23410  1.2  java
+            23398  0.4  java
+            """;
 ```
 
-#### 第 3 段 · 原文件第 9～13 行
+#### 第 3 段 · 原文件第 14～20 行
 
-```python
-@dataclass
-class World:
-    """外部世界：真的会产生副作用的系统，例如发邮件、扣配额"""
-    emails: list[str] = field(default_factory=list)
-    seen_keys: dict[str, str] = field(default_factory=dict)  # 幂等键 -> 第一次的结果
+```java
+    // 第 3 步拿到的 jstack 片段（nid 是十六进制的线程 ID）
+    static final String JSTACK = """
+            "http-nio-8080-exec-7" #41 daemon prio=5 nid=0x5b9c runnable
+               at java.util.regex.Pattern$Loop.match(Pattern.java:4785)
+               at java.util.regex.Matcher.matches(Matcher.java:712)
+               at com.demo.UserService.checkEmail(UserService.java:58)
+               at com.demo.UserController.register(UserController.java:31)
 ```
 
-#### 第 4 段 · 原文件第 15～22 行
+#### 第 4 段 · 原文件第 22～25 行
 
-```python
-    def send_email(self, to: str, key: str | None) -> str:
-        if key is not None and key in self.seen_keys:
-            return self.seen_keys[key] + "（幂等命中，未重发）"
-        self.emails.append(to)
-        result = f"sent#{len(self.emails)}"
-        if key is not None:
-            self.seen_keys[key] = result
-        return result
+```java
+            "http-nio-8080-exec-2" #36 daemon prio=5 nid=0x5b72 waiting on condition
+               at sun.misc.Unsafe.park(Native Method)
+               at java.util.concurrent.locks.LockSupport.park(LockSupport.java:175)
+            """;
 ```
 
-#### 第 5 段 · 原文件第 25 行
+#### 第 5 段 · 原文件第 27～32 行
 
-```python
-STEPS = [("plan", ""), ("send_email", "ops@yoke.dev"), ("summarize", "")]
+```java
+    public static void main(String[] args) {
+        // 第 1 步：找最耗 CPU 的线程
+        String[] best = TOP_H.lines().skip(1).map(String::trim).map(l -> l.split("\\s+"))
+                .max(Comparator.comparingDouble(p -> Double.parseDouble(p[1]))).orElseThrow();
+        int tid = Integer.parseInt(best[0]);
+        System.out.println("① 最耗 CPU 的线程：tid=" + tid + "，CPU " + best[1] + "%");
 ```
 
-#### 第 6 段 · 原文件第 28～39 行
+#### 第 6 段 · 原文件第 34～36 行
 
-```python
-def run(run_id: str, ckpt: dict[str, int], world: World, use_key: bool, crash_at: int | None) -> None:
-    start = ckpt.get(run_id, 0)  # 从最后一个已提交的 Checkpoint 继续
-    for i in range(start, len(STEPS)):
-        name, arg = STEPS[i]
-        if name == "send_email":
-            key = f"{run_id}:{i}:send_email" if use_key else None  # 键由 run + 步骤决定，不能随机
-            print(f"  step {i} {name} -> {world.send_email(arg, key)}")
-        else:
-            print(f"  step {i} {name} -> ok")
-        if crash_at == i:
-            raise Crash(f"在 step {i} 之后、写 Checkpoint 之前崩溃")
-        ckpt[run_id] = i + 1  # 副作用成功后才推进 Checkpoint
+```java
+        // 第 2 步：十进制转十六进制，才能在 jstack 里搜到
+        String nid = "nid=0x" + Integer.toHexString(tid);
+        System.out.println("② 转十六进制：" + nid);
 ```
 
-#### 第 7 段 · 原文件第 42～52 行
+#### 第 7 段 · 原文件第 38～46 行
 
-```python
-for use_key in (False, True):
-    print(f"== 幂等键：{'开' if use_key else '关'} ==")
-    ckpt: dict[str, int] = {}
-    world = World()
-    try:
-        run("run-7", ckpt, world, use_key, crash_at=1)
-    except Crash as e:
-        print(f"  💥 {e}，Checkpoint 记录下次从 step {ckpt['run-7']} 开始")
-    print("  -- Worker 重启，从 Checkpoint 恢复 --")
-    run("run-7", ckpt, world, use_key, crash_at=None)
-    print(f"  邮件实际发出 {len(world.emails)} 封")
+```java
+        // 第 3 步：在线程栈里找到这个线程，打印它在干什么
+        List<String> block = new ArrayList<>();
+        boolean in = false;
+        for (String line : JSTACK.lines().toList()) {
+            if (line.startsWith("\"")) in = line.contains(nid);
+            if (in && !line.isBlank()) block.add(line);
+        }
+        System.out.println("③ 线程栈：");
+        block.forEach(l -> System.out.println("   " + l.trim()));
+```
+
+#### 第 8 段 · 原文件第 48～54 行
+
+```java
+        // 第 4 步：从栈顶往下找第一行业务代码
+        String bizFrame = block.stream().filter(l -> l.contains("com.demo")).findFirst().orElse("未找到");
+        System.out.println("④ 第一行业务代码：" + bizFrame.trim());
+        boolean regex = block.stream().anyMatch(l -> l.contains("regex"));
+        System.out.println("⑤ 结论：" + (regex ? "正则回溯爆炸（ReDoS），先限流 / 回滚，再改正则或加长度校验" : "继续看 GC 和锁"));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-== 幂等键：关 ==
-  step 0 plan -> ok
-  step 1 send_email -> sent#1
-  💥 在 step 1 之后、写 Checkpoint 之前崩溃，Checkpoint 记录下次从 step 1 开始
-  -- Worker 重启，从 Checkpoint 恢复 --
-  step 1 send_email -> sent#2
-  step 2 summarize -> ok
-  邮件实际发出 2 封
-== 幂等键：开 ==
-  step 0 plan -> ok
-  step 1 send_email -> sent#1
-  💥 在 step 1 之后、写 Checkpoint 之前崩溃，Checkpoint 记录下次从 step 1 开始
-  -- Worker 重启，从 Checkpoint 恢复 --
-  step 1 send_email -> sent#1（幂等命中，未重发）
-  step 2 summarize -> ok
-  邮件实际发出 1 封
+① 最耗 CPU 的线程：tid=23452，CPU 97.3%
+② 转十六进制：nid=0x5b9c
+③ 线程栈：
+   "http-nio-8080-exec-7" #41 daemon prio=5 nid=0x5b9c runnable
+   at java.util.regex.Pattern$Loop.match(Pattern.java:4785)
+   at java.util.regex.Matcher.matches(Matcher.java:712)
+   at com.demo.UserService.checkEmail(UserService.java:58)
+   at com.demo.UserController.register(UserController.java:31)
+④ 第一行业务代码：at com.demo.UserService.checkEmail(UserService.java:58)
+⑤ 结论：正则回溯爆炸（ReDoS），先限流 / 回滚，再改正则或加长度校验
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# 关闭幂等键时，恢复后邮件一共发了几封？
-```
+线上接口大面积超时，10 分钟前刚发布过新版本。第一步应该？
 
-- A. 0 封
-- B. 1 封
-- C. 2 封
-- D. 3 封
+- A. 登录机器看日志找原因
+- B. 先回滚，恢复后再排查
+- C. 加机器扩容
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。崩溃发生在 send_email 之后、写 Checkpoint 之前，恢复时从 step 1 重跑，再发一封，共 2 封。
+**正确答案：B**。刚发布过就优先回滚，这是最快的止血手段；排查可以在恢复后进行。
 
 </details>
 
 ### 2. 先作答
 
-下面哪个适合作为工具调用的幂等键？
+top -H 显示线程 ID 为 23452，在 jstack 里要搜什么？
 
-- A. uuid4()
-- B. 当前时间戳
-- C. run_id + 步骤序号 + 工具名
-- D. 模型返回的 tool_call id（每次调用都不同）
+- A. tid=23452
+- B. nid=0x5b9c
+- C. pid=23452
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。幂等键必须在重放时能重新算出同一个值；随机值和时间戳每次都变，起不到去重作用。
+**正确答案：B**。jstack 里 nid 是十六进制的系统线程 ID，23452 转成十六进制是 5b9c。
 
 </details>
 
 ### 3. 先作答
 
-对方 API 不支持幂等键，恢复时这一步怎么处理最稳？
+jstat 显示老年代占用 99%，每几秒一次 Full GC。下一步最该做什么？
 
-- A. 直接重试
-- B. 直接跳过
-- C. 先查询对方确认上次是否成功，高危且无法确认的转人工
-- D. 把超时调大
-
-<details><summary>答案与解析</summary>
-
-**正确答案：C**。"查询确认 + 人工兜底"，直接重试可能重复，直接跳过可能漏做。
-
-</details>
-
-### 4. 先作答
-
-恢复时，已完成步骤的模型输出应该怎么处理？
-
-- A. 重新调用模型生成
-- B. 用 Checkpoint 里记录的输出
-- C. 随机选一个
-- D. 丢弃
+- A. 调大 CPU
+- B. dump 堆内存，用 MAT 找占用最多的对象
+- C. 重启就行，不用查
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。重放已完成步骤要用记录，保证路径确定、不重复花钱；只有崩溃那一步会重新调用。
+**正确答案：B**。老年代满说明有对象一直回收不掉，要找到是谁持有了它们；只重启会再次发生。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 为什么 Checkpoint 不能保证工具不重复？</summary>
+<details><summary>1. 线上故障处理四步？</summary>
 
-工具执行完、Checkpoint 未写时崩溃，恢复会重跑这一步；所以语义是至少一次，靠幂等键把重复变成无副作用。
-
-</details>
-
-<details><summary>2. 幂等键怎么生成？</summary>
-
-run_id + 步骤序号 + 工具名（必要时加参数哈希），重放能算出同一个值，不能用随机数或时间戳。
+止血（回滚 / 摘流量 / 降级）→ 定位（监控 + 现场命令）→ 根因（可复现）→ 复盘（告警、测试、规范）。
 
 </details>
 
-<details><summary>3. 项目深挖每个亮点要准备什么？</summary>
+<details><summary>2. CPU 100% 怎么定位到代码？</summary>
 
-自己往下问 5～7 层，每层准备做法、原因、边界 / 代价三句话，最后一层是测试或数据证据。
+top -Hp 找最忙线程 → printf 转十六进制 → jstack 按 nid 找线程栈 → 找第一行业务代码；也可以用 Arthas thread -n 3。
+
+</details>
+
+<details><summary>3. 频繁 Full GC 怎么查？</summary>
+
+jstat 看老年代和 GC 频率，jmap dump 堆用 MAT 找大对象；常见是缓存无上限、一次查全表。
 
 </details>
 
 ## 动手任务
 
-① 从你的简历挑 2 个最亮的句子，按"自己出追问链"模板各写 7 层，每层 3 句话；② 标出你答得最虚的一层，去仓库里找到对应的代码或测试文件路径，写在旁边；③ 把今天代码的 `STEPS` 改成你项目里真实的一个流程（例如"建沙箱 → 部署 → 发通知"），把崩溃点移到不同步骤再跑，看幂等键在哪一步起作用。交付：`docs/interview/review-04-deep-dive.md`（私有笔记）+ 修改后代码的运行输出。
+① 运行 `CpuTriage.java`，把 TOP_H 里最忙的线程改成 23410，先预测会定位到哪个线程、结论是什么，再运行。② 在 `interview/incidents.md` 里用"止血 → 定位 → 根因 → 复盘"写一次你真实经历过的线上故障（前端白屏也算），结果要有影响时长和影响人数。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位 Agent 平台方向的技术面试官，正在做 30 分钟的项目深挖。我的简历原句是："（粘贴一句亮点）"。规则：只围绕这一句往下追问，至少 6 层，从"怎么做的"一直问到"怎么证明"；每次只问一个问题，我答完后你只说"继续"或追问下一层，不要提示、不要给标准答案；如果我说"我们"而不是"我"，或者答案里没有原因和代价，请当场指出。结束后告诉我答到第几层开始变虚，以及你作为面试官会怎么判断我的真实水平。
+你是字节的后端面试官，请给我出一道线上故障题（从 CPU 100%、频繁 Full GC、接口 RT 飙升、MQ 堆积里随机选），描述现象但不说原因。我每说一步操作，你告诉我"执行这条命令后看到了什么"，直到我找到根因。如果我没有先止血，请直接指出。最后评价我的排查顺序。
 ```
 
 ## 完成标准（今天算学会的证据）

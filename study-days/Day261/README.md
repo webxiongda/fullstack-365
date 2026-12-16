@@ -1,21 +1,20 @@
-# Day 261 · 设计多 Agent 任务调度系统
+# Day 261 · Agent 事件协议设计
 
-> 第 38 周 · 系统设计（下） ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-08-31（周二） ｜ 类型：课程日
+> 第 38 周 · 实时通信与 Generative UI ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-09-07（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能设计一个多 Agent 任务调度系统：把任务建成 DAG，按依赖、优先级和每类 Agent 的并发上限派发，处理重试、死信、取消和超时，并说清调度器自己怎么高可用
+**今天学完你要能做到**：能设计一套 Agent 执行事件协议：统一信封（版本、run_id、seq、step_id、type）+ 按 type 区分的载荷，用 Pydantic 判别联合校验，并说清版本兼容和序号的规则
 
-**为什么值得学**：多 Agent 协作落到工程上就是一个调度问题：研发 Agent 要等调研 Agent，测试 Agent 只有一个池子，线上故障要插队；面试官想听你把第 23、24 周的模式和第 28 周的调度结合起来
+**为什么值得学**：事件协议是 Agent 后端和前端之间的"合同"，面试官会追问"字段怎么设计、加新类型老前端会不会崩、怎么知道丢了事件"；M38 的断线补发、可视化、审批都建立在它上面
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 多 Agent 调度的四个决策维度？
-2. 优先级反转和饥饿怎么处理？
-3. 调度器怎么做高可用？
+1. Agent 事件信封里有哪些字段，各自干什么？
+2. 事件协议的兼容规则？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,71 +22,60 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| DAG | 有向无环图：任务之间的依赖关系，"写接口"要等"调研"完成 |
-| 就绪队列 | 依赖都满足、可以开始的任务，按优先级排好 |
-| Agent 池 | 同一类 Agent 的并发上限，比如 coder 池只有 1 个（贵模型 / 同一个代码仓库） |
-| 死信 Dead Letter | 重试多次仍失败的任务，放到一边等人处理，不再自动重试 |
-| 非抢占调度 | 正在跑的任务不打断，高优先级任务在下一个空位优先拿到 |
+| 事件信封（Envelope） | 每条事件都有的公共字段：版本、run_id、seq、step_id、type，像快递单的统一面单 |
+| 判别联合（Discriminated Union） | 用一个字段（这里是 type）决定剩下的字段长什么样。TS 里的 `type A = {type:"x"} \| {type:"y"}` 就是它 |
+| seq | 同一个 Run 内严格递增的序号，由服务端写入事件日志时分配，用来排序、去重、发现丢失 |
+| 增量事件（delta） | 只发"新增的那一点"，比如 LLM 新吐出的两个字，前端自己拼 |
+| 向前兼容 | 老版本前端遇到新版本服务端多出来的类型或字段，能跳过而不是崩溃 |
+| TypeAdapter | Pydantic 2 里给"不是 BaseModel 的类型"（比如联合类型）做校验和生成 JSON Schema 的工具 |
 
-**结论**：多 Agent 调度 = **DAG 依赖**决定"能不能开始"，**优先级**决定"谁先开始"，**Agent 池**决定"能同时跑几个"，**重试 / 死信 / 超时**决定"失败了怎么办"。调度器只做决策，状态全部落库，调度器挂了换一个实例从库里恢复。
+**结论**：事件协议 = **统一信封 + 按 type 区分的载荷**。信封里最关键的是 **seq**：前端靠它排序、去重、发现丢失，断线时靠它续传。协议要能**加类型、加字段而不升版本**，老前端遇到不认识的类型就跳过；只有删字段、改字段含义才升 `v`。
 
-**1. 需求澄清**
+**1. YokeAgent 的事件清单**
 
-- 任务从哪来？由 Planner Agent 动态生成 DAG（第 23 周），还是预定义的工作流？DAG 执行中能不能新增节点？
-- 有哪些 Agent 类型，每类的资源约束是什么（模型额度、沙箱数量、同一仓库只能一个人改）？
-- 优先级怎么定：线上故障 P0、用户交互任务 P1、批量任务 P2？是否允许抢占？
-- 规模：同时活跃多少个 DAG、每个 DAG 多少节点？
+| type | 什么时候发 | 关键载荷 |
+| --- | --- | --- |
+| run.started | Run 开始 | task、agent 名称 |
+| step.started / step.finished | 一个步骤（一次思考或一次工具调用）开始 / 结束 | step_id、name；finished 带 status 和完整输出摘要 |
+| llm.delta | 模型每吐出一段文字 | text（只有增量） |
+| tool.called / tool.result | 调用工具 / 工具返回 | tool、args；result 太大时只发摘要 + 详情链接 |
+| approval.requested / approval.resolved | 需要人工审批 / 审批完成 | approval_id、risk、action；resolved 带结果和审批人 |
+| run.finished | Run 结束 | status：succeeded / failed / cancelled，失败带错误码 |
 
-**2. 容量估算**：假设同时 2000 个活跃 DAG、平均 8 个节点、节点平均 60 秒。节点完成速率约 2000 × 8 ÷（8 × 60）≈ 33 个/秒（每个 DAG 串并行混合，这里粗算按串行），每次完成触发一次"找新就绪节点"的调度决策，单个调度器每秒处理几千次没问题，**瓶颈仍在各 Agent 池背后的模型和沙箱**。存储：节点状态表 2000 × 8 = 1.6 万行活跃数据，很小，历史 DAG 归档。
+**2. 设计规则**
 
-**3. 架构**
+- **seq 由服务端分配，不用时间戳**：时间戳会重复、多台机器时钟不一致，没法判断"中间有没有漏"。seq 是写入事件日志（数据库表或 Redis Stream）时生成的，`(run_id, seq)` 唯一。
+- **增量 + 定期完整值**：`llm.delta` 只发增量，省带宽；但 `step.finished` 里再带一次完整输出。这样前端就算漏了几个 delta，步骤结束时也能纠正。前端类比：WebSocket 协同里的 op + 定期快照。
+- **type 用"名词.动词"**：`tool.called`、`approval.resolved`，按前缀就能分组订阅、分组展示。
+- **step_id 建立层级**：delta、tool 事件都挂在某个 step 下，前端才能把它们放进同一个可展开的卡片里。多 Agent 时再加 `agent_id`、`parent_step_id`。
+- **大载荷不进事件**：工具返回 2MB 的 JSON 时，事件里只放摘要和 `/runs/r1/steps/s2/output` 链接，用户点开再拉。
+- **脱敏**：事件会被存储、回放、推给多个页面，密钥、手机号在服务端出口就要打码。
 
-| 组件 | 职责 |
-| --- | --- |
-| DAG 存储 | PostgreSQL：dag、dag_node、dag_edge，节点状态机 pending → ready → running → done / failed / dead |
-| 调度器 | 监听"节点完成"事件 → 检查下游依赖 → 新就绪节点进优先级队列 → 按池子容量派发 |
-| 就绪队列 | 按 (优先级, 就绪时间) 排序；每个 Agent 池一个队列，避免一个池满了堵住其他池 |
-| Agent Worker | 按类型分池：researcher、coder、tester；领取时检查池子容量（Redis 计数或 PG 行锁） |
-| 重试与死信 | 失败后指数退避重新进就绪队列；超过次数进死信并通知人；下游节点标记 blocked |
+**3. 服务端：Pydantic 判别联合（以 pydantic 2.14.4 为准）**
 
-**4. 数据模型**
+今天的代码用 `Annotated[Union[...], Field(discriminator="type")]` 定义事件，`TypeAdapter(Event).validate_json(raw)` 按 type 直接选中对应的模型校验，报错信息也会精确到 `('approval.requested', 'risk')`。`adapter.json_schema()` 能导出 JSON Schema，再用 `json-schema-to-typescript` 生成前端类型，前后端共用一个定义。**服务端出口必须校验**，别让一条坏事件推到所有前端。
+
+**4. 前端：TS 类型（参考）**
 
 ```
-dag(id, tenant_id, root_run_id, priority, status, created_at)
-dag_node(id, dag_id, name, agent_type, status, attempts, max_attempts,
-         ready_at, started_at, finished_at, output_ref)
-dag_edge(dag_id, from_node, to_node)
--- 找新就绪节点：所有上游都 done 的 pending 节点
-SELECT n.id FROM dag_node n
-WHERE n.dag_id = :dag AND n.status = 'pending'
-  AND NOT EXISTS (SELECT 1 FROM dag_edge e JOIN dag_node u ON u.id = e.from_node
-                  WHERE e.to_node = n.id AND u.status <> 'done');
+type Envelope = { v: 1; run_id: string; seq: number; step_id?: string }
+type AgentEvent = Envelope & (
+  | { type: 'run.started'; task: string }
+  | { type: 'llm.delta'; text: string }
+  | { type: 'tool.called'; tool: string; args: Record<string, unknown> }
+  | { type: 'approval.requested'; approval_id: string; risk: 'low' | 'high' }
+  | { type: 'run.finished'; status: 'succeeded' | 'failed' | 'cancelled' }
+)
+// switch (ev.type) 里 TS 会自动收窄类型，default 分支什么都不做 = 跳过未知类型
 ```
 
-**5. 关键流程（今天的代码）**
+**5. 读懂今天的输出**
 
-1. t=0 只有"调研登录方案"没有依赖，researcher 池开始跑。
-2. t=2 调研完成，"写登录接口"和"写登录页面"同时就绪，但 **coder 池只有 1 个**，按就绪顺序先跑接口。
-3. t=3 线上 Bug（P0）到达并就绪，排在就绪队列里。
-4. t=5 接口写完，coder 空出来：P0 的"修线上 Bug"**插到了"写登录页面"前面**（非抢占：没有打断正在写的接口）。
-5. t=7 修复完成，tester 池跑"验证修复"，coder 池跑"写登录页面"，两个池子并行。
-6. t=11 登录测试第 1 次失败（不稳定测试），退避 1 秒后 t=12 重试，t=14 通过。P0 从到达到验证完用了 5 秒。
+- `seq=5 跳过未知类型 step.usage`：服务端新版本加了类型，老前端跳过，不崩。所以前端判断要先看 type 在不在已知列表里，**别对未知类型抛异常**。
+- `序号跳跃 5 -> 7`：seq=6 丢了。前端发现后应该带 `Last-Event-ID=5` 重连补发（第 262 天）。
+- `seq=8 校验失败 ... literal_error`：risk 传了 `urgent`，不在允许值里。这是服务端的 bug，前端跳过这条并上报监控。
 
-**6. 扩展与故障**
-
-- **调度器单点**：多实例，用 PG advisory lock 或租约选主；或者无主设计，每个实例用 `SKIP LOCKED` 抢就绪节点。
-- **优先级反转**：P0 依赖一个 P2 节点，P2 一直排不上。解决：把优先级沿依赖向上游传递（P0 的上游临时提升为 P0）。
-- **饥饿**：P2 任务一直被插队。解决：等待时间越长优先级越高（aging），或者给低优先级保留一定比例的槽位。
-- **取消**：取消一个 DAG 时，未开始的节点标 cancelled，正在跑的发取消信号（第 28 周的取消传播）。
-- **死信影响下游**：节点进死信后下游标 blocked，DAG 状态 partial_failed，人工修复后可以从该节点重跑。
-
-**7. 面试官追问**
-
-- "为什么不直接用 Airflow？"→ Airflow 的 DAG 是预定义、按批调度的；Agent 的 DAG 由 Planner 运行时生成，节点秒级到分钟级，还要和审批、模型限额联动，用通用工作流引擎（Temporal）+ 自己的调度策略更合适。
-- "Planner 生成的图有环怎么办？"→ 入库前做拓扑排序校验，有环就拒绝并把错误交回 Planner 重规划（第 23 周）。
-- "重试会不会造成重复副作用？"→ 节点执行带幂等键 dag_id:node_id:attempt 之外的业务键，副作用工具查账本（第 256 天）。
-
-**面试这样答：**我把多 Agent 任务建成 DAG 存在 PostgreSQL 里，每个节点有状态机。调度器监听节点完成事件，找出上游全部完成的节点放进就绪队列，按优先级和就绪时间排序，再按每类 Agent 池的并发上限派发，比如 coder 池只有 1 个时，P0 故障会在下一个空位插到普通任务前面，但不打断正在跑的任务。失败节点指数退避重试，超过次数进死信、下游标记 blocked 并通知人。另外要处理优先级反转和饥饿：优先级沿依赖向上游传递，等待久的任务逐步提高优先级。调度器多实例部署，用 SKIP LOCKED 抢就绪节点，状态都在库里。
+**面试这样答：**我的事件协议分两层：统一信封有版本号、run_id、seq、step_id 和 type，载荷按 type 区分，服务端用 Pydantic 判别联合在出口校验，再导出 JSON Schema 生成前端 TS 类型。seq 是写事件日志时分配的、同一个 Run 内严格递增，前端用它排序、去重、发现丢失，断线时用它续传。兼容规则是加类型、加字段不升版本，前端跳过未知类型；删字段、改含义才升版本。LLM 输出发增量，步骤结束时再带一次完整值，漏了 delta 也能纠正。
 
 ## 代码：一行一行敲
 
@@ -97,7 +85,7 @@ WHERE n.dag_id = :dag AND n.status = 'pending'
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day261_dag_scheduler.py` | **你的练习文件**，从空行开始自己敲 |
+| `day219_event_protocol.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -108,223 +96,256 @@ node study-days/day.js 261 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day261_dag_scheduler.py
+uv run --no-project --python 3.12 --with pydantic==2.14.4 python day219_event_protocol.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 9 | `class Task` |
+| 7 | `class Base` |
+| 13 | `class RunStarted` |
+| 17 | `class StepStarted` |
+| 21 | `class LlmDelta` |
+| 25 | `class ToolCalled` |
+| 30 | `class ApprovalRequested` |
+| 35 | `class RunFinished` |
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 13 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 多 Agent 任务调度：DAG 依赖 + 优先级 + 按 Agent 类型限并发 + 失败重试（按秒推进的确定性模拟）
-import heapq
-from dataclasses import dataclass, field
+# Agent 事件协议：统一信封 + 按 type 区分的 payload（Pydantic 判别联合），校验、序号检查、未知类型兼容
+import json
+from typing import Annotated, Literal, Union
 ```
 
 #### 第 2 段 · 原文件第 5 行
 
 ```python
-POOLS = {"researcher": 2, "coder": 1, "tester": 1}     # 每类 Agent 同时最多跑几个
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 ```
 
-#### 第 3 段 · 原文件第 8～17 行
+#### 第 3 段 · 原文件第 7～11 行
 
 ```python
-@dataclass
-class Task:
+class Base(BaseModel):
+    v: Literal[1] = 1            # 协议版本，破坏性变更才升级
+    run_id: str
+    seq: int = Field(ge=1)       # 同一个 Run 内严格递增，断线补发靠它
+    step_id: str | None = None
+```
+
+#### 第 4 段 · 原文件第 13～15 行
+
+```python
+class RunStarted(Base):
+    type: Literal["run.started"]
+    task: str
+```
+
+#### 第 5 段 · 原文件第 17～19 行
+
+```python
+class StepStarted(Base):
+    type: Literal["step.started"]
     name: str
-    agent: str
-    cost: int                       # 需要几秒
-    prio: int                       # 数字越小越优先：0 = P0 线上故障
-    deps: list[str] = field(default_factory=list)
-    arrive: int = 0
-    fail_times: int = 0             # 假设前几次会失败（模拟不稳定的测试）
-    attempts: int = 0
 ```
 
-#### 第 4 段 · 原文件第 20～35 行
+#### 第 6 段 · 原文件第 21～23 行
 
 ```python
-TASKS = [
-    Task("调研登录方案", "researcher", 2, 2),
-    Task("写登录接口", "coder", 3, 2, ["调研登录方案"]),
-    Task("写登录页面", "coder", 2, 2, ["调研登录方案"]),
-    Task("登录测试", "tester", 2, 2, ["写登录接口", "写登录页面"], fail_times=1),
-    Task("修线上 Bug", "coder", 2, 0, arrive=3),
-    Task("验证修复", "tester", 1, 0, ["修线上 Bug"], arrive=3),
+class LlmDelta(Base):
+    type: Literal["llm.delta"]
+    text: str                    # 只发增量，前端自己拼
+```
+
+#### 第 7 段 · 原文件第 25～28 行
+
+```python
+class ToolCalled(Base):
+    type: Literal["tool.called"]
+    tool: str
+    args: dict
+```
+
+#### 第 8 段 · 原文件第 30～33 行
+
+```python
+class ApprovalRequested(Base):
+    type: Literal["approval.requested"]
+    approval_id: str
+    risk: Literal["low", "high"]
+```
+
+#### 第 9 段 · 原文件第 35～37 行
+
+```python
+class RunFinished(Base):
+    type: Literal["run.finished"]
+    status: Literal["succeeded", "failed", "cancelled"]
+```
+
+#### 第 10 段 · 原文件第 39～42 行
+
+```python
+Event = Annotated[Union[RunStarted, StepStarted, LlmDelta, ToolCalled, ApprovalRequested, RunFinished],
+                  Field(discriminator="type")]
+adapter = TypeAdapter(Event)
+KNOWN = {"run.started", "step.started", "llm.delta", "tool.called", "approval.requested", "run.finished"}
+```
+
+#### 第 11 段 · 原文件第 44～53 行
+
+```python
+WIRE = [
+    {"run_id": "r1", "seq": 1, "type": "run.started", "task": "退掉订单 42"},
+    {"run_id": "r1", "seq": 2, "type": "step.started", "step_id": "s1", "name": "思考"},
+    {"run_id": "r1", "seq": 3, "type": "llm.delta", "step_id": "s1", "text": "先查"},
+    {"run_id": "r1", "seq": 4, "type": "llm.delta", "step_id": "s1", "text": "订单"},
+    {"run_id": "r1", "seq": 5, "type": "step.usage", "step_id": "s1", "tokens": 88},   # 新版服务端加的类型
+    {"run_id": "r1", "seq": 7, "type": "tool.called", "step_id": "s2", "tool": "refund", "args": {"id": 42}},
+    {"run_id": "r1", "seq": 8, "type": "approval.requested", "step_id": "s2", "approval_id": "a1", "risk": "urgent"},
+    {"run_id": "r1", "seq": 9, "type": "run.finished", "status": "succeeded"},
 ]
-by_name = {t.name: t for t in TASKS}
-done: set[str] = set()
-ready: list[tuple[int, int, str]] = []       # (优先级, 进入就绪的顺序, 任务名)
-running: dict[str, int] = {}                 # 任务名 -> 结束时间
-queued: set[str] = set()
-finish: dict[str, int] = {}
-seq, t, MAX_ATTEMPTS = 0, 0, 3
-while len(done) < len(TASKS):
 ```
 
-#### 第 5 段 · 原文件第 36～51 行
+#### 第 12 段 · 原文件第 55～70 行
 
 ```python
-    for name, end in sorted(running.items()):
-        if end == t:
-            task = by_name[name]
-            del running[name]
-            if task.attempts <= task.fail_times and task.attempts < MAX_ATTEMPTS:
-                print(f"t={t:>2} ✗ {name} 第 {task.attempts} 次失败，1 秒后重试")
-                task.arrive, queued = t + 1, queued - {name}     # 退避 1 秒后重新进就绪队列
-            else:
-                done.add(name)                                   # 超过重试次数的进死信，这里也算结束
-                finish[name] = t
-                print(f"t={t:>2} {'☠ 进死信' if task.attempts <= task.fail_times else '✓'} {name}")
-    for task in TASKS:                       # 依赖全部完成 + 已到达，才进入就绪队列
-        if task.name not in done | queued | running.keys() and task.arrive <= t and set(task.deps) <= done:
-            heapq.heappush(ready, (task.prio, seq, task.name))
-            queued.add(task.name)
-            seq += 1
+last_seq, text = 0, ""
+for raw in map(json.dumps, WIRE):                      # 模拟从 SSE 的 data 里拿到的字符串
+    msg = json.loads(raw)
+    if msg["seq"] != last_seq + 1:
+        print(f"⚠ 序号跳跃 {last_seq} -> {msg['seq']}，需要按 Last-Event-ID 补发")
+    last_seq = msg["seq"]
+    if msg["type"] not in KNOWN:                       # 向前兼容：老前端遇到新类型跳过，不崩
+        print(f"seq={msg['seq']} 跳过未知类型 {msg['type']}")
+        continue
+    try:
+        ev = adapter.validate_json(raw)
+    except ValidationError as e:
+        err = e.errors()[0]
+        print(f"seq={msg['seq']} 校验失败 {err['loc']} {err['type']}")
+        continue
+    if isinstance(ev, LlmDelta):
 ```
 
-#### 第 6 段 · 原文件第 52～66 行
+#### 第 13 段 · 原文件第 71～74 行
 
 ```python
-    skipped = []
-    while ready:                             # 按优先级派发，池子满了的先放一边
-        prio, s, name = heapq.heappop(ready)
-        task = by_name[name]
-        busy = sum(by_name[r].agent == task.agent for r in running)
-        if busy >= POOLS[task.agent]:
-            skipped.append((prio, s, name))
-            continue
-        task.attempts += 1
-        running[name] = t + task.cost
-        print(f"t={t:>2} ▶ {name}（{task.agent}，P{prio}）")
-    for item in skipped:
-        heapq.heappush(ready, item)
-    t += 1
-print(f"全部完成用时 {t - 1} 秒；P0 故障 t=3 到达，t={finish['验证修复']} 验证完，插在了「写登录页面」前面")
+        text += ev.text
+    print(f"seq={ev.seq} {type(ev).__name__} ok")
+print("拼好的文本:", text)
+print("JSON Schema 里的类型:", sorted(adapter.json_schema()["discriminator"]["mapping"]))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-t= 0 ▶ 调研登录方案（researcher，P2）
-t= 2 ✓ 调研登录方案
-t= 2 ▶ 写登录接口（coder，P2）
-t= 5 ✓ 写登录接口
-t= 5 ▶ 修线上 Bug（coder，P0）
-t= 7 ✓ 修线上 Bug
-t= 7 ▶ 验证修复（tester，P0）
-t= 7 ▶ 写登录页面（coder，P2）
-t= 8 ✓ 验证修复
-t= 9 ✓ 写登录页面
-t= 9 ▶ 登录测试（tester，P2）
-t=11 ✗ 登录测试 第 1 次失败，1 秒后重试
-t=12 ▶ 登录测试（tester，P2）
-t=14 ✓ 登录测试
-全部完成用时 14 秒；P0 故障 t=3 到达，t=8 验证完，插在了「写登录页面」前面
+seq=1 RunStarted ok
+seq=2 StepStarted ok
+seq=3 LlmDelta ok
+seq=4 LlmDelta ok
+seq=5 跳过未知类型 step.usage
+⚠ 序号跳跃 5 -> 7，需要按 Last-Event-ID 补发
+seq=7 ToolCalled ok
+seq=8 校验失败 ('approval.requested', 'risk') literal_error
+seq=9 RunFinished ok
+拼好的文本: 先查订单
+JSON Schema 里的类型: ['approval.requested', 'llm.delta', 'run.finished', 'run.started', 'step.started', 'tool.called']
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-# 运行今天的代码，t=5 写登录接口完成后，coder 池接着跑的是？
+# 运行今天的代码，seq=8 那条为什么校验失败？
 
-- A. 写登录页面（P2）
-- B. 修线上 Bug（P0）
-- C. 登录测试
+- A. seq 不连续
+- B. risk 的值 'urgent' 不在 Literal['low', 'high'] 里
+- C. approval_id 缺失
+- D. type 是未知类型
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。"写登录页面"t=2 就绪、"修线上 Bug"t=3 就绪，但 P0 优先级更高，在 coder 空出来时先拿到。
+**正确答案：B**。错误位置是 ('approval.requested', 'risk')，类型 literal_error。
 
 </details>
 
 ### 2. 先作答
 
-# "登录测试"第 1 次失败后，什么时候重新开始？
+为什么用服务端分配的 seq，而不是事件的时间戳来排序和续传？
 
-- A. t=11
-- B. t=12
-- C. t=14
+- A. 时间戳太长
+- B. 时间戳会重复、多机时钟不一致，没法判断中间漏没漏
+- C. JSON 不支持时间
+- D. 浏览器不支持
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。t=11 失败，arrive 设为 t+1，t=12 重新进入就绪队列并立即派发，t=14 完成。
+**正确答案：B**。seq 连续递增，跳号就说明丢了，这是时间戳给不了的。
 
 </details>
 
 ### 3. 先作答
 
-# 最后一行打印的总用时是？
+服务端新增了事件类型 step.usage，老版本前端最好怎么处理？
 
-- A. 全部完成用时 14 秒
-- B. 全部完成用时 12 秒
-- C. 全部完成用时 16 秒
+- A. 抛异常，提示用户刷新
+- B. 跳过它，继续处理后面的事件
+- C. 断开 SSE 重连
+- D. 把整个 Run 标记为失败
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。最后一个节点"登录测试"在 t=14 完成。
+**正确答案：B**。加类型属于兼容变更，老前端忽略未知类型即可，今天输出里 seq=5 就是这样。
 
 </details>
 
 ### 4. 先作答
 
-P0 任务依赖一个 P2 节点，P2 节点一直被别的 P1 任务插队，这叫什么问题？
+为什么 llm.delta 只发增量，step.finished 里还要再带一次完整输出？
 
-- A. 饥饿
-- B. 优先级反转
-- C. 死锁
+- A. 重复发更保险，没有别的原因
+- B. 前端漏掉几个 delta 时，步骤结束能用完整值纠正，刷新页面也能直接用
+- C. 为了让 seq 变大
+- D. 浏览器要求
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。高优先级任务被低优先级依赖拖住，解决方法是把优先级沿依赖向上游传递。
+**正确答案：B**。增量省带宽，完整值保证最终一致。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 多 Agent 调度的四个决策维度？</summary>
+<details><summary>1. Agent 事件信封里有哪些字段，各自干什么？</summary>
 
-DAG 依赖决定能不能开始；优先级决定谁先开始；Agent 池容量决定能同时跑几个；重试、死信、超时决定失败了怎么办。
-
-</details>
-
-<details><summary>2. 优先级反转和饥饿怎么处理？</summary>
-
-反转：把高优先级沿依赖传递给上游节点；饥饿：按等待时间逐步提高优先级（aging）或给低优先级保留槽位。
+v 协议版本；run_id 属于哪个 Run；seq 排序、去重、续传；step_id 挂到哪个步骤；type 决定载荷结构。
 
 </details>
 
-<details><summary>3. 调度器怎么做高可用？</summary>
+<details><summary>2. 事件协议的兼容规则？</summary>
 
-状态全部落库，调度器无状态多实例；用 SKIP LOCKED 抢就绪节点或租约选主，挂了别的实例从库里继续。
+加类型、加可选字段不升版本，前端跳过未知类型；删字段、改字段含义才升 v，并让新旧版本共存一段时间。
 
 </details>
 
 ## 动手任务
 
-1. 给今天的代码加"优先级继承"：新增一个 P0 任务"发布热修复"，依赖"写登录页面"（P2）。让被依赖的节点临时继承 P0，打印前后的派发顺序对比。
-2. 把"登录测试"的 `fail_times` 改成 5，确认它在第 3 次失败后进入死信、程序能正常结束。
-3. 写一段 SQL：找出某个 DAG 里所有"上游全部完成"的 pending 节点（参考上面的 pre）。
-
-交付：两段修改后的代码输出、SQL。
+给今天的协议补两个事件类型：`tool.result`（带 `summary` 和 `detail_url`）和 `step.finished`（带 `status` 和完整 `output`），在 WIRE 里各加一条并让校验通过。然后把 `adapter.json_schema()` 打印出来存成 `events.schema.json`，手写（或用 json-schema-to-typescript 生成）对应的 TS 类型。交付：代码 + schema 文件 + TS 类型。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在练系统设计题"设计多 Agent 任务调度系统"，下面是我的 DAG 数据模型、调度流程和失败处理（粘贴）。请你扮演面试官，从这几个角度连环追问：Planner 动态生成的 DAG 怎么校验、Agent 池容量怎么跨机器控制、优先级反转和饥饿、取消一个跑了一半的 DAG、调度器宕机。每次只问一个问题，我答完你只说缺了什么，不给完整答案。
+我给 Agent 执行过程设计了一套事件协议（下面粘贴 Pydantic 定义和事件清单）。请你扮演前端负责人来挑刺：从断线补发、前端渲染、版本升级、多 Agent 嵌套、大载荷、敏感数据这几个角度，每次提一个"这个协议在某场景下会出问题"的质疑，让我自己想怎么改。不要直接给出改好的协议。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 261 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

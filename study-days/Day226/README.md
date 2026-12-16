@@ -1,20 +1,21 @@
-# Day 226 · Agent 配置与灰度发布
+# Day 226 · RBAC 权限与多租户数据隔离
 
-> 第 33 周 · 版本与配置管理 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-27（周二） ｜ 类型：课程日
+> 第 33 周 · 鉴权与 Redis ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-03（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能把 Prompt、模型、工具、参数合成一份"Agent 配置快照"整体版本化，并用确定的哈希分桶做灰度：同一用户永远同一桶、放量时老用户不掉出、每次灰度换 salt
+**今天学完你要能做到**：能用 RBAC 设计角色和权限，并在 repository 层统一做多租户隔离，杜绝越权
 
-**为什么值得学**："新版 Agent 怎么上线、怎么控制影响面"是 Agent 平台研发岗的高频题；灰度分桶写错（用了内置 hash、每次随机）是线上真实踩过的坑，M33 的按比例灰度就靠今天这套
+**为什么值得学**：企业级平台第一道红线就是"A 公司看不到 B 公司的数据"；越权漏洞（IDOR）是安全面试和 Code Review 的高频点
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 灰度分桶怎么写，为什么？
-2. 为什么版本化的单位是整份 Agent 配置？
+1. RBAC 是什么，代码里应该检查什么？
+2. 多租户数据隔离怎么防止漏写条件？
+3. 跨租户访问为什么返回 404 而不是 403？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,41 +23,72 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Agent 配置快照 | 把 Prompt 版本、模型名、工具列表、温度、步数上限等合成一份 JSON，整体有一个版本号 |
-| 灰度发布 / 金丝雀 canary | 新版本先只给一小部分用户用，观察指标没问题再逐步放量 |
-| 分桶 bucket | 把用户 ID 哈希后对 100 取余，得到 0～99 的桶号，桶号小于放量比例就用新版本 |
-| 粘性 sticky | 同一个用户每次请求都落在同一个桶，不会这次新版下次旧版 |
-| salt 盐 | 拼进哈希的一个字符串，每次灰度换一个，让"先吃螃蟹的人"每次不一样 |
-| 白名单 allowlist | 不管比例多少都先用新版本的用户，通常是内部员工 |
+| RBAC | 基于角色的访问控制：用户 → 角色 → 权限，给人分角色，不直接给人分权限 |
+| ABAC | 基于属性的访问控制：按"资源属于谁、几点钟、什么部门"等属性动态判断，更灵活也更复杂 |
+| 租户 tenant | 购买平台的一家公司或一个团队，所有数据都要挂一个 tenant_id |
+| 越权 / IDOR | 把 URL 里的 id 改成别人的就能看到别人的数据，最常见的业务漏洞 |
+| RLS | PostgreSQL 行级安全策略，数据库层面强制只返回当前租户的行 |
+| contextvars | Python 的"请求级全局变量"，每个请求 / 协程各一份，类似 Node 的 AsyncLocalStorage |
 
-**结论**：Agent 的行为由**一整份配置**决定，所以版本化的单位是"配置快照"，不是单独的 Prompt。灰度时用 **sha256(agent:salt:user_id) % 100** 算桶号，桶号小于放量比例就走新版本。这个算法有三个性质：**确定**（重启、换机器结果都一样）、**粘性**（同一用户不来回跳）、**单调**（5% 放到 20% 时，原来那 5% 的人一定还在）。
+**结论**：鉴权分两件事。**认证**（你是谁）昨天用 JWT 解决；**授权**（你能干什么、能碰哪些数据）今天解决。授权又分两层：**功能权限**用 RBAC 在接口入口挡；**数据权限**（只能看本租户）在 repository 层统一加 `tenant_id` 条件，不能指望每个接口自己记得写。
 
-**1. 为什么要整份配置一起版本化**：Prompt v8 是配合 `create_ticket` 工具写的，如果只回滚 Prompt 不回滚工具，或者只换模型不换 Prompt，就会出现"每一项单独看都对，组合起来没测过"的情况。所以配置快照至少包括：
+**1. RBAC 的表结构**
 
 ```
-{"version": 4, "prompt_version": 8, "model": "model-a-2026-06",
- "tools": ["search_kb", "create_ticket"], "temperature": 0.2,
- "max_steps": 12, "budget_cny": 2.0}
+users(id, tenant_id, email, password_hash, role)        -- 简单场景：一个用户一个角色
+roles(id, name)                                          -- 复杂场景：多对多
+permissions(id, code)          -- 例如 agent:read、agent:delete、billing:view
+role_permissions(role_id, permission_id)
+user_roles(user_id, role_id, tenant_id)                  -- 同一个人在不同租户可以是不同角色
 ```
 
-今天代码用 `@dataclass(frozen=True)` 表示快照：创建后字段不能再改，和数据库里的不可变版本是同一个意思。模型名要写到**具体快照**（带日期的那种），不能写 `latest` 这类会自己变的别名，原因见明天。
+- 权限码用 `资源:动作` 命名，代码里检查**权限**而不是检查**角色名**：写 `require("agent:delete")`，别写 `if role == "admin"`。以后加一个"运营"角色，只改表不改代码。
+- 前端类比：和路由守卫 + 按钮级权限指令（`v-permission="'agent:delete'"`）是一回事，但**前端隐藏按钮只是体验，后端校验才是安全**。
 
-**2. 分桶的写法和坑**
+**2. 多租户的三种隔离方式**
 
-- **不能用 Python 内置 `hash()`**：字符串的 hash 每个进程用不同的随机种子（`PYTHONHASHSEED`），重启后同一个用户会换桶。也不能用 `random.random()`，那样每次请求都会变。要用 `hashlib.sha256` 或 murmurhash 这种跨进程、跨语言都稳定的哈希。
-- **哈希里要带上 agent 名和 salt**：不带 agent 名，所有 Agent 的灰度都落在同一批用户身上；不带 salt，每次灰度都是同一批人当小白鼠。代码最后一行显示：换了 salt 之后两次 20% 灰度只重合 38 人（约等于随机期望 214 × 20% ≈ 43）。
-- **按什么分桶**：按用户 ID 能保证同一个人体验一致；To B 场景常按**租户 ID** 分桶，整个公司一起切，客服解释起来简单。按请求随机分是最差的选择，同一个对话前后两轮可能用不同的 Prompt。
-- **单调放量**：判断条件是 `bucket < percent`，所以比例从 5 调到 20，原来桶号 0～4 的人还在 0～19 里，代码打印的 `上一档的人全部还在：True` 就是在验证这一点。
+| 方式 | 做法 | 优点 | 缺点 |
+| --- | --- | --- | --- |
+| 共享表 + tenant_id | 所有表加 tenant_id 列，查询都带条件 | 成本最低，运维简单 | 漏写条件就泄露，要靠框架兜底 |
+| 每租户一个 schema | PostgreSQL 的 schema 隔离，连接时 SET search_path | 隔离更强 | 迁移要跑 N 遍，租户多了难管 |
+| 每租户一个库 | 大客户单独部署 | 最强隔离，可单独备份 | 成本高，只给付费大客户 |
 
-**3. 放量节奏**：常见是 白名单（内部员工）→ 1% → 5% → 20% → 50% → 100%，每一档停留足够的时间和样本量（例如至少 500 次 Run），看成功率、人工接管率、平均 token、P95 时延这几个指标，和稳定版对比没有明显变差才进下一档。在线对比的统计方法第 31 周学过（A/B 实验）。
+YokeAgent 选**共享表 + tenant_id**，并做三道保险：
 
-**4. 前端类比**：这和前端的**灰度发布 / AB 实验 SDK** 完全一样。LaunchDarkly、GrowthBook 这类工具的百分比放量，内部也是对 `flagKey + userId` 做稳定哈希分桶；前端做"新版首页给 10% 用户看"时，如果用 `Math.random()`，用户刷新一次页面就变一次，这就是不粘性的后果。
+1. **tenant_id 只从 token 里取**，绝不信任请求体或 URL 里传上来的 tenant_id。
+2. **repository 的方法签名强制要求 tenant_id**（今天代码里的 `AgentRepo.get(tenant_id, agent_id)`），业务层拿不到"不带租户条件"的查询。SQLAlchemy 里可以用 `do_orm_execute` 事件给所有 SELECT 自动加条件。
+3. 数据库兜底：PostgreSQL 开 **RLS**，就算代码漏了条件，数据库也只返回本租户的行。
 
-**5. 真实项目里的流程**：发布新配置版本 → 离线评测通过（第 31 周的回归评测，结果绑定在版本上）→ 开白名单 → 按比例放量 → 观察指标 → 全量（把 stable 指向新版本、清空 canary）或回滚（percent 置 0）。路由逻辑放在 Agent Runtime 的入口：收到请求先按租户和用户算出配置版本，写进 Run 记录，之后这个 Run 的每一步都用这一版，**中途不切换**，即使中途调了放量比例。
+```
+-- PostgreSQL 行级安全：每个请求开始时 SET app.tenant_id = 'acme'
+ALTER TABLE agents ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON agents
+  USING (tenant_id = current_setting('app.tenant_id'));
+```
 
-**在 YokeAgent 里**：`release` 表存每个 Agent 的 `stable / canary / percent / salt`，后台发布页有一个放量滑块；Run 详情和 Trace 上都标着 `config_version`，看板可以按版本分组对比成功率。
+**3. 403 还是 404**：有这个资源但你没权限操作（同租户成员删 Agent）返回 **403**；资源属于别的租户，返回 **404**，假装它不存在，不让攻击者通过状态码探测别人的 id。
 
-**面试这样答：**我把 Prompt 版本、模型快照、工具列表和参数合成一份配置快照整体版本化，灰度的单位是这份快照。分桶用 sha256 对 agent 名、salt 和用户 ID 做哈希再对 100 取余，桶号小于放量比例就走新版本。这样是确定的、同一用户不会来回跳、放量时原来的用户不会掉出去；每次灰度换 salt，避免总是同一批人试新版。不能用 Python 内置 hash，它每个进程的种子不同。Run 开始时确定版本并记下来，中途不切换。
+**4. FastAPI 里怎么写**
+
+```
+def require_perm(perm: str):
+    def checker(user: User = Depends(current_user)) -> User:
+        if perm not in ROLE_PERMS[user.role]:
+            raise HTTPException(403, f"缺少权限 {perm}")
+        return user
+    return checker
+
+@router.delete("/agents/{agent_id}")
+async def delete_agent(agent_id: str, user: User = Depends(require_perm("agent:delete")),
+                       repo: AgentRepo = Depends(get_repo)):
+    await repo.delete(user.tenant_id, agent_id)   # tenant_id 来自 token
+```
+
+`require_perm` 是一个返回依赖的工厂函数，相当于前端的高阶函数。还可以用 `contextvars` 在中间件里存当前租户，repository 自动读取，效果类似 Node 的 AsyncLocalStorage。
+
+**5. 测试要证明隔离**：至少写三个用例：同租户能读、跨租户读返回 404、跨租户改 / 删返回 404 且数据没变。这是 M33 的验收标准之一。
+
+**面试这样答：**授权我分功能权限和数据权限两层。功能权限用 RBAC，用户关联角色、角色关联"资源:动作"格式的权限码，接口用依赖注入检查权限码而不是角色名。数据权限用共享表加 tenant_id，tenant_id 只从 JWT 取，repository 方法强制要求传 tenant_id，数据库再用 PostgreSQL RLS 兜底；跨租户访问统一返回 404，避免泄露资源是否存在，并且有测试证明 A 租户读不到 B 租户的数据。
 
 ## 代码：一行一行敲
 
@@ -66,7 +98,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day226_canary.py` | **你的练习文件**，从空行开始自己敲 |
+| `day44_rbac_tenant.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -77,118 +109,167 @@ node study-days/day.js 226 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day226_canary.py
+python day44_rbac_tenant.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 7 | `class AgentConfig` |
-| 16 | `class Rollout` |
-| 25 | `def bucket()` |
-| 31 | `def pick()` |
+| 13 | `class User` |
+| 19 | `class Forbidden` |
+| 20 | `class NotFound` |
+| 23 | `def require()` |
+| 28 | `class AgentRepo` |
+| 31 | `def __init__()` |
+| 37 | `def list()` |
+| 40 | `def get()` |
+| 46 | `def delete()` |
+| 53 | `def api()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 14 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# Agent 配置灰度：按用户 ID 做确定的哈希分桶，同一个用户永远落在同一个桶里
-import hashlib
-from dataclasses import dataclass, field
+# RBAC + 多租户隔离：权限检查在入口，tenant_id 过滤在 repository 层统一加
+from dataclasses import dataclass
 ```
 
-#### 第 2 段 · 原文件第 6～12 行
+#### 第 2 段 · 原文件第 4～9 行
+
+```python
+# 角色 → 权限（RBAC 的核心就是这张表，用户只关联角色）
+ROLE_PERMS: dict[str, set[str]] = {
+    "admin": {"agent:read", "agent:write", "agent:delete"},
+    "member": {"agent:read", "agent:write"},
+    "viewer": {"agent:read"},
+}
+```
+
+#### 第 3 段 · 原文件第 12～16 行
 
 ```python
 @dataclass(frozen=True)
-class AgentConfig:                       # 一份完整的 Agent 配置快照：Prompt 版本 + 模型 + 工具 + 参数
-    version: int
-    prompt_version: int
-    model: str
-    tools: tuple[str, ...]
-    temperature: float
+class User:
+    id: str
+    tenant_id: str
+    role: str
 ```
 
-#### 第 3 段 · 原文件第 15～22 行
+#### 第 4 段 · 原文件第 19～20 行
 
 ```python
-@dataclass
-class Rollout:
-    agent: str
-    stable: AgentConfig
-    canary: AgentConfig
-    percent: int                         # 0～100：新版本拿到多少比例的用户
-    salt: str                            # 每次灰度换一个 salt，避免总是同一批用户当小白鼠
-    allowlist: set[str] = field(default_factory=set)   # 内部员工先体验
+class Forbidden(Exception): ...  # 有这个资源，但你没权限 → 403
+class NotFound(Exception): ...   # 资源不存在或不属于你的租户 → 404
 ```
 
-#### 第 4 段 · 原文件第 25～28 行
+#### 第 5 段 · 原文件第 23～25 行
 
 ```python
-def bucket(agent: str, salt: str, user_id: str) -> int:
-    # 不能用内置 hash()：它每个进程的随机种子不同，重启后用户会换桶
-    digest = hashlib.sha256(f"{agent}:{salt}:{user_id}".encode()).hexdigest()
-    return int(digest[:8], 16) % 100
+def require(user: User, perm: str) -> None:
+    if perm not in ROLE_PERMS.get(user.role, set()):
+        raise Forbidden(f"{user.role} 没有 {perm}")
 ```
 
-#### 第 5 段 · 原文件第 31～34 行
+#### 第 6 段 · 原文件第 28～29 行
 
 ```python
-def pick(r: Rollout, user_id: str) -> AgentConfig:
-    if user_id in r.allowlist:
-        return r.canary
-    return r.canary if bucket(r.agent, r.salt, user_id) < r.percent else r.stable
+class AgentRepo:
+    """所有查询都必须带 tenant_id，业务代码拿不到不带租户条件的方法"""
 ```
 
-#### 第 6 段 · 原文件第 37～40 行
+#### 第 7 段 · 原文件第 31～35 行
 
 ```python
-v3 = AgentConfig(3, 7, "model-a-2026-06", ("search_kb",), 0.2)
-v4 = AgentConfig(4, 8, "model-a-2026-06", ("search_kb", "create_ticket"), 0.2)
-r = Rollout("support-agent", stable=v3, canary=v4, percent=0, salt="r-0412", allowlist={"staff-01"})
-users = [f"u{i:04d}" for i in range(1000)]
+    def __init__(self) -> None:
+        self._rows = [
+            {"id": "a1", "tenant_id": "acme", "name": "客服助手"},
+            {"id": "a2", "tenant_id": "acme", "name": "周报助手"},
+            {"id": "b1", "tenant_id": "globex", "name": "合同审查"}]
 ```
 
-#### 第 7 段 · 原文件第 42～43 行
+#### 第 8 段 · 原文件第 37～38 行
 
 ```python
-print("u0001 的桶号:", bucket(r.agent, r.salt, "u0001"), "再算一次:", bucket(r.agent, r.salt, "u0001"))
-print("percent=0 时 staff-01 拿到 v", pick(r, "staff-01").version, sep="")
+    def list(self, tenant_id: str) -> list[str]:
+        return [r["name"] for r in self._rows if r["tenant_id"] == tenant_id]
 ```
 
-#### 第 8 段 · 原文件第 45～50 行
+#### 第 9 段 · 原文件第 40～44 行
 
 ```python
-previous: set[str] = set()
-for p in [5, 20, 50, 100]:
-    r.percent = p
-    hit = {u for u in users if pick(r, u).version == 4}
-    print(f"灰度 {p:>3}%：命中 {len(hit):>4} 人，上一档的人全部还在：{previous <= hit}")
-    previous = hit
+    def get(self, tenant_id: str, agent_id: str) -> dict:
+        for r in self._rows:
+            if r["id"] == agent_id and r["tenant_id"] == tenant_id:
+                return r
+        raise NotFound(agent_id)  # 别的租户的数据一律当"不存在"，不暴露它存在过
 ```
 
-#### 第 9 段 · 原文件第 52～56 行
+#### 第 10 段 · 原文件第 46～47 行
 
 ```python
-r.percent = 20
-r2 = Rollout(r.agent, v3, v4, 20, salt="r-0520")       # 下一次灰度换 salt
-first = {u for u in users if pick(r, u).version == 4}
-second = {u for u in users if pick(r2, u).version == 4}
-print("换 salt 后两次灰度的重合人数:", len(first & second), "/", len(first))
+    def delete(self, tenant_id: str, agent_id: str) -> None:
+        self._rows.remove(self.get(tenant_id, agent_id))
+```
+
+#### 第 11 段 · 原文件第 50 行
+
+```python
+repo = AgentRepo()
+```
+
+#### 第 12 段 · 原文件第 53～67 行
+
+```python
+def api(user: User, action: str, agent_id: str = "") -> str:
+    # 相当于 FastAPI 里的 Depends(require_perm(...)) + 路由函数
+    perm = {"list": "agent:read", "get": "agent:read", "delete": "agent:delete"}[action]
+    try:
+        require(user, perm)
+        if action == "list":
+            return f"200 {repo.list(user.tenant_id)}"
+        if action == "get":
+            return f"200 {repo.get(user.tenant_id, agent_id)['name']}"
+        repo.delete(user.tenant_id, agent_id)
+        return "204 已删除"
+    except Forbidden as e:
+        return f"403 {e}"
+    except NotFound as e:
+        return f"404 找不到 {e}"
+```
+
+#### 第 13 段 · 原文件第 70～71 行
+
+```python
+alice, boss = User("u1", "acme", "member"), User("u0", "acme", "admin")
+eve = User("u9", "globex", "admin")
+```
+
+#### 第 14 段 · 原文件第 73～80 行
+
+```python
+print("alice 列表:", api(alice, "list"))
+print("eve 列表:", api(eve, "list"))
+print("alice 看 a2:", api(alice, "get", "a2"))
+print("alice 删 a2:", api(alice, "delete", "a2"))
+print("eve 看 a1（跨租户）:", api(eve, "get", "a1"))
+print("eve 删 a1（跨租户）:", api(eve, "delete", "a1"))
+print("boss 删 a2:", api(boss, "delete", "a2"))
+print("alice 再列表:", api(alice, "list"))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-u0001 的桶号: 11 再算一次: 11
-percent=0 时 staff-01 拿到 v4
-灰度   5%：命中   49 人，上一档的人全部还在：True
-灰度  20%：命中  214 人，上一档的人全部还在：True
-灰度  50%：命中  505 人，上一档的人全部还在：True
-灰度 100%：命中 1000 人，上一档的人全部还在：True
-换 salt 后两次灰度的重合人数: 38 / 214
+alice 列表: 200 ['客服助手', '周报助手']
+eve 列表: 200 ['合同审查']
+alice 看 a2: 200 周报助手
+alice 删 a2: 403 member 没有 agent:delete
+eve 看 a1（跨租户）: 404 找不到 a1
+eve 删 a1（跨租户）: 404 找不到 a1
+boss 删 a2: 204 已删除
+alice 再列表: 200 ['客服助手']
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -196,89 +277,97 @@ percent=0 时 staff-01 拿到 v4
 ### 1. 看代码，猜输出
 
 ```python
-# 灰度从 5% 放到 20%，代码打印的是？
-print(f"...上一档的人全部还在：{previous <= hit}")
+# alice 是 acme 租户的 member
+api(alice, "delete", "a2")   # a2 属于 acme
 ```
 
-- A. True
-- B. False
-- C. 有时 True 有时 False
+- A. 204 已删除
+- B. 403 member 没有 agent:delete
+- C. 404 找不到 a2
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。判断条件是 bucket &lt; percent，桶号是确定的，0～4 号桶一定包含在 0～19 号桶里，所以放量是单调的。
+**正确答案：B**。资源是本租户的，但 member 角色没有 agent:delete 权限，返回 403。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-用 int(hash(user_id)) % 100 分桶，会出什么问题？
+```python
+# eve 是 globex 租户的 admin
+api(eve, "get", "a1")   # a1 属于 acme
+```
 
-- A. 分布不均匀
-- B. 每次进程重启，同一用户可能换桶
-- C. 速度太慢
+- A. 200 客服助手
+- B. 403 没有权限
+- C. 404 找不到 a1
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Python 的字符串 hash 默认每个进程用随机种子（PYTHONHASHSEED），跨进程、跨机器不一致，要用 hashlib。
+**正确答案：C**。repository 按 eve 的 tenant_id 查不到 a1，跨租户一律当不存在处理，返回 404。
 
 </details>
 
 ### 3. 先作答
 
-# 换 salt 后两次 20% 灰度的重合人数，今天代码的输出？
+前端请求体里带了 tenant_id 字段，后端应该怎么用？
 
-- A. 214 / 214
-- B. 38 / 214
-- C. 0 / 214
+- A. 直接用它过滤数据
+- B. 忽略它，只用 JWT 里的 tid
+- C. 和 JWT 里的比对，不一致时以请求体为准
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。换了 salt 等于重新洗牌，重合人数接近随机期望 214 × 20% ≈ 43，实际是 38。
+**正确答案：B**。请求体可以被随便改，租户身份只能来自服务端签名过的 token。
 
 </details>
 
 ### 4. 先作答
 
-一个 Run 进行到第 5 步时，运营把灰度从 10% 调到 0%，这个 Run 应该？
+代码里检查权限，哪种写法更好？
 
-- A. 从第 6 步开始切回旧配置
-- B. 继续用开始时确定的版本跑完
-- C. 立刻失败
+- A. if user.role == "admin"
+- B. require(user, "agent:delete")
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Run 开始时确定配置版本并记录，中途不切换，否则一个 Run 里混用两套 Prompt 和工具，结果不可解释。
+**正确答案：B**。检查权限码，新增角色时只需要改角色和权限的映射，不用改业务代码。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 灰度分桶怎么写，为什么？</summary>
+<details><summary>1. RBAC 是什么，代码里应该检查什么？</summary>
 
-sha256(agent:salt:user_id) % 100 &lt; percent。确定、粘性、放量单调；换 salt 换一批试点用户；不能用内置 hash 或随机数。
+用户 → 角色 → 权限三层，用户只关联角色；代码检查"资源:动作"格式的权限码，不检查角色名。
 
 </details>
 
-<details><summary>2. 为什么版本化的单位是整份 Agent 配置？</summary>
+<details><summary>2. 多租户数据隔离怎么防止漏写条件？</summary>
 
-Prompt、模型、工具、参数是配套测试过的，单独换其中一项会出现没测过的组合；整份快照才能整体评测、整体灰度、整体回滚。
+tenant_id 只从 token 取；repository 方法签名强制带 tenant_id 或 ORM 事件自动加条件；PostgreSQL RLS 兜底；写跨租户测试。
+
+</details>
+
+<details><summary>3. 跨租户访问为什么返回 404 而不是 403？</summary>
+
+403 等于告诉攻击者"这个 id 存在"，404 不泄露资源是否存在，防止枚举探测。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 把分桶从按用户改成可选"按租户"（`Rollout` 加 `unit: "user" | "tenant"`），构造 10 个租户、每个租户 100 个用户，打印 20% 灰度时命中了哪些租户；② 写一个检查函数，验证同一个租户的所有用户拿到的版本一致；③ 统计 1000 个用户在 100 个桶里的分布，打印最多和最少的桶各有多少人。交付：代码 + 运行输出 + 一句话说明 To B 场景为什么常按租户灰度。
+在今天代码基础上：① 加一个 `viewer` 用户，验证他能 list 不能 delete；② 给 `AgentRepo` 加 `update(tenant_id, agent_id, name)`，并写一个跨租户改名返回 404、数据没变的检查；③ 用 3 行 `assert` 代替 print，做成最小测试。交付：代码 + 运行无报错的截图。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天写了 Agent 配置的灰度发布：配置快照用 frozen dataclass，分桶用 sha256(agent:salt:user_id) % 100（代码粘贴在下面）。请你扮演做过大规模灰度的后端架构师，追问我：为什么不能用内置 hash、按用户还是按租户分桶、放量时怎么保证老用户不掉出、正在跑的 Run 遇到调比例怎么办、每一档放量看哪些指标。一次一个问题，先让我回答，再指出不足，不要直接给答案。
+我在设计一个多租户 Agent 平台的权限系统：RBAC 管功能权限，repository 层加 tenant_id 管数据权限。请你当架构评审，连续追问我：tenant_id 从哪来、漏写条件怎么兜底、一个用户属于多个租户怎么办、超级管理员跨租户运维怎么做。一次只问一个，听完我的回答再指出漏洞，不要直接给方案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 226 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

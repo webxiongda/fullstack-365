@@ -1,19 +1,10 @@
--- INNER JOIN：没有 run 的 reviewer 消失了
-   ('planner', 3)
-   ('coder', 3)
--- LEFT JOIN：count(*) 和 count(r.id) 的区别
-   ('planner', 3, 3, 2300)
-   ('coder', 3, 3, 10100)
-   ('reviewer', 1, 0, 0)
--- HAVING：成功率低于 70% 的 Agent
-   ('planner', 0.67)
--- ROW_NUMBER：每个 Agent 最近一次 run
-   ('planner', 4, 'succeeded')
-   ('coder', 6, 'succeeded')
--- RANK / DENSE_RANK / 累计 token
-   (1, 1200, 3, 2, 1200)
-   (2, 300, 5, 4, 1500)
-   (3, 5000, 1, 1, 6500)
-   (4, 800, 4, 3, 7300)
-   (5, 5000, 1, 1, 12300)
-   (6, 100, 6, 5, 12400)
+[Controller] GET /users/1
+  [Service] 查询用户并脱敏
+    [Mapper] SELECT * FROM user WHERE id = 1
+Result[code=0, msg=ok, data=UserVO[id=1, name=Bear, phone=138****5678]]
+[Controller] GET /users/2
+  [Service] 查询用户并脱敏
+    [Mapper] SELECT * FROM user WHERE id = 2
+Result[code=404, msg=用户不存在, data=null]
+[Controller] GET /users/abc
+Result[code=400, msg=id 必须是数字, data=null]

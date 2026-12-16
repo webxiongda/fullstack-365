@@ -1,7 +1,11 @@
-正常上传: 202 {'file_id': 'f_1', 'status': 'pending', 'dedup': False}
-重复上传: 202 {'file_id': 'f_1', 'status': 'ready', 'dedup': True}
-类型不对: 415 {'detail': '不支持的类型 .exe'}
-文件过大: 413 {'detail': '文件过大'}
-编码错误: 202 {'file_id': 'f_2', 'status': 'pending', 'dedup': False}
-轮询 f_1 {'name': '报销制度.md', 'status': 'ready', 'chunks': 4, 'error': None}
-轮询 f_2 {'name': 'gbk.txt', 'status': 'failed', 'chunks': 0, 'error': 'UnicodeDecodeError'}
+== 不重叠 maxChars=45 ==
+tx.md#0 [事务] 41字 | Spring 用 AOP 代理实现声明式事务。 / 同一个类里方法自调用，不经过代理。
+tx.md#1 [事务] 12字 | 所以自调用时事务会失效。
+tx.md#2 [索引] 28字 | 联合索引遵循最左前缀原则。 / 范围查询之后的列用不上索引。
+== 重叠 maxChars=45 ==
+tx.md#0 [事务] 41字 | Spring 用 AOP 代理实现声明式事务。 / 同一个类里方法自调用，不经过代理。
+tx.md#1 [事务] 30字 | 同一个类里方法自调用，不经过代理。 / 所以自调用时事务会失效。
+tx.md#2 [索引] 28字 | 联合索引遵循最左前缀原则。 / 范围查询之后的列用不上索引。
+== 太大 maxChars=200 ==
+tx.md#0 [事务] 54字 | Spring 用 AOP 代理实现声明式事务。 / 同一个类里方法自调用，不经过代理。 / 所以自调用时事务会失效。
+tx.md#1 [索引] 28字 | 联合索引遵循最左前缀原则。 / 范围查询之后的列用不上索引。

@@ -1,56 +1,80 @@
-# Agent 配置灰度：按用户 ID 做确定的哈希分桶，同一个用户永远落在同一个桶里
-import hashlib
-from dataclasses import dataclass, field
+# RBAC + 多租户隔离：权限检查在入口，tenant_id 过滤在 repository 层统一加
+from dataclasses import dataclass
+
+# 角色 → 权限（RBAC 的核心就是这张表，用户只关联角色）
+ROLE_PERMS: dict[str, set[str]] = {
+    "admin": {"agent:read", "agent:write", "agent:delete"},
+    "member": {"agent:read", "agent:write"},
+    "viewer": {"agent:read"},
+}
 
 
 @dataclass(frozen=True)
-class AgentConfig:                       # 一份完整的 Agent 配置快照：Prompt 版本 + 模型 + 工具 + 参数
-    version: int
-    prompt_version: int
-    model: str
-    tools: tuple[str, ...]
-    temperature: float
+class User:
+    id: str
+    tenant_id: str
+    role: str
 
 
-@dataclass
-class Rollout:
-    agent: str
-    stable: AgentConfig
-    canary: AgentConfig
-    percent: int                         # 0～100：新版本拿到多少比例的用户
-    salt: str                            # 每次灰度换一个 salt，避免总是同一批用户当小白鼠
-    allowlist: set[str] = field(default_factory=set)   # 内部员工先体验
+class Forbidden(Exception): ...  # 有这个资源，但你没权限 → 403
+class NotFound(Exception): ...   # 资源不存在或不属于你的租户 → 404
 
 
-def bucket(agent: str, salt: str, user_id: str) -> int:
-    # 不能用内置 hash()：它每个进程的随机种子不同，重启后用户会换桶
-    digest = hashlib.sha256(f"{agent}:{salt}:{user_id}".encode()).hexdigest()
-    return int(digest[:8], 16) % 100
+def require(user: User, perm: str) -> None:
+    if perm not in ROLE_PERMS.get(user.role, set()):
+        raise Forbidden(f"{user.role} 没有 {perm}")
 
 
-def pick(r: Rollout, user_id: str) -> AgentConfig:
-    if user_id in r.allowlist:
-        return r.canary
-    return r.canary if bucket(r.agent, r.salt, user_id) < r.percent else r.stable
+class AgentRepo:
+    """所有查询都必须带 tenant_id，业务代码拿不到不带租户条件的方法"""
+
+    def __init__(self) -> None:
+        self._rows = [
+            {"id": "a1", "tenant_id": "acme", "name": "客服助手"},
+            {"id": "a2", "tenant_id": "acme", "name": "周报助手"},
+            {"id": "b1", "tenant_id": "globex", "name": "合同审查"}]
+
+    def list(self, tenant_id: str) -> list[str]:
+        return [r["name"] for r in self._rows if r["tenant_id"] == tenant_id]
+
+    def get(self, tenant_id: str, agent_id: str) -> dict:
+        for r in self._rows:
+            if r["id"] == agent_id and r["tenant_id"] == tenant_id:
+                return r
+        raise NotFound(agent_id)  # 别的租户的数据一律当"不存在"，不暴露它存在过
+
+    def delete(self, tenant_id: str, agent_id: str) -> None:
+        self._rows.remove(self.get(tenant_id, agent_id))
 
 
-v3 = AgentConfig(3, 7, "model-a-2026-06", ("search_kb",), 0.2)
-v4 = AgentConfig(4, 8, "model-a-2026-06", ("search_kb", "create_ticket"), 0.2)
-r = Rollout("support-agent", stable=v3, canary=v4, percent=0, salt="r-0412", allowlist={"staff-01"})
-users = [f"u{i:04d}" for i in range(1000)]
+repo = AgentRepo()
 
-print("u0001 的桶号:", bucket(r.agent, r.salt, "u0001"), "再算一次:", bucket(r.agent, r.salt, "u0001"))
-print("percent=0 时 staff-01 拿到 v", pick(r, "staff-01").version, sep="")
 
-previous: set[str] = set()
-for p in [5, 20, 50, 100]:
-    r.percent = p
-    hit = {u for u in users if pick(r, u).version == 4}
-    print(f"灰度 {p:>3}%：命中 {len(hit):>4} 人，上一档的人全部还在：{previous <= hit}")
-    previous = hit
+def api(user: User, action: str, agent_id: str = "") -> str:
+    # 相当于 FastAPI 里的 Depends(require_perm(...)) + 路由函数
+    perm = {"list": "agent:read", "get": "agent:read", "delete": "agent:delete"}[action]
+    try:
+        require(user, perm)
+        if action == "list":
+            return f"200 {repo.list(user.tenant_id)}"
+        if action == "get":
+            return f"200 {repo.get(user.tenant_id, agent_id)['name']}"
+        repo.delete(user.tenant_id, agent_id)
+        return "204 已删除"
+    except Forbidden as e:
+        return f"403 {e}"
+    except NotFound as e:
+        return f"404 找不到 {e}"
 
-r.percent = 20
-r2 = Rollout(r.agent, v3, v4, 20, salt="r-0520")       # 下一次灰度换 salt
-first = {u for u in users if pick(r, u).version == 4}
-second = {u for u in users if pick(r2, u).version == 4}
-print("换 salt 后两次灰度的重合人数:", len(first & second), "/", len(first))
+
+alice, boss = User("u1", "acme", "member"), User("u0", "acme", "admin")
+eve = User("u9", "globex", "admin")
+
+print("alice 列表:", api(alice, "list"))
+print("eve 列表:", api(eve, "list"))
+print("alice 看 a2:", api(alice, "get", "a2"))
+print("alice 删 a2:", api(alice, "delete", "a2"))
+print("eve 看 a1（跨租户）:", api(eve, "get", "a1"))
+print("eve 删 a1（跨租户）:", api(eve, "delete", "a1"))
+print("boss 删 a2:", api(boss, "delete", "a2"))
+print("alice 再列表:", api(alice, "list"))

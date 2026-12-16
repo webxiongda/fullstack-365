@@ -1,6 +1,10 @@
-Content-Type: text/event-stream; charset=utf-8
-收到 retry = 3000 毫秒
-id=1 event=step.started data='{"step": "search"}'
-id=2 event=llm.delta data='第一行\n第二行'
-id=3 event=message data='没写 event 就是 message'
-id=4 event=run.finished data='{"status": "ok"}'
+新建 planner: OK
+重名: UNIQUE constraint failed: agents.name
+缺 name: NOT NULL constraint failed: agents.name
+步数 99: CHECK constraint failed: max_steps BETWEEN 1 AND 50
+不存在的 agent: FOREIGN KEY constraint failed
+非法状态: CHECK constraint failed: status IN ('pending', 'running', 'succeeded', 'failed')
+非法 JSON: CHECK constraint failed: json_valid(meta)
+高优先级 run: [(1, 'deepseek-chat', 2)]
+status 走默认值: ('pending', '{"model": "deepseek-chat", "priority": "high", "tools": ["search", "sql"]}')
+删除 agent 后剩余 runs: 0

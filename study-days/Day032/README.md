@@ -1,21 +1,21 @@
-# Day 032 · 统一异常处理与中间件
+# Day 032 · 请求参数、@RequestBody 与 DTO
 
-> 第 5 周 · FastAPI 入门 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-14（周四） ｜ 类型：课程日
+> 第 5 周 · Java 工程化与 Spring Boot 入门 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-21（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：把所有错误统一成 {code, message} 结构，理解中间件的洋葱模型和执行顺序
+**今天学完你要能做到**：分清路径参数、查询参数、请求体的接收方式，会用 DTO / VO 隔离接口和数据库实体
 
-**为什么值得学**：M5 验收要求 404 / 422 / 500 返回统一结构；前端只需要一套错误处理逻辑，线上排查靠 Request ID 串起日志
+**为什么值得学**：参数接收错是联调时最常见的 400 / 415；"为什么不直接用 Entity 接参数"、"Long 型 ID 返回前端精度丢失"是有经验的面试官爱问的点
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. FastAPI 统一错误要接哪几类异常？
-2. FastAPI 中间件的执行顺序？
-3. 为什么 500 响应拿不到中间件加的响应头？
+1. @RequestParam 和 @RequestBody 的区别？
+2. 为什么要区分 DTO、VO 和 Entity？
+3. Long 型 ID 返回前端有什么坑？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,51 +23,64 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| exception_handler | 注册"某类异常 → 怎么变成响应"的函数，相当于 Express 的错误处理中间件 (err, req, res, next) |
-| HTTPException | FastAPI 自带的异常，带状态码和 detail |
-| RequestValidationError | 参数校验失败时抛的异常，默认变成 422 |
-| 中间件 middleware | 包在所有请求外面的函数，能在请求前后做事，和 Koa / Hono 中间件一样 |
-| 洋葱模型 | 中间件一层套一层，请求从外往里进，响应从里往外出 |
-| Request ID | 每个请求一个唯一编号，写进日志和响应头，排查问题时按它搜索 |
+| 雪花算法 | 生成 64 位唯一 ID 的算法：时间戳 + 机器号 + 序号 |
+| MapStruct | 编译期生成对象转换代码的库，DTO 和 Entity 互转 |
+| -parameters | 编译参数，让 .class 保留方法参数名，Spring 才能按名绑定 |
+| ConversionService | Spring 的类型转换服务，把字符串 "2" 转成 int 2 |
+| ToStringSerializer | Jackson 序列化器，把 Long 输出成字符串 |
+| x-www-form-urlencoded | 表单格式请求体：a=1&b=2，不是 JSON |
+| qs.stringify | 把对象转成 a=1&b=2 的表单字符串，axios 就会按表单格式发 |
 
-**先说结论**：业务代码只管 `raise`，不写 try/except；在 app 上为每类异常注册一个 handler，统一转成 `{code, message}`。中间件负责横切的事情：Request ID、日志、耗时统计。
+#### 核心讲解
 
-#### 要接住的四类异常
+结论：**数据在哪儿，就用哪个注解接**；接口的入参、出参用 **DTO / VO**，不要直接用数据库实体。
 
-| 异常 | 什么时候出现 | 建议返回 |
+| 数据位置 | 注解 | 例子 | 前端写法 |
+| --- | --- | --- | --- |
+| 路径 | `@PathVariable` | /users/**42** | 模板字符串拼路径 |
+| 查询串 | `@RequestParam` | ?**page=2&size=10** | axios 的 params |
+| JSON 请求体 | `@RequestBody` | {"name":"Bear"} | axios 的 data |
+| 请求头 | `@RequestHeader` | Authorization | headers |
+| 多个查询参数 | 不加注解，直接用对象接 | ?keyword=&page= | params 对象 |
+
+```
+@GetMapping("/search")
+public PageVO<UserVO> search(@RequestParam String keyword,                 // 必填，缺了 400
+                             @RequestParam(defaultValue = "1") int page,   // 有默认值就是可选
+                             @RequestParam(required = false) String city) { ... }
+
+@PostMapping
+public UserVO create(@RequestBody CreateUserDTO dto) { ... }  // JSON → 对象，由 Jackson 完成
+
+public record CreateUserDTO(String name, Integer age, String email) {}
+public record UserVO(@JsonSerialize(using = ToStringSerializer.class) Long id,  // Long 转字符串给前端
+                     String name) {}
+```
+
+**常见报错对照**：
+
+- 缺少必填查询参数：400，`MissingServletRequestParameterException`。`@RequestParam` 默认必填，不管类型是 String 还是 int，没传都是 400；int 是基本类型，不能为 null，也不会自动变成 0。想可选，要么给 `defaultValue`，要么用 `Integer` 加 `required = false`。
+- 类型转换失败（page=x）：400，`MethodArgumentTypeMismatchException`。
+- JSON 格式错误：400，`HttpMessageNotReadableException`。
+- 前端没设 `Content-Type: application/json`：415 Unsupported Media Type。表单提交的数据不能用 @RequestBody 接。
+- 一个方法只能有一个 @RequestBody（请求体只能读一次）；GET 请求不要带请求体。
+- 参数名丢失：Spring Boot 3.2 起要求编译时带 `-parameters`（用 spring-boot-starter-parent 默认已开），否则必须写 `@RequestParam("page")`。
+
+**为什么要分 DTO、VO、Entity**：
+
+| 对象 | 用途 | 前端类比 |
 | --- | --- | --- |
-| 自定义 AppError | service 层发现业务错误（agent 不存在、余额不足） | 业务 code，如 AGENT_NOT_FOUND |
-| RequestValidationError | 参数校验失败 | 422 + VALIDATION_ERROR + 出错字段 |
-| Starlette 的 HTTPException | 路径不存在 404、方法不对 405、代码里 raise HTTPException | HTTP_404 / HTTP_405 |
-| Exception 兜底 | 没想到的 bug | 500 + 固定文案，堆栈只进日志 |
+| DTO | 接收前端入参，只放允许前端传的字段 | 请求参数的 TS 类型 |
+| Entity | 和数据库表一一对应 | 数据库 schema |
+| VO | 返回给前端的数据，按页面需要裁剪 | 接口响应的 TS 类型 |
 
-**坑 1：要注册 Starlette 的 HTTPException**。路由不存在时的 404 是 Starlette 抛的，它是 FastAPI HTTPException 的父类。如果你只给 `fastapi.HTTPException` 注册 handler，自己 raise 的能接住，但访问不存在的路径仍然返回默认的 `{"detail": "Not Found"}`。给父类 `starlette.exceptions.HTTPException` 注册，两种都能接住。
+- **安全**：直接用 Entity 接参数，前端多传一个 `"role":"admin"` 或 `"id":1` 就可能改掉不该改的字段（批量赋值漏洞）；直接返回 Entity，会把 `passwordHash` 暴露出去。
+- **解耦**：表结构改了，接口可以不变。
+- 转换：字段少的手写，字段多用 MapStruct（编译期生成转换代码，比反射快）。
 
-#### 中间件的顺序
+**前端最熟的坑**：雪花算法生成的 ID 是 19 位 Long，超过 JS 的 `Number.MAX_SAFE_INTEGER`（2 的 53 次方减 1），前端 JSON.parse 后末尾几位会变。后端返回时要把 Long 序列化成字符串。
 
-`@app.middleware("http")` 每注册一个，就在**外面**再包一层。所以**后注册的在外层**，最先拿到请求、最后拿到响应。今天的输出：进入 request_id → 进入 inner → 处理 → 离开 inner → 离开 request_id。和 Koa 的 `await next()` 完全一样，只是 Koa 是先 use 的在外层，顺序相反，别记混。
-
-**坑 2：500 兜底不经过你的中间件**。看今天最后一个请求：只打印了"进入"，没有"离开"，响应头里也没有 X-Request-ID。原因是 `Exception` 的 handler 被挂在最外层的 ServerErrorMiddleware 上，未处理的异常会穿过你所有的中间件直接冒到最外面。所以：
-
-- 想让 500 也带 Request ID，要在中间件里自己 try/except，或者用纯 ASGI 中间件处理。
-- 能预料的错误尽量变成 AppError，不要依赖兜底 handler。
-- TestClient 默认会把服务端异常直接抛到测试代码里，想看到 500 响应要传 `raise_server_exceptions=False`。
-
-#### 统一错误结构的写法
-
-```
-{"code": "AGENT_NOT_FOUND", "message": "agent 不存在"}
-{"code": "VALIDATION_ERROR", "message": "body.name: string_too_short"}
-{"code": "INTERNAL_ERROR", "message": "服务器内部错误"}
-```
-
-code 给程序判断（前端 switch），message 给人看。500 绝不能把异常原文返回给前端，可能带出 SQL、文件路径、密钥。
-
-#### 在 YokeAgent 里
-
-Request ID 后面会一路传到 Worker、模型调用和 Trace（第 30 周），一个 Agent Run 出问题时按它把所有日志串起来。
-
-**面试这样答：**我在 FastAPI 里用 exception_handler 统一错误：业务异常用自定义 AppError，校验失败接 RequestValidationError，404 / 405 接 Starlette 的 HTTPException，最后用 Exception 兜底返回 500，统一成 code + message 结构，堆栈只写日志。中间件是洋葱模型，后注册的在外层；要注意 Exception 兜底挂在最外层的 ServerErrorMiddleware 上，未处理异常不会经过自定义中间件的后半段，所以 Request ID 这类逻辑要在中间件里自己 try/except。
+**面试这样答：**路径变量用 @PathVariable，查询参数用 @RequestParam，可以设 required 和 defaultValue，JSON 请求体用 @RequestBody，由 Jackson 反序列化，要求 Content-Type 是 application/json，否则 415。入参出参我用 DTO 和 VO，不直接暴露 Entity，一是防止批量赋值越权和敏感字段泄露，二是表结构和接口解耦。另外 Long 型 ID 返回前端要转字符串，避免 JS 精度丢失。
 
 ## 代码：一行一行敲
 
@@ -76,8 +89,8 @@ Request ID 后面会一路传到 Worker、模型调用和 Trace（第 30 周）�
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day32_errors_middleware.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `MiniBinder.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -88,173 +101,131 @@ node study-days/day.js 32 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 python day32_errors_middleware.py
+java MiniBinder.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 9 | `class AppError` |
-| 12 | `def __init__()` |
-| 19 | `def fail()` |
-| 24 | `def on_app_error()` |
-| 29 | `def on_http_error()` |
-| 34 | `def on_validation()` |
-| 40 | `def on_unknown()` |
-| 45 | `def inner()` |
-| 53 | `def request_id()` |
-| 62 | `def get_agent()` |
+#### 第 1 段 · 原文件第 1～4 行
 
-### 分段参考（共 13 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～6 行
-
-```python
-"""统一异常处理 {code, message} 与中间件的洋葱模型"""
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from fastapi.testclient import TestClient
-from starlette.exceptions import HTTPException as StarletteHTTPException
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
+import java.util.regex.*;
 ```
 
-#### 第 2 段 · 原文件第 9～10 行
+#### 第 2 段 · 原文件第 6～7 行
 
-```python
-class AppError(Exception):
-    """业务异常：service 层抛出，router 不用写 try/except"""
+```java
+public class MiniBinder {
+    @Retention(RetentionPolicy.RUNTIME) @interface RequestParam { String value(); String defaultValue() default ""; }
 ```
 
-#### 第 3 段 · 原文件第 12～13 行
+#### 第 3 段 · 原文件第 9～12 行
 
-```python
-    def __init__(self, code: str, message: str, status: int = 400) -> None:
-        self.code, self.message, self.status = code, message, status
+```java
+    // DTO：前端传进来的数据（入参）；VO：返回给前端的数据（出参）；Entity：和数据库表一一对应
+    record CreateUserDTO(String name, int age, boolean vip) {}
+    record UserEntity(long id, String name, int age, boolean vip, String passwordHash) {}
+    record UserVO(long id, String name, boolean vip) {} // 不含 passwordHash，敏感字段绝不出接口
 ```
 
-#### 第 4 段 · 原文件第 16 行
+#### 第 4 段 · 原文件第 14～18 行
 
-```python
-app = FastAPI()
+```java
+    static class UserController {
+        public String search(@RequestParam("keyword") String kw, @RequestParam(value = "page", defaultValue = "1") int page) {
+            return "搜索 " + kw + " 第 " + page + " 页";
+        }
+    }
 ```
 
-#### 第 5 段 · 原文件第 19～20 行
+#### 第 5 段 · 原文件第 20～25 行
 
-```python
-def fail(status: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"code": code, "message": message})
+```java
+    // 字符串 → 目标类型（Spring 里由 ConversionService 负责）
+    static Object convert(String raw, Class<?> type) {
+        if (type == int.class) return Integer.parseInt(raw);
+        if (type == boolean.class) return Boolean.parseBoolean(raw);
+        return raw;
+    }
 ```
 
-#### 第 6 段 · 原文件第 23～25 行
+#### 第 6 段 · 原文件第 27～41 行
 
-```python
-@app.exception_handler(AppError)
-async def on_app_error(request: Request, exc: AppError) -> JSONResponse:
-    return fail(exc.status, exc.code, exc.message)
+```java
+    // 模拟 @RequestParam 绑定：?keyword=java&page=2
+    static Object[] bindQuery(Method m, String query) {
+        Map<String, String> q = new HashMap<>();
+        for (String kv : query.split("&")) if (kv.contains("=")) q.put(kv.split("=")[0], kv.split("=")[1]);
+        Parameter[] ps = m.getParameters();
+        Object[] args = new Object[ps.length];
+        for (int i = 0; i < ps.length; i++) {
+            RequestParam rp = ps[i].getAnnotation(RequestParam.class);
+            String raw = q.getOrDefault(rp.value(), rp.defaultValue());
+            if (raw.isEmpty()) throw new IllegalArgumentException("400 缺少参数 " + rp.value());
+            try { args[i] = convert(raw, ps[i].getType()); }
+            catch (NumberFormatException e) { throw new IllegalArgumentException("400 参数 " + rp.value() + "=" + raw + " 类型不对"); }
+        }
+        return args;
+    }
 ```
 
-#### 第 7 段 · 原文件第 28～30 行
+#### 第 7 段 · 原文件第 43～57 行
 
-```python
-@app.exception_handler(StarletteHTTPException)  # 404 / 405 也走这里
-async def on_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
-    return fail(exc.status_code, f"HTTP_{exc.status_code}", str(exc.detail))
+```java
+    // 模拟 @RequestBody：把扁平 JSON 按 record 的字段名和类型反序列化（Spring 里是 Jackson 干的）
+    static <T extends Record> T bindBody(String json, Class<T> type) throws Exception {
+        Map<String, String> kv = new HashMap<>();
+        Matcher mt = Pattern.compile("\"(\\w+)\"\\s*:\\s*(\"([^\"]*)\"|[^,}\\s]+)").matcher(json);
+        while (mt.find()) kv.put(mt.group(1), mt.group(3) != null ? mt.group(3) : mt.group(2));
+        RecordComponent[] rcs = type.getRecordComponents();
+        Object[] args = new Object[rcs.length];
+        Class<?>[] types = new Class<?>[rcs.length];
+        for (int i = 0; i < rcs.length; i++) {
+            types[i] = rcs[i].getType();
+            String raw = kv.get(rcs[i].getName()); // 多余的字段（如 passwordHash）直接忽略
+            args[i] = raw == null ? (types[i] == int.class ? 0 : types[i] == boolean.class ? false : null) : convert(raw, types[i]);
+        }
+        return type.getDeclaredConstructor(types).newInstance(args);
+    }
 ```
 
-#### 第 8 段 · 原文件第 33～36 行
+#### 第 8 段 · 原文件第 59～65 行
 
-```python
-@app.exception_handler(RequestValidationError)
-async def on_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
-    msgs = [".".join(map(str, e["loc"])) + ": " + e["type"] for e in exc.errors()]
-    return fail(422, "VALIDATION_ERROR", "; ".join(msgs))
+```java
+    public static void main(String[] args) throws Exception {
+        UserController c = new UserController();
+        Method search = UserController.class.getMethod("search", String.class, int.class);
+        for (String q : List.of("keyword=java&page=2", "keyword=java", "keyword=java&page=x", "page=3")) {
+            try { System.out.println(q + " → " + search.invoke(c, bindQuery(search, q))); }
+            catch (IllegalArgumentException e) { System.out.println(q + " → " + e.getMessage()); }
+        }
 ```
 
-#### 第 9 段 · 原文件第 39～41 行
+#### 第 9 段 · 原文件第 67～74 行
 
-```python
-@app.exception_handler(Exception)  # 兜底：不把堆栈暴露给前端
-async def on_unknown(request: Request, exc: Exception) -> JSONResponse:
-    return fail(500, "INTERNAL_ERROR", "服务器内部错误")
-```
-
-#### 第 10 段 · 原文件第 44～49 行
-
-```python
-@app.middleware("http")
-async def inner(request: Request, call_next):
-    print("    → 进入 inner")
-    response = await call_next(request)
-    print("    ← 离开 inner")
-    return response
-```
-
-#### 第 11 段 · 原文件第 52～58 行
-
-```python
-@app.middleware("http")  # 后注册的在外层，相当于 Koa 洋葱的最外圈
-async def request_id(request: Request, call_next):
-    print("  → 进入 request_id", request.url.path)
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = request.headers.get("X-Request-ID", "req-001")
-    print("  ← 离开 request_id", response.status_code)
-    return response
-```
-
-#### 第 12 段 · 原文件第 61～67 行
-
-```python
-@app.get("/agents/{agent_id}")
-def get_agent(agent_id: int) -> dict:
-    if agent_id == 404:
-        raise AppError("AGENT_NOT_FOUND", "agent 不存在", 404)
-    if agent_id == 500:
-        raise RuntimeError("数据库连接断了")
-    return {"id": agent_id}
-```
-
-#### 第 13 段 · 原文件第 70～74 行
-
-```python
-client = TestClient(app, raise_server_exceptions=False)
-for path in ["/agents/1", "/agents/404", "/agents/abc", "/nope", "/agents/500"]:
-    print("GET", path)
-    r = client.get(path)
-    print(" ", r.status_code, r.json(), r.headers.get("x-request-id"))
+```java
+        String body = "{\"name\": \"Bear\", \"age\": 28, \"vip\": true, \"passwordHash\": \"hack\"}";
+        CreateUserDTO dto = bindBody(body, CreateUserDTO.class);
+        System.out.println("DTO: " + dto);
+        UserEntity entity = new UserEntity(1001, dto.name(), dto.age(), dto.vip(), "bcrypt$xxx"); // Service 层转换
+        UserVO vo = new UserVO(entity.id(), entity.name(), entity.vip());
+        System.out.println("VO: " + vo);
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-GET /agents/1
-  → 进入 request_id /agents/1
-    → 进入 inner
-    ← 离开 inner
-  ← 离开 request_id 200
-  200 {'id': 1} req-001
-GET /agents/404
-  → 进入 request_id /agents/404
-    → 进入 inner
-    ← 离开 inner
-  ← 离开 request_id 404
-  404 {'code': 'AGENT_NOT_FOUND', 'message': 'agent 不存在'} req-001
-GET /agents/abc
-  → 进入 request_id /agents/abc
-    → 进入 inner
-    ← 离开 inner
-  ← 离开 request_id 422
-  422 {'code': 'VALIDATION_ERROR', 'message': 'path.agent_id: int_parsing'} req-001
-GET /nope
-  → 进入 request_id /nope
-    → 进入 inner
-    ← 离开 inner
-  ← 离开 request_id 404
-  404 {'code': 'HTTP_404', 'message': 'Not Found'} req-001
-GET /agents/500
-  → 进入 request_id /agents/500
-    → 进入 inner
-  500 {'code': 'INTERNAL_ERROR', 'message': '服务器内部错误'} None
+keyword=java&page=2 → 搜索 java 第 2 页
+keyword=java → 搜索 java 第 1 页
+keyword=java&page=x → 400 参数 page=x 类型不对
+page=3 → 400 缺少参数 keyword
+DTO: CreateUserDTO[name=Bear, age=28, vip=true]
+VO: UserVO[id=1001, name=Bear, vip=true]
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -262,93 +233,89 @@ GET /agents/500
 ### 1. 看代码，猜输出
 
 ```python
-只注册了 @app.exception_handler(fastapi.HTTPException)
-返回 {"code": "X"}。
-请求一个不存在的路径，响应体是？
+@RequestParam int page
+请求 /search?keyword=java（没传 page），结果？
 ```
 
-- A. {"code": "X"}
-- B. {"detail": "Not Found"}
+- A. page = 0
+- B. 400 缺少参数 page
+- C. page = null
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。路由 404 是 Starlette 的 HTTPException 抛的，它是父类，子类的 handler 接不住。我实际运行：自己 raise 的返回 {"code": "X"}，不存在的路径返回 {"detail": "Not Found"}。
+**正确答案：B**。@RequestParam 默认 required = true。要可选就写 defaultValue 或 required = false（且类型用包装类）。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-先注册中间件 inner，再注册 request_id。
-请求进来时谁先执行？
-```
+前端用 axios.post(url, qs.stringify(data)) 发表单格式，后端用 @RequestBody 接，返回？
 
-- A. inner
-- B. request_id
+- A. 200
+- B. 415 Unsupported Media Type
+- C. 404
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。后注册的包在外层，先拿到请求、最后拿到响应。
+**正确答案：B**。@RequestBody 只读 JSON 等消息体，Content-Type 是 application/x-www-form-urlencoded 时没有合适的转换器。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-路由里抛 RuntimeError，被 Exception 兜底 handler 转成 500。
-中间件 request_id 设置的 X-Request-ID 响应头还在吗？
-```
+后端返回 {"id": 1876543210987654321}，前端 JSON.parse 后 id 是？
 
-- A. 在
-- B. 不在
+- A. 完全一样
+- B. 末尾几位变了
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。兜底 handler 在最外层的 ServerErrorMiddleware，异常直接穿过自定义中间件，"离开"那一半没执行，所以没有这个头。
+**正确答案：B**。超过 2 的 53 次方的整数在 JS 里会丢精度，后端应把 Long 序列化成字符串。
 
 </details>
 
 ### 4. 先作答
 
-500 错误应该返回什么 message？
+直接用 UserEntity 接收注册请求，最大的风险是？
 
-- A. str(exc)，方便前端排查
-- B. 固定文案，异常详情只写服务端日志
+- A. 性能差
+- B. 前端多传 role、id 等字段就能改掉不该改的数据
+- C. 无法编译
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。异常原文可能包含 SQL、路径、密钥，返回给前端是安全隐患。前端拿 Request ID 找后端查日志。
+**正确答案：B**。批量赋值（mass assignment）漏洞。DTO 只放允许前端传的字段。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. FastAPI 统一错误要接哪几类异常？</summary>
+<details><summary>1. @RequestParam 和 @RequestBody 的区别？</summary>
 
-自定义业务异常、RequestValidationError、Starlette 的 HTTPException、Exception 兜底。
-
-</details>
-
-<details><summary>2. FastAPI 中间件的执行顺序？</summary>
-
-洋葱模型，后注册的在外层：请求从外往里，响应从里往外。
+@RequestParam 取查询串或表单里的单个参数；@RequestBody 把整个 JSON 请求体反序列化成对象，一个方法只能有一个。
 
 </details>
 
-<details><summary>3. 为什么 500 响应拿不到中间件加的响应头？</summary>
+<details><summary>2. 为什么要区分 DTO、VO 和 Entity？</summary>
 
-Exception 兜底挂在最外层 ServerErrorMiddleware，未处理异常不会走完自定义中间件的后半段。
+防止批量赋值越权和敏感字段泄露；让接口和表结构解耦；每层只暴露需要的字段。
+
+</details>
+
+<details><summary>3. Long 型 ID 返回前端有什么坑？</summary>
+
+超过 2^53 会丢精度，要用 ToStringSerializer 或全局配置把 Long 序列化成字符串。
 
 </details>
 
 ## 动手任务
 
-给 YokeAgent 加 `src/yoke/api/errors.py`：① 定义 `AppError(code, message, status)`；② 注册 4 个 handler，统一返回 `{code, message}`；③ 写 Request ID 中间件：优先用请求头里的 X-Request-ID，没有就生成 uuid4，写进响应头；④ 测试覆盖 404 / 405 / 422 / 500 四种情况的响应结构。交付：代码 + 4 个测试。（测试里不要断言 uuid 的具体值，只断言存在。）
+给昨天的 TodoController 加：① `GET /api/todos/search?keyword=&page=1&size=10`，page 和 size 有默认值；② POST 改成用 `CreateTodoDTO` record 接收，返回 `TodoVO`（不含内部字段 createdBy）；③ 用 curl 分别测：不传 keyword、page=abc、不带 Content-Type 发 JSON，记录三种错误的状态码。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在给 FastAPI 项目做统一错误处理和 Request ID 中间件，代码如下（粘贴）。请你像资深后端一样 Review：有没有漏接的异常类型、500 会不会泄露内部信息、中间件顺序对不对、500 时 Request ID 还在不在。只指出问题并问我打算怎么改，不要直接给代码。
+我写了一组 Spring Boot 接口（贴在下面）。请你只从"参数接收和对象分层"角度 review：注解用对没有、必填和默认值是否合理、有没有直接暴露 Entity、Long 精度问题。每个问题只说位置和原因，让我自己改。
 ```
 
 ## 完成标准（今天算学会的证据）

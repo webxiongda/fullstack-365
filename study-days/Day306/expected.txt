@@ -1,6 +1,5 @@
-【最有挑战的一件事】
-  约 62 秒，A 段占比 48%
-  ✅ 可以直接用
-【和同事意见不合】
-  约 10 秒，A 段占比 36%
-  ❌ 缺少 T 段；A 段只占 36%，行动讲得太少；R 段没有数字；R 段没有反思或改进
+self -> next review in 7 day(s)
+hint -> next review in 3 day(s)
+answer -> next review in 1 day(s)
+self -> next review in 7 day(s)
+mock: 45 min, 2 medium problems, 20 min each + 5 min review

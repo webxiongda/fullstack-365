@@ -1,44 +1,55 @@
-# 工具参数校验与错误回传：Pydantic 校验模型给的 arguments，失败时生成"模型看得懂、能照着改"的错误信息
+# Tool Calling 完整调用链：模型说"要调哪个工具" → 我们执行 → 结果作为 tool 消息交回 → 模型给最终回答
 import json
-from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-class CreateTicketArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")  # 模型编出来的多余参数直接拒绝，不悄悄忽略
-    title: str = Field(min_length=4, max_length=50)
-    priority: Literal["low", "medium", "high"] = "medium"
-    assignee_id: int = Field(gt=0)
+import httpx
+from openai import OpenAI
 
-def to_model_message(e: ValidationError) -> str:
-    """把 Pydantic 的错误压成几行：哪个字段、错在哪、收到了什么，不把堆栈丢给模型"""
-    lines = []
-    for err in e.errors(include_url=False):
-        field = ".".join(str(x) for x in err["loc"]) or "(整体)"
-        got = json.dumps(err.get("input"), ensure_ascii=False)[:40]
-        lines.append(f"- {field}: {err['msg']}（收到 {got}）")
-    return "参数校验失败，请修正后重新调用 create_ticket：\n" + "\n".join(lines)
+RUNS = {"run_42": {"status": "failed", "step": 3, "error": "工具 search 超时"}}
 
-def call_tool(raw_arguments: str) -> dict:
-    """返回给 Agent Loop 的统一结构：ok + content；content 会作为 tool 消息回填给模型"""
-    try:
-        args = CreateTicketArgs.model_validate_json(raw_arguments)  # JSON 解析 + 校验一步完成
-    except ValidationError as e:
-        return {"ok": False, "content": to_model_message(e)}
-    return {"ok": True, "content": f"已创建工单《{args.title}》 priority={args.priority} assignee={args.assignee_id}"}
 
-cases = [
-    '{"title": "退款接口 500", "assignee_id": 7}',
-    '{"title": "退款接口 500", "assignee_id": "7"}',                       # 数字写成字符串：宽松模式自动转换
-    '{"title": "坏了", "priority": "urgent", "assignee_id": 0}',          # 三处错误一次性全部返回
-    '{"title": "退款接口 500", "assignee_id": 7, "notify_ceo": true}',     # 编造的参数
-    '{"title": "退款接口 500", "assignee_id": 7',                         # JSON 被截断
-]
-for raw in cases:
-    r = call_tool(raw)
-    print(("✓ " if r["ok"] else "✗ ") + r["content"])
+def get_run_status(run_id: str) -> dict:  # 真正干活的是我们自己的代码，模型只负责"点菜"
+    return RUNS.get(run_id, {"error": f"找不到 {run_id}"})
 
-# 严格模式：不做 "7" -> 7 的转换。对模型来说宽松模式更友好，对外部 API 入参才考虑严格模式
-try:
-    CreateTicketArgs.model_validate_json('{"title": "退款接口 500", "assignee_id": "7"}', strict=True)
-except ValidationError as e:
-    print("strict:", e.errors(include_url=False)[0]["msg"])
+
+TOOLS = [{"type": "function", "function": {
+    "name": "get_run_status", "description": "查询 YokeAgent 某次运行的状态",
+    "parameters": {"type": "object", "properties": {"run_id": {"type": "string"}},
+                   "required": ["run_id"], "additionalProperties": False}}}]
+
+
+def fake_llm(req: httpx.Request) -> httpx.Response:
+    body = json.loads(req.content)
+    msgs = body["messages"]
+    print(f"  -> 模型收到 {len(msgs)} 条消息: {[m['role'] for m in msgs]}，工具 {[t['function']['name'] for t in body.get('tools', [])]}")
+    if msgs[-1]["role"] == "tool":  # 第二轮：看到工具结果，组织成自然语言
+        r = json.loads(msgs[-1]["content"])
+        msg, finish = {"role": "assistant", "content": f"run_42 在第 {r['step']} 步失败，原因：{r['error']}。"}, "stop"
+    else:  # 第一轮：决定调用工具，arguments 是 JSON 字符串
+        call = {"id": "call_1", "type": "function",
+                "function": {"name": "get_run_status", "arguments": json.dumps({"run_id": "run_42"})}}
+        msg, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+    return httpx.Response(200, json={"id": "x", "object": "chat.completion", "created": 0, "model": body["model"],
+                                     "choices": [{"index": 0, "finish_reason": finish, "message": msg}]})
+
+
+client = OpenAI(api_key="sk-fake", base_url="http://fake.local/v1", max_retries=0,
+                http_client=httpx.Client(transport=httpx.MockTransport(fake_llm)))
+REGISTRY = {"get_run_status": get_run_status}
+messages: list[dict] = [{"role": "user", "content": "run_42 为什么失败了？"}]
+
+for round_no in range(1, 5):  # 设上限，防止模型一直要调工具
+    print(f"第 {round_no} 轮请求")
+    resp = client.chat.completions.create(model="fake", messages=messages, tools=TOOLS)
+    choice = resp.choices[0]
+    print(f"  <- finish_reason={choice.finish_reason}")
+    if choice.finish_reason != "tool_calls":
+        print("最终回答:", choice.message.content)
+        break
+    calls = choice.message.tool_calls
+    # 先把"模型要调工具"这条 assistant 消息原样放回历史，否则下一轮 tool 消息对不上
+    messages.append({"role": "assistant", "content": None, "tool_calls": [c.model_dump() for c in calls]})
+    for c in calls:
+        args = json.loads(c.function.arguments)  # 参数是字符串，要自己解析（下一课会校验）
+        result = REGISTRY[c.function.name](**args)
+        print(f"  执行 {c.function.name}({args}) -> {result}")
+        messages.append({"role": "tool", "tool_call_id": c.id, "content": json.dumps(result, ensure_ascii=False)})

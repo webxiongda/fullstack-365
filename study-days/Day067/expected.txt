@@ -1,6 +1,8 @@
-生成的 Schema: {"additionalProperties": false, "description": "工单分诊结果", "properties": {"label": {"enum": ["bug", "feature", "question"], "title": "Label", "type": "string"}, "priority": {"description": "1 最低，5 最高", "maximum": 5, "minimum": 1, "title": "Priority", "type": "integer"}, "summary": {"maxLength": 30, "title": "Summary", "type": "string"}}, "required": ["label", "priority", "summary"], "title": "Triage", "type": "object"}
-tool 参数里的必填字段: ['label', 'priority', 'summary']
-第 1 次: 失败 1 处 -> (root): json_invalid
-第 2 次: 失败 3 处 -> label: literal_error; priority: less_than_equal; confidence: extra_forbidden
-第 3 次: 通过 -> {'label': 'bug', 'priority': 4, 'summary': '登录接口报 500'}
-最终 priority: 4
+AbortPolicy 提交 3 个后: 线程数=2 队列=1
+AbortPolicy 被拒绝(抛异常): [4, 5] 调用者自己执行: [] 线程池执行完: [1, 2, 3]
+CallerRunsPolicy 提交 3 个后: 线程数=2 队列=1
+CallerRunsPolicy 被拒绝(抛异常): [] 调用者自己执行: [4, 5] 线程池执行完: [1, 2, 3]
+DiscardPolicy 提交 3 个后: 线程数=2 队列=1
+DiscardPolicy 被拒绝(抛异常): [] 调用者自己执行: [] 线程池执行完: [1, 2, 3]
+DiscardOldestPolicy 提交 3 个后: 线程数=2 队列=1
+DiscardOldestPolicy 被拒绝(抛异常): [] 调用者自己执行: [] 线程池执行完: [1, 3, 5]

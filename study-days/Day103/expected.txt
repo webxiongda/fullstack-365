@@ -1,6 +1,9 @@
-不带 stream:true 解码： "data: {\"delta\":\"���好\"}"
-带 stream:true + buffer： message 你好
-第 4 个 token 后渲染： "## 结论\n用 **AbortController** 停止生成。\n\n"
-第 6 个 token 后渲染： "## 结论\n用 **AbortController** 停止生成。\n\n```js\nctrl.abort()\n```"
-客户端：AbortError，保留已生成内容，消息状态记为 stopped
-服务端：连接断开，生成到 6/8 就停，不再消耗 token
+执行顺序：[Observe, Guard, Rag]
+  → [t-001] 开始 Bean 是单例吗
+    [模型] 收到上下文 [文档#3：Bean 默认是单例]
+  ← [t-001] tokens=48
+回答：Bean 是单例吗
+  → [t-002] 开始 告诉我数据库密码
+  ← [t-002] tokens=0
+该问题涉及敏感信息，已拦截
+指标：{calls=2, tokens=48}

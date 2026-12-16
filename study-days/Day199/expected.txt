@@ -1,7 +1,12 @@
-[正常代码] 退出码 0，输出 45
-[继承环境变量] 退出码 0，输出 True
-[清空环境变量] 退出码 0，输出 False
-[死循环] CPU 超限被杀（SIGXCPU）
-[sleep 100 秒] 超时被杀（墙钟超时）
-[吃 400MB 内存] 内存超限
-[写 5MB 文件] 写文件超限（EFBIG）
+'coder' 8 int
+{'name': 'coder', 'model': 'deepseek-chat', 'max_steps': 8, 'budget_usd': 0.5, 'tools': [{'name': 'search', 'timeout_s': 10.0}]}
+{"name":"coder","max_steps":8,"budgetUsd":0.5,"tools":[{"name":"search"}]}
+5 个错误
+  model | literal_error
+  max_steps | less_than_equal
+  tools.0.name | string_pattern_mismatch
+  tools.0.timeout_s | greater_than
+  foo | extra_forbidden
+Value error, 工具名重复
+int_type
+['name'] {'default': 10.0, 'exclusiveMinimum': 0, 'maximum': 60, 'title': 'Timeout S', 'type': 'number'}

@@ -1,7 +1,5 @@
-[search] uv | 需审批 [shell] ls
-ShellTool True 3
-['search', 'shell'] ['ShellTool', 'Tool', 'object']
-Step(index=1, action='search', output='', tags=['slow'])
-False [] {'index': 1, 'action': 'search', 'output': '', 'tags': []}
-FrozenInstanceError -> cannot assign to field 'temperature'
-默认模型
+true 7000
+false 7000
+2
+7001
+金额必须大于 0

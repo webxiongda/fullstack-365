@@ -1,7 +1,3 @@
-supported (第 1 次) VIP 用户 30 天内可以退款。 | [1] 写了 30 天
-supported (第 1 次) 退款 5 个工作日内到账。 | [2] 写了 5 个工作日
-unsupported (第 2 次) 退款会额外赠送优惠券。 | 资料没提优惠券
-忠实度 = 2/3 = 0.67
-相关性（切题答案）: 0.623
-相关性（跑题答案）: 0.141
-3 次投票: {'supported': 2, 'unsupported': 1} -> supported
+第 1 次失败：orderId 应为 string，实际是 number；urgent 应为 boolean，实际是 string
+第 2 次失败：JSON 解析失败：没有找到完整的 JSON 对象
+第 3 次成功：{"intent":"refund","orderId":"1001","urgent":true,"reason":"尺码不合适"}

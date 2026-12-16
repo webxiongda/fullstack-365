@@ -1,21 +1,21 @@
-# Day 179 · Memory 与 RAG 结合高频题
+# Day 179 · 首 Token 时延与吞吐
 
-> 第 26 周 · Agent 核心面试串讲 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-06-10（周四） ｜ 类型：课程日
+> 第 26 周 · AI 全栈整合上线 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-06-17（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能答出 Memory 与 RAG 结合的 9 道高频题：记忆分类、短期记忆压缩、记忆写入、冲突处理、记忆和知识库一起检索、混合检索与 RRF、上下文预算、隐私删除、评估，并用一段纯 Python 代码演示
+**今天学完你要能做到**：能说清 TTFT、TPOT、端到端时延和吞吐的定义与组成，用可注入时钟埋点算出 P50 / P95，并讲出降低首 token 时延和提升吞吐的取舍
 
-**为什么值得学**："Agent 怎么记住用户""记忆和 RAG 有什么区别"是 Agent 岗二面的高频题，也最容易答成"存向量库"一句话；这些题对应 YokeAgent 的 M15 知识库和 M22 记忆服务
+**为什么值得学**：M26 要求把首 Token 时延写进 README；"你的系统时延多少、怎么优化的"是 AI 应用面试必问题，只会说"开了流式"不够，要能拆出每一段花在哪
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 长期记忆和 RAG 知识库的区别？
-2. RRF 怎么算、为什么用它？
-3. 用户要求忘掉某条记忆要删哪些地方？
+1. TTFT 由哪几段组成？
+2. 降低 TTFT 的手段？
+3. 并发和吞吐怎么取舍？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,55 +23,61 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 短期记忆 | 当前会话里的消息和状态，靠窗口 + 摘要控制长度 |
-| 长期记忆 | 跨会话保留的东西：语义（事实偏好）、情景（过去的经历）、程序（做事规则） |
-| RRF | 倒数排名融合：每路检索按名次给 1/(k+名次) 分再相加，只看名次不看原始分 |
-| 上下文预算 | 一次请求里给记忆、文档、历史各分多少 token，超了按优先级截 |
-| 被遗忘权 | 用户要求删除时，所有副本（事实、历史、向量、缓存、摘要）都要删干净 |
+| TTFT | Time To First Token：从发出请求到收到第一个 token 的时间，决定用户"等多久才看到字" |
+| TPOT / ITL | Time Per Output Token：之后每个 token 的平均间隔，决定"字出得快不快" |
+| 端到端时延 | 从请求到最后一个 token 的总时间 ≈ TTFT + TPOT × (输出 token 数 − 1) |
+| 吞吐 | 单位时间整个服务生成的 token 数（tokens/s），或每秒处理的请求数 |
+| prefill / decode | 模型先一次性"读完"整个 prompt（prefill，影响 TTFT），再逐个生成 token（decode，影响 TPOT） |
+| P50 / P95 | 把所有请求的耗时排序，第 50% 和第 95% 位置的值；P95 代表"大多数用户的最差体验" |
 
-**结论**：记忆和 RAG 用的是同一套检索技术，区别在**数据的生命周期**：知识库是公共的、人维护、只读；记忆是个人的、Agent 自己写、会过时、要能删。答题时把"写入、更新、检索、遗忘、隔离"五个环节讲全，就和只会说"存向量库"的人拉开了。
+**结论**：用户感受到的速度 = **TTFT（多久出第一个字）+ TPOT（字出得多快）**。TTFT 由网络、排队、RAG 前置步骤、prefill 组成，prompt 越长越慢；TPOT 由模型和服务端负载决定。**并发越高，总吞吐越高，但单个用户的 TPOT 越慢**，这是自建推理服务最核心的取舍。指标一律看 P50 / P95，不看平均值。
 
-**Q1. Agent 的记忆分几类？**
+**1. 一次请求的时间线**
 
-30 秒答：**短期记忆**是当前会话的上下文，在 LangGraph 里就是 Checkpoint 里的消息；**长期记忆**跨会话保存，分三种：语义记忆（"用户住武汉、是年费会员"）、情景记忆（"上次这类工单是重启解决的"）、程序记忆（"这个用户要求回答带表格"这类规则，可以沉淀进提示词）。YokeAgent 的 M22 记忆服务存的主要是语义和情景两类。
+```
+点击发送
+ │ 网络 + 网关 + 鉴权限流          几十 ms
+ │ 查询改写（小模型）              100～300 ms   ← 可以跳过或并行
+ │ 检索 + 重排                     50～200 ms
+ │ 排队（服务端并发满了）           0 ～ 很久     ← 自建服务的大头
+ │ prefill（读完整个 prompt）      和 prompt 长度成正比
+ ▼ 第一个 token  ─────────── TTFT
+ │ decode × N                       每个 token 20～60 ms
+ ▼ 最后一个 token ────────── 端到端时延
+```
 
-追问链：长期记忆和 RAG 知识库什么区别？→ 知识库公共、人维护、只读；记忆按用户隔离、Agent 自己写、会冲突和过时，所以多了更新和遗忘。
+今天代码第 1 部分：同样输出 200 个 token，prompt 从 2000 增加到 8000，TTFT 从 280ms 涨到 880ms，TPOT 不变。不开流式时用户要等到 5255ms 才看到字，开了流式只等 280ms，这就是流式输出最大的价值。
 
-**Q2. 会话太长，短期记忆怎么处理？**
+**2. 并发和吞吐的取舍（今天代码第 2 部分）**
 
-30 秒答：**最近 N 轮原样保留 + 更早的做摘要**，系统提示词和关键事实（订单号、用户的明确要求）单独放进状态不参与裁剪。裁剪时 tool_call 和对应的 tool 结果要**成对删除**，只删一半接口会报错。工具结果在进入历史前就先截断或存成引用。
+| 并发槽位 | TTFT P50 | TTFT P95 | TPOT | 总吞吐 |
+| --- | --- | --- | --- | --- |
+| 1 | 13060ms | 30100ms | 20ms | 46 tok/s |
+| 4 | 280ms | 6928ms | 32ms | 120 tok/s |
+| 8 | 280ms | 280ms | 48ms | 162 tok/s |
 
-**Q3. 长期记忆什么时候写、写什么？**
+8 个请求同时到达：槽位少时后面的请求要排队，TTFT 很难看；槽位多时大家都不排队，总吞吐也更高，但每个用户的字出得慢一些（48ms 一个 token，约 20 tok/s，仍然比人阅读快）。vLLM 这类推理框架的 continuous batching 就是在这条曲线上找平衡点。**这是一个简化模型**，真实情况下 prefill 也会互相抢算力，但趋势一致。用云厂商 API 时你控制不了批大小，能控制的是自己的并发和限流（第 131 天）。
 
-30 秒答：三个时机：用户明确说"记住"时立即写；每轮对话后**异步**用小模型抽取，不阻塞回复；会话结束时批量整理。写的是结构化事实（key、value、来源消息、置信度、时间），不写一次性信息（"帮我查下今天的单"）和敏感信息（身份证、密码）。
+**3. 降低 TTFT 的手段（按性价比排序）**
 
-**Q4. 记忆冲突怎么办？比如先说住北京后来说住武汉。**
+1. **流式输出**：成本为零，体感提升最大。
+2. **首 token 前先给反馈**：发 status 事件（"正在检索"），感知时延比真实时延更重要。
+3. **缩短 prompt**：检索资料只放 Top 5、历史做摘要（第 100～101 天），prefill 直接变快。
+4. **命中 Prompt 缓存**：稳定前缀放前面（第 157 天），缓存命中时厂商的 prefill 更快、更便宜。
+5. **RAG 前置步骤并行或跳过**：BM25 和向量检索并行（第 137 天）；简单问题跳过查询改写；重排只对 Top 20 做。
+6. **连接复用**：全局共用一个 `httpx.AsyncClient`，省掉每次的 TCP + TLS 握手（第 208 天）。
+7. **选更快的模型 / 就近的地域**：对时延敏感的步骤（改写、分类）用小模型，第 129 天的模型路由。
 
-30 秒答：能结构化的按 key 更新：**新值覆盖当前值，旧值带时间进历史**，检索只返回当前值，所以不会出现"住北京"和"住武汉"同时被召回。不好结构化的，先检索出相似的旧记忆，让模型判断 ADD / UPDATE / DELETE / NOOP（Mem0 的思路）。今天代码里城市从北京改成武汉，北京进了历史。
+**4. 怎么测**
 
-**Q5. 记忆和知识库怎么一起用？**
+- **服务端埋点**：收到请求记一个时间，发出第一个 delta 再记一个，差值就是服务端 TTFT；同时记录 prompt_tokens、completion_tokens、模型名，写进第 131 天的用量表。今天的 `measure` 就是这个逻辑，时钟可注入，所以能写成确定的单元测试。线上用 `time.perf_counter()`，不要用 `time.time()`（系统时间可能被校准跳变）。
+- **前端埋点**：`performance.now()` 记录点击发送到第一个 delta 渲染上屏的时间，这才是用户真实感受到的 TTFT。
+- **压测**：用 Locust 或 k6 模拟 10 / 50 / 100 并发，画出"并发数 - TTFT P95 - 吞吐"曲线，找到 P95 开始陡增的拐点，限流阈值就设在拐点之前。
+- **看分位数**：今天代码第 3 部分，20 个请求里 2 个很慢，平均值 920ms 看起来还行，但 P95 是 4000ms，意味着每 20 个用户就有 1 个等了 4 秒。
 
-30 秒答：一次请求**并行查两路**：记忆服务按 (租户, 用户) 查个人事实，知识库做混合检索。拼上下文时记忆放前面（短、对个性化影响大），文档按融合后的名次往后排，超出预算就停。今天代码预算 60 字，两条记忆 + d1 放进去了，d3 因为超预算被截掉。
+**在 YokeAgent 里**：README 里写一张表：TTFT P50 / P95、TPOT、单次问答平均 token 和成本，标明测试条件（模型、prompt 长度、并发数）。第 39 周会做 Agent 的时延拆解，Agent 一次任务有十几次模型调用，每次省 200ms 加起来很可观。
 
-**Q6. 为什么要混合检索？RRF 怎么算？**
-
-30 秒答：向量检索擅长语义相近（"退钱"能找到"退款"），关键词检索擅长精确词（订单号、错误码、型号），两路互补。两路分数量纲不同，不能直接相加，用 RRF：每个文档在每路的得分是 1/(k+名次)，k 一般取 60，各路相加。今天 d1 关键词第 1、向量第 2，d3 正好相反，两者都是 1/61+1/62≈0.0325，并列；名次相同时按 id 排，保证结果稳定。融合之后再交给 Rerank 模型精排。
-
-**Q7. 上下文预算怎么分？**
-
-30 秒答：先扣掉固定部分（系统提示词、工具定义、输出预留），剩下的按配额分给记忆、检索文档、对话历史，比如 10% / 50% / 40%。每一块内部按优先级截。长上下文有 lost in the middle 问题，最关键的内容放开头或结尾。
-
-**Q8. 用户说"忘掉我的地址"，怎么做？隐私怎么保证？**
-
-30 秒答：删除要覆盖**所有副本**：事实表、历史版本、向量索引、缓存、以及会话摘要里提到的内容，删除后写审计记录。隔离靠检索时**程序强制加 tenant_id + user_id 过滤**，不能靠提示词让模型"别说"。敏感字段不入记忆或加密存储。今天代码 forget 之后城市的当前值和历史都没了。
-
-**Q9. 怎么评估记忆和 RAG？**
-
-30 秒答：检索看 recall@k、MRR；生成看忠实度（回答有没有超出检索内容）；记忆单独看写入准确率、冲突是否正确更新、过时记忆被用到的比例、删除后是否还能被召回。都做成离线任务集，改切片策略或换 Embedding 模型前后跑回归。
-
-**今天的代码演示什么**：关键词（二字词命中，BM25 的极简版）和向量（手写 3 维假向量）两路检索 → RRF 融合 → 记忆按 key 更新解决冲突 → 记忆优先按预算拼上下文 → 用户要求删除后事实和历史都清空。真实项目里关键词用 Postgres 全文检索或 rank-bm25，向量用 pgvector。
-
-**面试这样答：**记忆和 RAG 检索技术一样，区别在生命周期：知识库公共只读，记忆按用户隔离、Agent 自己写、会冲突要能删。我的做法是：异步抽取结构化事实，按 key 更新、旧值进历史；请求时并行查记忆和知识库，知识库用 BM25 + 向量再 RRF 融合，记忆优先按预算拼进上下文；检索强制带租户和用户过滤，删除覆盖事实、历史、向量和缓存所有副本。
+**面试这样答：**我把时延拆成 TTFT 和 TPOT。TTFT 由网关、RAG 前置步骤、排队和 prefill 组成，prompt 越长越慢；TPOT 由模型和负载决定。我的优化顺序是：流式输出加首 token 前的状态提示，缩短 prompt（Top 5 检索、历史摘要），稳定前缀命中 Prompt 缓存，检索并行、简单问题跳过改写，复用 HTTP 连接。指标看 P50 和 P95，服务端和前端都埋点。并发上要权衡：并发越高吞吐越高，但单用户 TPOT 变慢，我用压测找到 P95 的拐点来定限流阈值。
 
 ## 代码：一行一行敲
 
@@ -81,7 +87,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day179_memory_rag.py` | **你的练习文件**，从空行开始自己敲 |
+| `day109_ttft_throughput.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -92,240 +98,235 @@ node study-days/day.js 179 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day179_memory_rag.py
+python day109_ttft_throughput.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 14 | `def cosine()` |
-| 19 | `def keyword_rank()` |
-| 25 | `def vector_rank()` |
-| 29 | `def rrf()` |
-| 37 | `class MemoryStore` |
-| 38 | `def __init__()` |
-| 42 | `def upsert()` |
-| 47 | `def forget()` |
-| 52 | `def build_context()` |
+| 5 | `class FakeClock` |
+| 8 | `def __init__()` |
+| 11 | `def now()` |
+| 14 | `def sleep()` |
+| 18 | `def fake_stream()` |
+| 26 | `def measure()` |
+| 37 | `def p()` |
 
 ### 分段参考（共 11 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# Memory 与 RAG 结合的高频点：混合检索 + RRF 融合、记忆按 key 更新解决冲突、按预算拼上下文、用户删除记忆
+# 首 Token 时延（TTFT）与吞吐：用可注入的假时钟埋点，再用简化模型看并发怎么影响两者
 import math
 ```
 
-#### 第 2 段 · 原文件第 4～11 行
+#### 第 2 段 · 原文件第 5～6 行
 
 ```python
-DOCS = {
-    "d1": "退款规则：未发货订单可全额退款",
-    "d2": "发票规则：订单完成后 30 天内可开发票",
-    "d3": "退货流程：已发货订单需先寄回商品",
-    "d4": "会员规则：年费会员享受免运费",
-}
-# 假 Embedding：手写的 3 维向量，维度大致代表 [退款退货, 发票, 会员]
-VEC = {"d1": [0.9, 0.1, 0.0], "d2": [0.1, 0.9, 0.1], "d3": [0.8, 0.0, 0.2], "d4": [0.0, 0.1, 0.9]}
+class FakeClock:
+    """线上用 time.perf_counter()，测试和演示注入假时钟，结果每次都一样"""
 ```
 
-#### 第 3 段 · 原文件第 14～16 行
+#### 第 3 段 · 原文件第 8～9 行
 
 ```python
-def cosine(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    return dot / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
-```
-
-#### 第 4 段 · 原文件第 19～22 行
-
-```python
-def keyword_rank(query: str) -> list[str]:  # 关键词检索：命中的二字词越多越靠前（BM25 的极简版）
-    grams = {query[i:i + 2] for i in range(len(query) - 1)}
-    score = {d: sum(g in t for g in grams) for d, t in DOCS.items()}
-    return [d for d in sorted(score, key=lambda d: (-score[d], d)) if score[d] > 0]
-```
-
-#### 第 5 段 · 原文件第 25～26 行
-
-```python
-def vector_rank(qvec: list[float]) -> list[str]:
-    return sorted(DOCS, key=lambda d: (-cosine(qvec, VEC[d]), d))[:3]
-```
-
-#### 第 6 段 · 原文件第 29～34 行
-
-```python
-def rrf(*ranks: list[str], k: int = 60) -> list[tuple[str, float]]:  # 只看名次不看分数，两路分数量纲不同也能合
-    score: dict[str, float] = {}
-    for rank in ranks:
-        for i, d in enumerate(rank):
-            score[d] = score.get(d, 0) + 1 / (k + i + 1)
-    return sorted(((d, round(s, 4)) for d, s in score.items()), key=lambda x: (-x[1], x[0]))
-```
-
-#### 第 7 段 · 原文件第 37～40 行
-
-```python
-class MemoryStore:  # 长期记忆：同一个 key 新值覆盖旧值，旧值进历史，避免"住武汉"和"住北京"同时存在
     def __init__(self) -> None:
-        self.facts: dict[str, str] = {}
-        self.history: list[tuple[str, str]] = []
+        self.ms = 0
 ```
 
-#### 第 8 段 · 原文件第 42～45 行
+#### 第 4 段 · 原文件第 11～12 行
 
 ```python
-    def upsert(self, key: str, value: str) -> None:
-        if key in self.facts and self.facts[key] != value:
-            self.history.append((key, self.facts[key]))
-        self.facts[key] = value
+    def now(self) -> int:
+        return self.ms
 ```
 
-#### 第 9 段 · 原文件第 47～49 行
+#### 第 5 段 · 原文件第 14～15 行
 
 ```python
-    def forget(self, key: str) -> None:  # 用户说"忘掉"，事实和历史都删
-        self.facts.pop(key, None)
-        self.history = [h for h in self.history if h[0] != key]
+    def sleep(self, ms: int) -> None:
+        self.ms += ms
 ```
 
-#### 第 10 段 · 原文件第 52～60 行
+#### 第 6 段 · 原文件第 18～23 行
 
 ```python
-def build_context(mem: MemoryStore, hits: list[tuple[str, float]], budget: int) -> str:
-    parts = [f"[记忆] {k}={v}" for k, v in sorted(mem.facts.items())] + [f"[{d}] {DOCS[d]}" for d, _ in hits]
-    out, used = [], 0
-    for p in parts:  # 记忆优先，文档按融合名次往后排，超预算就停
-        if used + len(p) > budget:
-            break
-        out.append(p)
-        used += len(p)
-    return "\n".join(out)
+def fake_stream(clock: FakeClock, prompt_tokens: int, out_tokens: int, tpot: int):
+    clock.sleep(80 + prompt_tokens // 10)  # 网关 + 网络 80ms，prefill 和 prompt 长度成正比
+    yield "tok"
+    for _ in range(out_tokens - 1):
+        clock.sleep(tpot)  # decode：每个 token 的生成间隔
+        yield "tok"
 ```
 
-#### 第 11 段 · 原文件第 63～75 行
+#### 第 7 段 · 原文件第 26～34 行
 
 ```python
-q = "未发货订单怎么退款"
-kw, vec = keyword_rank(q), vector_rank([1.0, 0.0, 0.1])
-print("关键词:", kw, "向量:", vec)
-fused = rrf(kw, vec)
-print("RRF:", fused)
-mem = MemoryStore()
-mem.upsert("城市", "北京")
-mem.upsert("城市", "武汉")
-mem.upsert("会员", "年费会员")
-print("记忆:", mem.facts, "历史:", mem.history)
-print(build_context(mem, fused, budget=60))
-mem.forget("城市")
-print("删除后:", mem.facts, "历史:", mem.history)
+def measure(clock: FakeClock, stream) -> dict:
+    """埋点逻辑：从发出请求到第一个 delta 是 TTFT，之后的平均间隔是 TPOT"""
+    start, first, n = clock.now(), None, 0
+    for _ in stream:
+        n += 1
+        if first is None:
+            first = clock.now() - start
+    total = clock.now() - start
+    return {"ttft_ms": first, "tpot_ms": round((total - first) / (n - 1), 1), "total_ms": total, "tokens": n}
+```
+
+#### 第 8 段 · 原文件第 37～39 行
+
+```python
+def p(values: list[int], q: float) -> int:  # 最近秩法求分位数：P50 / P95
+    s = sorted(values)
+    return s[math.ceil(q * len(s)) - 1]
+```
+
+#### 第 9 段 · 原文件第 42～46 行
+
+```python
+print("== 1. 埋点：prompt 长度对首 token 的影响（输出 200 token）")
+for prompt in (2000, 8000):
+    clock = FakeClock()
+    print(f"  prompt {prompt}:", measure(clock, fake_stream(clock, prompt, 200, tpot=25)))
+print("  不开流式：用户要等 total_ms 才看到第一个字；开流式只等 ttft_ms")
+```
+
+#### 第 10 段 · 原文件第 48～56 行
+
+```python
+print("== 2. 8 个请求同时到达，服务端并发槽位不同（prompt 2000，输出 200）")
+PREFILL, OUT, REQS = 280, 200, 8
+for slots in (1, 2, 4, 8):
+    tpot = 20 + 4 * (slots - 1)  # 批越大，单个用户每个 token 越慢，但总吞吐更高
+    wave = PREFILL + (OUT - 1) * tpot  # 一批请求从开始到结束的时间
+    ttfts = [(i // slots) * wave + PREFILL for i in range(REQS)]  # 排在后面批次的要先排队
+    makespan = math.ceil(REQS / slots) * wave
+    print(f"  槽位 {slots}: TTFT P50={p(ttfts, 0.5)}ms P95={p(ttfts, 0.95)}ms "
+          f"TPOT={tpot}ms 单用户 {1000 // tpot} tok/s 总吞吐 {REQS * OUT * 1000 // makespan} tok/s")
+```
+
+#### 第 11 段 · 原文件第 58～60 行
+
+```python
+print("== 3. 平均值会骗人")
+ttfts = [300] * 18 + [4000, 9000]
+print(f"  平均 {sum(ttfts) // len(ttfts)}ms，P50 {p(ttfts, 0.5)}ms，P95 {p(ttfts, 0.95)}ms，最慢 {max(ttfts)}ms")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-关键词: ['d1', 'd3', 'd2'] 向量: ['d3', 'd1', 'd2']
-RRF: [('d1', 0.0325), ('d3', 0.0325), ('d2', 0.0317)]
-记忆: {'城市': '武汉', '会员': '年费会员'} 历史: [('城市', '北京')]
-[记忆] 会员=年费会员
-[记忆] 城市=武汉
-[d1] 退款规则：未发货订单可全额退款
-删除后: {'会员': '年费会员'} 历史: []
+== 1. 埋点：prompt 长度对首 token 的影响（输出 200 token）
+  prompt 2000: {'ttft_ms': 280, 'tpot_ms': 25.0, 'total_ms': 5255, 'tokens': 200}
+  prompt 8000: {'ttft_ms': 880, 'tpot_ms': 25.0, 'total_ms': 5855, 'tokens': 200}
+  不开流式：用户要等 total_ms 才看到第一个字；开流式只等 ttft_ms
+== 2. 8 个请求同时到达，服务端并发槽位不同（prompt 2000，输出 200）
+  槽位 1: TTFT P50=13060ms P95=30100ms TPOT=20ms 单用户 50 tok/s 总吞吐 46 tok/s
+  槽位 2: TTFT P50=5336ms P95=15448ms TPOT=24ms 单用户 41 tok/s 总吞吐 79 tok/s
+  槽位 4: TTFT P50=280ms P95=6928ms TPOT=32ms 单用户 31 tok/s 总吞吐 120 tok/s
+  槽位 8: TTFT P50=280ms P95=280ms TPOT=48ms 单用户 20 tok/s 总吞吐 162 tok/s
+== 3. 平均值会骗人
+  平均 920ms，P50 300ms，P95 4000ms，最慢 9000ms
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-今天代码里 d1 和 d3 的 RRF 分数都是 0.0325，原因是？
+```python
+# 运行今天的代码
+clock = FakeClock()
+print(measure(clock, fake_stream(clock, 8000, 200, tpot=25))["ttft_ms"])
+```
 
-- A. 两篇文档内容一样
-- B. d1 关键词第 1、向量第 2，d3 正好相反，1/61+1/62 相同
-- C. 向量分数相同
-- D. RRF 只看关键词
+- A. 280
+- B. 880
+- C. 5855
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。RRF 只看名次，两者名次对称所以同分；排序再按 id 打破平局，结果稳定。
+**正确答案：B**。80ms 固定开销 + 8000 // 10 = 800ms 的 prefill，共 880ms；5855 是端到端时延。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-build_context 预算 60 字，为什么 d3 没进上下文？
+```python
+# 8 个请求，并发槽位 4
+# TTFT P95 是多少？
+```
 
-- A. d3 没被检索到
-- B. 记忆和 d1 已用 42 字，再加 d3 的 21 字就是 63，超了
-- C. d3 是向量结果被过滤
-- D. d3 被删除了
+- A. 13060ms
+- B. 280ms
+- C. 6928ms
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。两条记忆 12 + 10 字，d1 20 字，共 42；d3 21 字，42 + 21 &gt; 60，所以停下。
+**正确答案：C**。第二批 4 个请求要等第一批跑完（280 + 199 × 32 = 6648ms）再 prefill 280ms，P95 落在第二批上：6928ms。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-用户先说住北京、后说住武汉，今天的 MemoryStore 检索时返回？
+```python
+ttfts = [300] * 18 + [4000, 9000]
+# 平均值、P50、P95 分别是？
+```
 
-- A. 北京和武汉都返回
-- B. 只返回武汉，北京在历史里
-- C. 只返回北京
-- D. 报错冲突
+- A. 920ms、300ms、4000ms
+- B. 300ms、300ms、300ms
+- C. 920ms、920ms、9000ms
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。同一个 key 新值覆盖当前值，旧值进 history，检索只用 facts。
+**正确答案：A**。平均值被两个慢请求拉高但仍"看起来还行"，P95 才暴露出每 20 个用户就有一个要等 4 秒。
 
 </details>
 
 ### 4. 先作答
 
-多租户下防止召回别人的记忆，最可靠的做法是？
+下面哪个优化对 TTFT 没有帮助？
 
-- A. 系统提示词里写"不要泄露别人的信息"
-- B. 检索时程序强制加 tenant_id + user_id 过滤
-- C. 让模型自己判断
-- D. 向量维度设大一点
+- A. 稳定前缀命中 Prompt 缓存
+- B. 把 max_tokens 从 1000 调到 2000
+- C. 检索结果从 Top 20 减到 Top 5
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。隔离必须是程序层的硬过滤，提示词只能降低概率。
+**正确答案：B**。max_tokens 只限制输出长度，影响的是端到端时延的上限，不影响第一个 token 什么时候出来。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 长期记忆和 RAG 知识库的区别？</summary>
+<details><summary>1. TTFT 由哪几段组成？</summary>
 
-检索技术相同；知识库公共、人维护、只读；记忆按用户隔离、Agent 自己写，会冲突过时，要有更新和删除。
-
-</details>
-
-<details><summary>2. RRF 怎么算、为什么用它？</summary>
-
-每路按名次给 1/(k+名次)（k 常取 60）再相加；只看名次，解决两路分数量纲不同不能直接相加的问题。
+网络 + 网关鉴权限流 + RAG 前置步骤（改写、检索、重排）+ 排队 + prefill；prompt 越长 prefill 越慢。
 
 </details>
 
-<details><summary>3. 用户要求忘掉某条记忆要删哪些地方？</summary>
+<details><summary>2. 降低 TTFT 的手段？</summary>
 
-事实表、历史版本、向量索引、缓存、会话摘要里的副本，并写审计记录。
+流式 + 首 token 前状态提示；缩短 prompt；稳定前缀命中缓存；检索并行、跳过不必要的改写；复用连接；时延敏感步骤用小模型。
+
+</details>
+
+<details><summary>3. 并发和吞吐怎么取舍？</summary>
+
+并发越高总吞吐越高、排队越少，但单用户 TPOT 变慢；压测画出 P95 曲线，限流阈值设在拐点之前。
 
 </details>
 
 ## 动手任务
 
-20 分钟：① 录音答 Q1、Q4、Q6，每题不超过 40 秒；② 改今天的代码：给 MemoryStore 每条事实加 updated_at（用一个递增的整数模拟时间），build_context 里只取最近更新的 1 条记忆，看输出怎么变；③ 在 `yoke-agent/docs/interview/memory-rag.md` 写 9 题的自己版本答案，Q5 附上 YokeAgent 一次请求里记忆 / 文档 / 历史的 token 配额表。
+在今天的代码上：① 给 `fake_stream` 加一个 `cached_prefix` 参数，命中缓存的那部分 prompt 的 prefill 只算 1/10 的时间，打印 prompt 8000、缓存命中 6000 时的 TTFT；② 第 2 部分加上槽位 16，观察总吞吐还涨不涨、TPOT 变成多少；③ 写 3 行结论：你会把 YokeAgent 的并发上限设在哪，为什么。交付：代码 + 输出 + 结论。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是 AI Agent 岗的二面面试官，考"Memory 与 RAG 结合"。先问我"你的 Agent 怎么记住用户"，然后顺着我的回答依次追问：写入时机和写什么 → 冲突怎么处理 → 和知识库怎么一起检索 → 混合检索和 RRF → 上下文预算怎么分 → 用户要求删除时删哪些地方 → 怎么评估。规则：一次只问一个；如果我只说"存向量库"这类笼统答案，追问"具体存什么字段、什么时候更新"，不要替我回答；最后告诉我哪个环节（写入 / 更新 / 检索 / 遗忘 / 隔离）讲得最弱。
+我今天学了首 Token 时延与吞吐：TTFT、TPOT、prefill / decode、P50 / P95、并发与吞吐的取舍、降低 TTFT 的手段。请你扮演面试官，先问我"你的知识库问答 TTFT 是多少、怎么测的"，然后根据我的回答追问每一段时间花在哪、怎么优化、并发上来以后怎么办。一次只问一个问题，等我回答后再点评，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

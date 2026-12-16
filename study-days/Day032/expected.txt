@@ -1,28 +1,6 @@
-GET /agents/1
-  → 进入 request_id /agents/1
-    → 进入 inner
-    ← 离开 inner
-  ← 离开 request_id 200
-  200 {'id': 1} req-001
-GET /agents/404
-  → 进入 request_id /agents/404
-    → 进入 inner
-    ← 离开 inner
-  ← 离开 request_id 404
-  404 {'code': 'AGENT_NOT_FOUND', 'message': 'agent 不存在'} req-001
-GET /agents/abc
-  → 进入 request_id /agents/abc
-    → 进入 inner
-    ← 离开 inner
-  ← 离开 request_id 422
-  422 {'code': 'VALIDATION_ERROR', 'message': 'path.agent_id: int_parsing'} req-001
-GET /nope
-  → 进入 request_id /nope
-    → 进入 inner
-    ← 离开 inner
-  ← 离开 request_id 404
-  404 {'code': 'HTTP_404', 'message': 'Not Found'} req-001
-GET /agents/500
-  → 进入 request_id /agents/500
-    → 进入 inner
-  500 {'code': 'INTERNAL_ERROR', 'message': '服务器内部错误'} None
+keyword=java&page=2 → 搜索 java 第 2 页
+keyword=java → 搜索 java 第 1 页
+keyword=java&page=x → 400 参数 page=x 类型不对
+page=3 → 400 缺少参数 keyword
+DTO: CreateUserDTO[name=Bear, age=28, vip=true]
+VO: UserVO[id=1001, name=Bear, vip=true]

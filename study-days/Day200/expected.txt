@@ -1,13 +1,10 @@
-== 文件系统
-src/app.py             允许 -> src/app.py
-notes/../src/app.py    允许 -> src/app.py
-../../etc/passwd       路径逃出工作区
-/etc/passwd            路径逃出工作区
-etc_link/hosts         路径逃出工作区
-== 网络出口
-https://api.openai.com/v1/chat/completions   放行：api.openai.com -> 104.18.7.192
-http://pypi.org/simple/                      拒绝：只允许 https
-https://evil.example/upload                  拒绝：evil.example 不在白名单
-https://169.254.169.254/latest/meta-data/    拒绝：169.254.169.254 是内网 / 本机 / 元数据地址
-https://docs.yoke.dev/guide                  拒绝：127.0.0.1 是内网 / 本机 / 元数据地址
-https://pypi.org/simple/httpx/               放行：pypi.org -> 151.101.0.223
+PASSED test_ask_strips_answer
+PASSED test_llm_error_bubbles
+PASSED test_parse_budget_ok[1.5-1.5]
+PASSED test_parse_budget_ok[$2-2.0]
+PASSED test_parse_budget_ok[10-10.0]
+PASSED test_parse_budget_bad[0]
+PASSED test_parse_budget_bad[-1]
+PASSED test_parse_budget_bad[abc]
+PASSED test_monkeypatch_env
+共 9 个用例，退出码 0

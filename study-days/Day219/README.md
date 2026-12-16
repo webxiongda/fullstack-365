@@ -1,20 +1,21 @@
-# Day 219 · Agent 事件协议设计
+# Day 219 · SQL：Join、聚合与窗口函数
 
-> 第 32 周 · 实时通信与前端 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-20（周二） ｜ 类型：课程日
+> 第 32 周 · PostgreSQL 与 ORM ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-27（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能设计一套 Agent 执行事件协议：统一信封（版本、run_id、seq、step_id、type）+ 按 type 区分的载荷，用 Pydantic 判别联合校验，并说清版本兼容和序号的规则
+**今天学完你要能做到**：会写 JOIN、GROUP BY + HAVING，能用窗口函数做"每组取最新一条"和累计统计
 
-**为什么值得学**：事件协议是 Agent 后端和前端之间的"合同"，面试官会追问"字段怎么设计、加新类型老前端会不会崩、怎么知道丢了事件"；M32 的断线补发、可视化、审批都建立在它上面
+**为什么值得学**：Agent 平台的用量看板、成功率统计、"每个 Agent 最近一次运行"全靠这几种 SQL；窗口函数是社招 SQL 面试题的高频考点
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. Agent 事件信封里有哪些字段，各自干什么？
-2. 事件协议的兼容规则？
+1. GROUP BY 和窗口函数的区别？
+2. 怎么取每个 Agent 最近一次运行？
+3. WHERE 和 HAVING 的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,60 +23,67 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 事件信封（Envelope） | 每条事件都有的公共字段：版本、run_id、seq、step_id、type，像快递单的统一面单 |
-| 判别联合（Discriminated Union） | 用一个字段（这里是 type）决定剩下的字段长什么样。TS 里的 `type A = {type:"x"} \| {type:"y"}` 就是它 |
-| seq | 同一个 Run 内严格递增的序号，由服务端写入事件日志时分配，用来排序、去重、发现丢失 |
-| 增量事件（delta） | 只发"新增的那一点"，比如 LLM 新吐出的两个字，前端自己拼 |
-| 向前兼容 | 老版本前端遇到新版本服务端多出来的类型或字段，能跳过而不是崩溃 |
-| TypeAdapter | Pydantic 2 里给"不是 BaseModel 的类型"（比如联合类型）做校验和生成 JSON Schema 的工具 |
+| JOIN | 把两张表按条件拼成一张，像按 id 把两个数组合并 |
+| LEFT JOIN | 左表全保留，右表没匹配上的填 NULL |
+| GROUP BY | 按某列分组，再对每组做 count / sum / avg，相当于 lodash 的 groupBy + reduce |
+| HAVING | 对分组后的结果再过滤 |
+| 窗口函数 | 在不合并行的前提下，给每一行算一个"组内排名 / 累计值" |
+| PARTITION BY | 窗口函数里的分组，相当于"每组各算各的" |
 
-**结论**：事件协议 = **统一信封 + 按 type 区分的载荷**。信封里最关键的是 **seq**：前端靠它排序、去重、发现丢失，断线时靠它续传。协议要能**加类型、加字段而不升版本**，老前端遇到不认识的类型就跳过；只有删字段、改字段含义才升 `v`。
+**先说结论**：GROUP BY 会把多行**压成一行**；窗口函数**保留每一行**，只是多算一列。要"每组一个汇总数"用 GROUP BY，要"每组里排第几、累计多少"用窗口函数。
 
-**1. YokeAgent 的事件清单**
+#### SQL 的执行顺序（和书写顺序不同）
 
-| type | 什么时候发 | 关键载荷 |
+| 顺序 | 子句 | JS 类比 |
 | --- | --- | --- |
-| run.started | Run 开始 | task、agent 名称 |
-| step.started / step.finished | 一个步骤（一次思考或一次工具调用）开始 / 结束 | step_id、name；finished 带 status 和完整输出摘要 |
-| llm.delta | 模型每吐出一段文字 | text（只有增量） |
-| tool.called / tool.result | 调用工具 / 工具返回 | tool、args；result 太大时只发摘要 + 详情链接 |
-| approval.requested / approval.resolved | 需要人工审批 / 审批完成 | approval_id、risk、action；resolved 带结果和审批人 |
-| run.finished | Run 结束 | status：succeeded / failed / cancelled，失败带错误码 |
+| 1 | FROM / JOIN | 拿到数组，按 id 合并 |
+| 2 | WHERE | .filter()：分组前过滤行 |
+| 3 | GROUP BY | groupBy() |
+| 4 | HAVING | 对每组结果 .filter() |
+| 5 | SELECT（含窗口函数） | .map() |
+| 6 | ORDER BY / LIMIT | .sort().slice() |
 
-**2. 设计规则**
+所以 WHERE 里不能用聚合函数（还没分组），也不能用 SELECT 里起的别名（还没算出来）。PG 的 HAVING 同样不认 SELECT 别名，要把表达式再写一遍；SQLite 和 MySQL 放宽了这条，别被它们带偏。
 
-- **seq 由服务端分配，不用时间戳**：时间戳会重复、多台机器时钟不一致，没法判断"中间有没有漏"。seq 是写入事件日志（数据库表或 Redis Stream）时生成的，`(run_id, seq)` 唯一。
-- **增量 + 定期完整值**：`llm.delta` 只发增量，省带宽；但 `step.finished` 里再带一次完整输出。这样前端就算漏了几个 delta，步骤结束时也能纠正。前端类比：WebSocket 协同里的 op + 定期快照。
-- **type 用"名词.动词"**：`tool.called`、`approval.resolved`，按前缀就能分组订阅、分组展示。
-- **step_id 建立层级**：delta、tool 事件都挂在某个 step 下，前端才能把它们放进同一个可展开的卡片里。多 Agent 时再加 `agent_id`、`parent_step_id`。
-- **大载荷不进事件**：工具返回 2MB 的 JSON 时，事件里只放摘要和 `/runs/r1/steps/s2/output` 链接，用户点开再拉。
-- **脱敏**：事件会被存储、回放、推给多个页面，密钥、手机号在服务端出口就要打码。
+#### JOIN 的两个坑
 
-**3. 服务端：Pydantic 判别联合（以 pydantic 2.14.4 为准）**
+- **INNER JOIN 会丢行**：没有任何 run 的 reviewer 直接消失。做"每个 Agent 的统计"时要用 LEFT JOIN，否则看板上少一个 Agent 都没人发现。
+- **LEFT JOIN 后 count(*) 不等于 0**：reviewer 没有 run，但 LEFT JOIN 给它补了一行 NULL，`count(*)` 数行数得 1；`count(r.id)` 只数非 NULL 的值，得 0。`sum` 全是 NULL 时结果也是 NULL，要用 `coalesce(sum(...), 0)`。
 
-今天的代码用 `Annotated[Union[...], Field(discriminator="type")]` 定义事件，`TypeAdapter(Event).validate_json(raw)` 按 type 直接选中对应的模型校验，报错信息也会精确到 `('approval.requested', 'risk')`。`adapter.json_schema()` 能导出 JSON Schema，再用 `json-schema-to-typescript` 生成前端类型，前后端共用一个定义。**服务端出口必须校验**，别让一条坏事件推到所有前端。
+#### 窗口函数四件套
 
-**4. 前端：TS 类型（参考）**
+| 函数 | 作用 | 并列时（5000, 5000, 1200） |
+| --- | --- | --- |
+| row_number() | 组内编号 1, 2, 3 | 1, 2, 3（并列也强行分先后） |
+| rank() | 排名，并列后跳号 | 1, 1, 3 |
+| dense_rank() | 排名，并列后不跳号 | 1, 1, 2 |
+| sum() OVER (ORDER BY ...) | 累计值 | 逐行累加 |
+
+**"每组取最新一条"**的标准写法：子查询里 `row_number() OVER (PARTITION BY agent_id ORDER BY id DESC)`，外层取 `rn = 1`。窗口函数不能直接写在 WHERE 里（执行顺序在 SELECT），所以必须套一层。
+
+#### PG 的两个好用写法
 
 ```
-type Envelope = { v: 1; run_id: string; seq: number; step_id?: string }
-type AgentEvent = Envelope & (
-  | { type: 'run.started'; task: string }
-  | { type: 'llm.delta'; text: string }
-  | { type: 'tool.called'; tool: string; args: Record<string, unknown> }
-  | { type: 'approval.requested'; approval_id: string; risk: 'low' | 'high' }
-  | { type: 'run.finished'; status: 'succeeded' | 'failed' | 'cancelled' }
-)
-// switch (ev.type) 里 TS 会自动收窄类型，default 分支什么都不做 = 跳过未知类型
+-- FILTER：一条 SQL 同时算总数和失败数
+SELECT agent_id, count(*) AS total,
+       count(*) FILTER (WHERE status = 'failed') AS failed
+FROM runs GROUP BY agent_id;
+
+-- DISTINCT ON：PG 独有的"每组取第一条"
+SELECT DISTINCT ON (agent_id) agent_id, id, status
+FROM runs ORDER BY agent_id, id DESC;
+
+-- LAG：和上一行比较，算两次运行之间的 token 变化
+SELECT id, tokens, tokens - lag(tokens) OVER (ORDER BY id) AS diff FROM runs;
 ```
 
-**5. 读懂今天的输出**
+今天的代码用 SQLite 演示，窗口函数语法和 PG 一致。注意成功率我用的是 `avg(CASE WHEN ... THEN 1.0 ELSE 0 END)`，这种写法在 PG、MySQL、SQLite 都能跑。
 
-- `seq=5 跳过未知类型 step.usage`：服务端新版本加了类型，老前端跳过，不崩。所以前端判断要先看 type 在不在已知列表里，**别对未知类型抛异常**。
-- `序号跳跃 5 -> 7`：seq=6 丢了。前端发现后应该带 `Last-Event-ID=5` 重连补发（第 220 天）。
-- `seq=8 校验失败 ... literal_error`：risk 传了 `urgent`，不在允许值里。这是服务端的 bug，前端跳过这条并上报监控。
+#### 在 YokeAgent 里
 
-**面试这样答：**我的事件协议分两层：统一信封有版本号、run_id、seq、step_id 和 type，载荷按 type 区分，服务端用 Pydantic 判别联合在出口校验，再导出 JSON Schema 生成前端 TS 类型。seq 是写事件日志时分配的、同一个 Run 内严格递增，前端用它排序、去重、发现丢失，断线时用它续传。兼容规则是加类型、加字段不升版本，前端跳过未知类型；删字段、改含义才升版本。LLM 输出发增量，步骤结束时再带一次完整值，漏了 delta 也能纠正。
+第 19 周的用量统计、第 37 周的 token 成本看板，都是"按租户 / Agent / 天 GROUP BY"加"窗口函数算环比"。
+
+**面试这样答：**SQL 的执行顺序是 FROM/JOIN、WHERE、GROUP BY、HAVING、SELECT、ORDER BY、LIMIT，所以 WHERE 不能用聚合，过滤分组结果要用 HAVING。统计每个实体时用 LEFT JOIN 防止丢行，并且用 count(列) 而不是 count(*)。窗口函数不合并行，用 PARTITION BY 分组、ORDER BY 排序，每组取最新一条就是 row_number 等于 1；rank 并列跳号，dense_rank 不跳号。
 
 ## 代码：一行一行敲
 
@@ -85,7 +93,7 @@ type AgentEvent = Envelope & (
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day219_event_protocol.py` | **你的练习文件**，从空行开始自己敲 |
+| `day37_join_window.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -96,256 +104,219 @@ node study-days/day.js 219 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with pydantic==2.14.4 python day219_event_protocol.py
+python day37_join_window.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 7 | `class Base` |
-| 13 | `class RunStarted` |
-| 17 | `class StepStarted` |
-| 21 | `class LlmDelta` |
-| 25 | `class ToolCalled` |
-| 30 | `class ApprovalRequested` |
-| 35 | `class RunFinished` |
+| 18 | `def show()` |
 
-### 分段参考（共 13 段，建议每段敲完保存一次）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# Agent 事件协议：统一信封 + 按 type 区分的 payload（Pydantic 判别联合），校验、序号检查、未知类型兼容
-import json
-from typing import Annotated, Literal, Union
+"""Join、聚合与窗口函数：统计每个 Agent 的运行情况"""
+import sqlite3
 ```
 
-#### 第 2 段 · 原文件第 5 行
+#### 第 2 段 · 原文件第 4～15 行
 
 ```python
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+conn = sqlite3.connect(":memory:")
+conn.executescript("""
+CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL,
+    status TEXT NOT NULL, tokens INTEGER NOT NULL
+);
+INSERT INTO agents VALUES (1, 'planner'), (2, 'coder'), (3, 'reviewer');
+INSERT INTO runs VALUES
+    (1, 1, 'succeeded', 1200), (2, 1, 'failed', 300), (3, 2, 'succeeded', 5000),
+    (4, 1, 'succeeded', 800), (5, 2, 'succeeded', 5000), (6, 2, 'succeeded', 100);
+""")
 ```
 
-#### 第 3 段 · 原文件第 7～11 行
+#### 第 3 段 · 原文件第 18～21 行
 
 ```python
-class Base(BaseModel):
-    v: Literal[1] = 1            # 协议版本，破坏性变更才升级
-    run_id: str
-    seq: int = Field(ge=1)       # 同一个 Run 内严格递增，断线补发靠它
-    step_id: str | None = None
+def show(title: str, sql: str) -> None:
+    print(f"-- {title}")
+    for row in conn.execute(sql):
+        print("  ", row)
 ```
 
-#### 第 4 段 · 原文件第 13～15 行
+#### 第 4 段 · 原文件第 24～26 行
 
 ```python
-class RunStarted(Base):
-    type: Literal["run.started"]
-    task: str
+show("INNER JOIN：没有 run 的 reviewer 消失了", """
+SELECT a.name, count(*) FROM agents a JOIN runs r ON r.agent_id = a.id
+GROUP BY a.id ORDER BY a.id""")
 ```
 
-#### 第 5 段 · 原文件第 17～19 行
+#### 第 5 段 · 原文件第 28～31 行
 
 ```python
-class StepStarted(Base):
-    type: Literal["step.started"]
-    name: str
+show("LEFT JOIN：count(*) 和 count(r.id) 的区别", """
+SELECT a.name, count(*) AS all_rows, count(r.id) AS runs, coalesce(sum(r.tokens), 0) AS tokens
+FROM agents a LEFT JOIN runs r ON r.agent_id = a.id
+GROUP BY a.id ORDER BY a.id""")
 ```
 
-#### 第 6 段 · 原文件第 21～23 行
+#### 第 6 段 · 原文件第 33～36 行
 
 ```python
-class LlmDelta(Base):
-    type: Literal["llm.delta"]
-    text: str                    # 只发增量，前端自己拼
+show("HAVING：成功率低于 70% 的 Agent", """
+SELECT a.name, round(avg(CASE WHEN r.status = 'succeeded' THEN 1.0 ELSE 0 END), 2)
+FROM agents a JOIN runs r ON r.agent_id = a.id
+GROUP BY a.id HAVING avg(CASE WHEN r.status = 'succeeded' THEN 1.0 ELSE 0 END) < 0.7""")
 ```
 
-#### 第 7 段 · 原文件第 25～28 行
+#### 第 7 段 · 原文件第 38～43 行
 
 ```python
-class ToolCalled(Base):
-    type: Literal["tool.called"]
-    tool: str
-    args: dict
+show("ROW_NUMBER：每个 Agent 最近一次 run", """
+SELECT name, run_id, status FROM (
+    SELECT a.name, r.id AS run_id, r.status,
+           row_number() OVER (PARTITION BY r.agent_id ORDER BY r.id DESC) AS rn
+    FROM runs r JOIN agents a ON a.id = r.agent_id
+) WHERE rn = 1 ORDER BY run_id""")
 ```
 
-#### 第 8 段 · 原文件第 30～33 行
+#### 第 8 段 · 原文件第 45～50 行
 
 ```python
-class ApprovalRequested(Base):
-    type: Literal["approval.requested"]
-    approval_id: str
-    risk: Literal["low", "high"]
-```
-
-#### 第 9 段 · 原文件第 35～37 行
-
-```python
-class RunFinished(Base):
-    type: Literal["run.finished"]
-    status: Literal["succeeded", "failed", "cancelled"]
-```
-
-#### 第 10 段 · 原文件第 39～42 行
-
-```python
-Event = Annotated[Union[RunStarted, StepStarted, LlmDelta, ToolCalled, ApprovalRequested, RunFinished],
-                  Field(discriminator="type")]
-adapter = TypeAdapter(Event)
-KNOWN = {"run.started", "step.started", "llm.delta", "tool.called", "approval.requested", "run.finished"}
-```
-
-#### 第 11 段 · 原文件第 44～53 行
-
-```python
-WIRE = [
-    {"run_id": "r1", "seq": 1, "type": "run.started", "task": "退掉订单 42"},
-    {"run_id": "r1", "seq": 2, "type": "step.started", "step_id": "s1", "name": "思考"},
-    {"run_id": "r1", "seq": 3, "type": "llm.delta", "step_id": "s1", "text": "先查"},
-    {"run_id": "r1", "seq": 4, "type": "llm.delta", "step_id": "s1", "text": "订单"},
-    {"run_id": "r1", "seq": 5, "type": "step.usage", "step_id": "s1", "tokens": 88},   # 新版服务端加的类型
-    {"run_id": "r1", "seq": 7, "type": "tool.called", "step_id": "s2", "tool": "refund", "args": {"id": 42}},
-    {"run_id": "r1", "seq": 8, "type": "approval.requested", "step_id": "s2", "approval_id": "a1", "risk": "urgent"},
-    {"run_id": "r1", "seq": 9, "type": "run.finished", "status": "succeeded"},
-]
-```
-
-#### 第 12 段 · 原文件第 55～70 行
-
-```python
-last_seq, text = 0, ""
-for raw in map(json.dumps, WIRE):                      # 模拟从 SSE 的 data 里拿到的字符串
-    msg = json.loads(raw)
-    if msg["seq"] != last_seq + 1:
-        print(f"⚠ 序号跳跃 {last_seq} -> {msg['seq']}，需要按 Last-Event-ID 补发")
-    last_seq = msg["seq"]
-    if msg["type"] not in KNOWN:                       # 向前兼容：老前端遇到新类型跳过，不崩
-        print(f"seq={msg['seq']} 跳过未知类型 {msg['type']}")
-        continue
-    try:
-        ev = adapter.validate_json(raw)
-    except ValidationError as e:
-        err = e.errors()[0]
-        print(f"seq={msg['seq']} 校验失败 {err['loc']} {err['type']}")
-        continue
-    if isinstance(ev, LlmDelta):
-```
-
-#### 第 13 段 · 原文件第 71～74 行
-
-```python
-        text += ev.text
-    print(f"seq={ev.seq} {type(ev).__name__} ok")
-print("拼好的文本:", text)
-print("JSON Schema 里的类型:", sorted(adapter.json_schema()["discriminator"]["mapping"]))
+show("RANK / DENSE_RANK / 累计 token", """
+SELECT id, tokens,
+       rank()       OVER (ORDER BY tokens DESC) AS rnk,
+       dense_rank() OVER (ORDER BY tokens DESC) AS dense,
+       sum(tokens)  OVER (ORDER BY id) AS running_total
+FROM runs ORDER BY id""")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-seq=1 RunStarted ok
-seq=2 StepStarted ok
-seq=3 LlmDelta ok
-seq=4 LlmDelta ok
-seq=5 跳过未知类型 step.usage
-⚠ 序号跳跃 5 -> 7，需要按 Last-Event-ID 补发
-seq=7 ToolCalled ok
-seq=8 校验失败 ('approval.requested', 'risk') literal_error
-seq=9 RunFinished ok
-拼好的文本: 先查订单
-JSON Schema 里的类型: ['approval.requested', 'llm.delta', 'run.finished', 'run.started', 'step.started', 'tool.called']
+-- INNER JOIN：没有 run 的 reviewer 消失了
+   ('planner', 3)
+   ('coder', 3)
+-- LEFT JOIN：count(*) 和 count(r.id) 的区别
+   ('planner', 3, 3, 2300)
+   ('coder', 3, 3, 10100)
+   ('reviewer', 1, 0, 0)
+-- HAVING：成功率低于 70% 的 Agent
+   ('planner', 0.67)
+-- ROW_NUMBER：每个 Agent 最近一次 run
+   ('planner', 4, 'succeeded')
+   ('coder', 6, 'succeeded')
+-- RANK / DENSE_RANK / 累计 token
+   (1, 1200, 3, 2, 1200)
+   (2, 300, 5, 4, 1500)
+   (3, 5000, 1, 1, 6500)
+   (4, 800, 4, 3, 7300)
+   (5, 5000, 1, 1, 12300)
+   (6, 100, 6, 5, 12400)
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，seq=8 那条为什么校验失败？
+```python
+agents LEFT JOIN runs，reviewer 没有任何 run。
+reviewer 那一组的 count(*) 和 count(r.id) 分别是？
+```
 
-- A. seq 不连续
-- B. risk 的值 'urgent' 不在 Literal['low', 'high'] 里
-- C. approval_id 缺失
-- D. type 是未知类型
+- A. 0 和 0
+- B. 1 和 0
+- C. 1 和 1
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。错误位置是 ('approval.requested', 'risk')，类型 literal_error。
+**正确答案：B**。LEFT JOIN 补了一行 NULL：count(*) 数行得 1，count(r.id) 跳过 NULL 得 0。今天的输出是 ('reviewer', 1, 0, 0)。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-为什么用服务端分配的 seq，而不是事件的时间戳来排序和续传？
+```python
+tokens 依次为 1200, 300, 5000, 800, 5000, 100
+rank() OVER (ORDER BY tokens DESC) 里 1200 排第几？
+```
 
-- A. 时间戳太长
-- B. 时间戳会重复、多机时钟不一致，没法判断中间漏没漏
-- C. JSON 不支持时间
-- D. 浏览器不支持
+- A. 2
+- B. 3
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。seq 连续递增，跳号就说明丢了，这是时间戳给不了的。
+**正确答案：B**。两个 5000 并列第 1，rank 跳号，1200 是第 3；dense_rank 不跳号，是第 2。
 
 </details>
 
 ### 3. 先作答
 
-服务端新增了事件类型 step.usage，老版本前端最好怎么处理？
+想筛出"成功率低于 70% 的 Agent"，条件写在哪？
 
-- A. 抛异常，提示用户刷新
-- B. 跳过它，继续处理后面的事件
-- C. 断开 SSE 重连
-- D. 把整个 Run 标记为失败
+- A. WHERE
+- B. HAVING
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。加类型属于兼容变更，老前端忽略未知类型即可，今天输出里 seq=5 就是这样。
+**正确答案：B**。成功率是分组后的聚合结果，只能在 HAVING 里过滤。
 
 </details>
 
-### 4. 先作答
+### 4. 看代码，猜输出
 
-为什么 llm.delta 只发增量，step.finished 里还要再带一次完整输出？
+```python
+SELECT ..., row_number() OVER (...) AS rn FROM runs WHERE rn = 1
+这样写能取每组第一条吗？
+```
 
-- A. 重复发更保险，没有别的原因
-- B. 前端漏掉几个 delta 时，步骤结束能用完整值纠正，刷新页面也能直接用
-- C. 为了让 seq 变大
-- D. 浏览器要求
+- A. 能
+- B. 不能，WHERE 执行时 rn 还没算出来
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。增量省带宽，完整值保证最终一致。
+**正确答案：B**。窗口函数在 SELECT 阶段计算，晚于 WHERE，要套一层子查询再过滤 rn = 1。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 事件信封里有哪些字段，各自干什么？</summary>
+<details><summary>1. GROUP BY 和窗口函数的区别？</summary>
 
-v 协议版本；run_id 属于哪个 Run；seq 排序、去重、续传；step_id 挂到哪个步骤；type 决定载荷结构。
+GROUP BY 把一组压成一行；窗口函数保留每一行，只是多算一列组内排名或累计值。
 
 </details>
 
-<details><summary>2. 事件协议的兼容规则？</summary>
+<details><summary>2. 怎么取每个 Agent 最近一次运行？</summary>
 
-加类型、加可选字段不升版本，前端跳过未知类型；删字段、改字段含义才升 v，并让新旧版本共存一段时间。
+子查询里 row_number() OVER (PARTITION BY agent_id ORDER BY id DESC)，外层取 rn = 1；PG 也可以用 DISTINCT ON。
+
+</details>
+
+<details><summary>3. WHERE 和 HAVING 的区别？</summary>
+
+WHERE 在分组前过滤行，不能用聚合函数；HAVING 在分组后过滤组。
 
 </details>
 
 ## 动手任务
 
-给今天的协议补两个事件类型：`tool.result`（带 `summary` 和 `detail_url`）和 `step.finished`（带 `status` 和完整 `output`），在 WIRE 里各加一条并让校验通过。然后把 `adapter.json_schema()` 打印出来存成 `events.schema.json`，手写（或用 json-schema-to-typescript 生成）对应的 TS 类型。交付：代码 + schema 文件 + TS 类型。
+在今天的数据上再写 3 条 SQL 并贴出结果：① 每个 Agent 的总 token、失败次数（用 CASE WHEN 或 PG 的 FILTER）；② 每个 Agent token 最多的那次 run（用窗口函数）；③ 按 id 顺序，每次 run 比上一次多用了多少 token（用 lag）。交付：一个 `sql/day37.sql` 和运行结果。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我给 Agent 执行过程设计了一套事件协议（下面粘贴 Pydantic 定义和事件清单）。请你扮演前端负责人来挑刺：从断线补发、前端渲染、版本升级、多 Agent 嵌套、大载荷、敏感数据这几个角度，每次提一个"这个协议在某场景下会出问题"的质疑，让我自己想怎么改。不要直接给出改好的协议。
+我在练 SQL 的 JOIN、聚合和窗口函数。请你给我出 3 道 Agent 平台场景的 SQL 题（表结构：agents、runs(agent_id, status, tokens, created_at)），难度递增，最后一道要用到窗口函数。一次给一道，我写完 SQL 你再点评：结果对不对、有没有丢行、写法在 PostgreSQL 里能不能跑，只给提示不直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 219 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

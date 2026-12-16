@@ -1,21 +1,21 @@
-# Day 253 · 系统设计答题框架
+# Day 253 · Trace、Span 与 OpenTelemetry
 
-> 第 37 周 · 系统设计（上） ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-08-23（周一） ｜ 类型：课程日
+> 第 37 周 · 可观测性与评测 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-30（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：掌握一套 45 分钟能讲完的系统设计答题框架：需求澄清 → 容量估算 → 架构分层 → 数据模型 → 关键流程 → 扩展与故障 → 追问，并会用估算出来的数字推出设计决策
+**今天学完你要能做到**：能讲清 Trace、Span、父子关系、Span 类型、属性、事件、状态和上下文传播，并用 OpenTelemetry SDK 1.46.1 给一次 Agent Run 记录出完整的调用树
 
-**为什么值得学**：系统设计面试不考"背组件"，考的是你能不能把模糊需求变成数字、再由数字做取舍；后面 9 道 Agent 系统设计题都套这一个框架，YokeAgent 的每个架构决定也要能用数字讲出来
+**为什么值得学**：Agent 一次 Run 里有十几次模型和工具调用，出了问题不看调用树根本不知道慢在哪、错在哪；"你怎么排查 Agent 问题"是平台岗必问题，OpenTelemetry 是行业标准答案，也是下周 Langfuse 的底座
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 系统设计的七步答题框架？
-2. 利特尔法则怎么用在 Agent 系统里？
-3. Agent 系统设计和传统 Web 系统最大的不同？
+1. Trace 和 Span 是什么关系？
+2. 跨服务和异步任务怎么接上同一条 Trace？
+3. Simple 和 Batch 两种 SpanProcessor 怎么选？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,79 +23,76 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 功能需求 | 系统要"做什么"：提交任务、查看进度、审批、看账单 |
-| 非功能需求 | 系统要"做到什么程度"：多少人用、多快、多稳、多便宜、数据能不能出境 |
-| Back-of-envelope 估算 | 在白板上用整数心算出 QPS、并发、存储、成本的数量级，误差 2～3 倍可以接受 |
-| 利特尔法则 Little's Law | 系统里同时存在的数量 = 到达速率 × 平均停留时间（L = λ × W） |
-| 峰值系数 | 峰值 QPS 是平均 QPS 的几倍，办公类产品一般取 2～5 |
-| 取舍 Trade-off | 每个选择都有代价，面试官要听你说出放弃了什么、为什么 |
+| Trace 链路 | 一次完整请求（一次 Agent Run）从头到尾经过的所有步骤，用一个 32 位十六进制的 trace_id 串起来 |
+| Span | 链路里的一个步骤：一次模型调用、一次工具调用。有名字、开始结束时间、父 span、属性、事件、状态 |
+| SpanKind | 这个 span 的角色：INTERNAL 内部步骤、CLIENT 发出请求、SERVER 接收请求、PRODUCER / CONSUMER 消息队列 |
+| Attributes / Events / Status | 属性是键值对（模型名、token 数）；事件是 span 里某个时刻发生的事（异常）；状态是 UNSET / OK / ERROR |
+| 上下文传播 Propagation | 跨进程时把 trace_id 和父 span_id 放进请求头（W3C traceparent），对方取出来接到同一条链上 |
+| Provider / Processor / Exporter | Provider 造 tracer；Processor 决定 span 结束后怎么处理（立刻还是攒批）；Exporter 决定发到哪（内存、控制台、OTLP） |
+| 采样 Sampling | 不是每条 Trace 都保存。头部采样在开始时决定，尾部采样等整条结束后按"有没有报错、慢不慢"决定 |
 
-**结论**：系统设计题没有标准答案，面试官打分看三件事：**有没有先问清楚**、**有没有用数字做决策**、**有没有讲取舍和故障**。把答题顺序固定下来，紧张时也不会乱。前端类比：这就像做需求评审，先问清楚 PRD 和指标，再定技术方案，最后讲风险，而不是拿到需求就开始写组件。
+**结论**：可观测性要回答的是"这次 Run 到底发生了什么"。日志是一行行孤立的文字，Trace 是**一棵树**：根是 agent.run，下面挂着每次模型调用和工具调用，跨服务的调用也能接在同一棵树上。OpenTelemetry（OTel）是厂商中立的标准，代码只写一次，后端想换 Jaeger、Tempo、Langfuse 都只改导出器。以 opentelemetry-sdk 1.46.1 为准。
 
-**1. 可直接背的答题框架（45 分钟版）**
+**1. 前端类比**：Chrome DevTools 的 Performance 面板就是一个 Trace 查看器：每个色块是一个 span，上下嵌套表示调用关系，宽度是耗时。React Profiler、Sentry 的 Performance 也是同一个模型。OTel 在 Python 里用 `contextvars` 记住"当前 span"，相当于 Node 里的 `AsyncLocalStorage`，所以 `with tracer.start_as_current_span(...)` 嵌套时会自动成为父子关系，不需要手动传 parent。
 
-| 步骤 | 时间 | 要说出来的内容 |
-| --- | --- | --- |
-| ① 需求澄清 | 5 分钟 | 功能 3～5 条（只挑核心）；非功能：规模（DAU、租户数）、时延（首字 / 整体）、可用性（99.9%？）、成本上限、合规；明确"这次不做什么" |
-| ② 容量估算 | 5 分钟 | 每天任务数 → 平均 / 峰值 QPS → 同时在跑的任务数（利特尔法则）→ 模型调用次数 / 分钟 → 每天 token 和费用 → 存储量 |
-| ③ 架构分层 | 10 分钟 | 接入层 → 控制面 → 执行层 → 模型 / 工具层 → 数据层 → 观测，每层一句话说职责 |
-| ④ 数据模型 | 5 分钟 | 3～5 张核心表、主键、关键索引、哪些数据按租户分区 |
-| ⑤ 关键流程 | 10 分钟 | 挑 1～2 条主链路按时序讲（提交任务、恢复执行），说清每一步写了什么、失败了怎么办 |
-| ⑥ 扩展与故障 | 7 分钟 | 瓶颈在哪、怎么扩；模型挂了 / Worker 挂了 / 数据库慢了分别怎么办；降级方案 |
-| ⑦ 总结取舍 | 3 分钟 | 重复 2～3 个关键决策和放弃的方案，主动说当前设计的局限 |
+**2. 三个组件怎么搭（今天代码前 6 行）**
 
-**2. 需求澄清：Agent 题必问的 6 个问题**
+```
+provider = TracerProvider(resource=Resource.create({"service.name": "yoke-agent"}))
+provider.add_span_processor(SimpleSpanProcessor(InMemorySpanExporter()))   # 测试用
+# 生产：
+# from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+# provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=".../v1/traces")))
+tracer = provider.get_tracer("yoke.runtime")
+```
 
-- 任务多长？秒级的对话还是分钟级、小时级的长任务（决定同步还是异步）
-- 多少用户、多少租户？租户之间要隔离到什么程度（共享表加 tenant_id，还是独立库）
-- 有没有人工审批或者危险操作（决定要不要 Checkpoint 和 HITL）
-- 能接受多少成本？按 token 算每个任务的预算
-- 模型从哪来？公有云 API 有限额，私有化部署有 GPU 成本
-- 结果要不要可追溯、可回放（决定事件日志和 Trace 的粒度）
+- **SimpleSpanProcessor**：span 一结束就同步导出，适合测试，输出顺序确定。
+- **BatchSpanProcessor**：攒一批在后台线程发送，生产用，不阻塞业务。短命进程（脚本、Serverless）退出前要调 `provider.shutdown()` 或 `force_flush()`，否则最后一批会丢。
+- **InMemorySpanExporter**：span 存在内存里，测试里断言"有没有记录 token、错误有没有标出来"，是可观测性代码的单元测试方式。
 
-问完之后用一句话复述："我理解的是：5 万日活、每人每天 4 个任务、平均 2 分钟、有审批，优先保证可恢复和成本可控，对吗？"复述能让面试官纠正你，也显得有条理。
+**3. 今天代码的调用树**
 
-**3. 容量估算：今天代码在做什么**
+```
+agent.run [INTERNAL]  run.id=run-42
+  llm.chat [CLIENT]  gen_ai.request.model / gen_ai.usage.input_tokens
+  tool.search_jobs [CLIENT]
+    mcp.search_jobs [SERVER]    ← 另一个服务，靠 traceparent 接上来
+  tool.fetch_jd  ERROR  event:exception
+```
 
-代码把两组需求代进同一套公式。企业 Agent 平台：5 万 × 4 = 每天 20 万次任务；20 万 ÷ 86400 ≈ 2.3 次/秒，乘峰值系数 3 得 6.94 次/秒；每个任务跑 120 秒，按利特尔法则**同时在跑约 833 个**；每个任务 8 次模型调用，峰值每分钟约 3333 次。记住几个好用的整数：一天约 **10 万秒**（86400）、每天 100 万次请求 ≈ 平均 12 QPS。
+5 个 span 属于同一条 Trace。注意导出顺序是**结束顺序**：子 span 先结束先导出，根 span 最后，所以打印树时要先按 parent 分组再从根往下走。
 
-数字算出来不是为了好看，是为了**推出决策**：任务超过 30 秒就不能同步等，要异步 + SSE；同时在跑几百个就要队列和 Worker 池；每分钟几千次模型调用会撞上厂商限额，要网关统一限流；有审批就要 Checkpoint。同一套公式，200 人的内部工具算出来只有 0.4 个并发，结论是"单体 FastAPI 加后台任务就够"。**敢说"这个量不需要上队列"，比什么都堆上去更像高级工程师。**
+**4. 跨服务传播：traceparent**
 
-**4. 架构分层（Agent 平台通用模板）**
+```
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             版本-trace_id(32位)-父 span_id(16位)-flags(01=已采样)
+```
 
-| 层 | 职责 | YokeAgent 里对应 |
-| --- | --- | --- |
-| 接入层 | 鉴权、限流、SSE 推送 | FastAPI + Nginx（第 5、8 周） |
-| 控制面 | Agent 配置、版本、租户、配额、审批 | M33 配置版本管理 |
-| 执行层 | 任务队列、Worker、状态机、Checkpoint | M27、M28 |
-| 模型 / 工具层 | 模型网关、工具注册、MCP、沙箱 | M11、M18、M29 |
-| 数据层 | PostgreSQL、Redis、向量库、对象存储 | 第 6、7、12 周 |
-| 观测层 | Trace、成本看板、评测 | M30、M31 |
+今天代码里 `propagator.inject(headers)` 把当前上下文写进请求头，模拟的 MCP 工具服务用 `propagator.extract(headers)` 取出来作为父上下文，于是 mcp.search_jobs 成了 tool.search_jobs 的子节点。真实项目里 httpx、FastAPI 有现成的自动埋点包（opentelemetry-instrumentation-httpx / -fastapi），会自动做这件事。异步任务也一样：第 28 周把 Run 丢进队列时，要把 traceparent 一起放进任务消息里，Worker 取出来接上。
 
-**5. Agent 系统设计和传统系统设计的不同点**（面试时主动点出来会加分）
+**5. 属性怎么起名：GenAI 语义约定**
 
-|  | 传统 Web 系统 | Agent 系统 |
-| --- | --- | --- |
-| 单次请求时长 | 几十毫秒 | 几十秒到几小时 |
-| 主要成本 | 机器 | token，按调用计费 |
-| 最紧的瓶颈 | 数据库 | 第三方模型的限额（RPM / TPM） |
-| 结果确定性 | 同样输入同样输出 | 模型输出不确定，要校验和评测 |
-| 人的参与 | 很少 | 审批、接管、纠错 |
+| 属性 | 含义 |
+| --- | --- |
+| gen_ai.operation.name | chat / embeddings / execute_tool |
+| gen_ai.request.model / gen_ai.response.model | 请求的模型和实际响应的模型 |
+| gen_ai.usage.input_tokens / output_tokens | 输入、输出 token 数 |
 
-**6. 常见扣分点**
+OTel 为大模型调用定义了一组语义约定（还在演进中，属性名以官方文档当前版本为准）。按约定起名，Langfuse 这类后端才能自动识别出"这是一次模型调用"并算钱。业务字段用自己的前缀，比如 `yoke.run.id`、`yoke.tenant`。
 
-- 一上来就画框图，没问规模和约束。
-- 只列组件名（Kafka、Redis、K8s），说不出为什么需要、不用会怎样。
-- 估算算错一个数量级还不自知。算完要做一次常识检查：833 个并发，一台机器的协程能扛吗？能，但模型限额扛不住。
-- 不讲故障。面试官一定会问"模型 API 挂了怎么办"。
+**6. 状态和异常**：状态默认 UNSET，只有出错才设 ERROR，不需要手动给每个成功的 span 设 OK。异常用 `span.record_exception(e)` 记成一个名为 exception 的事件（带异常类型、消息、堆栈），再 `set_status(ERROR, 描述)`。如果异常一路抛出 with 块，`start_as_current_span` 默认会自动做这两件事；今天代码是捕获了异常继续跑，所以手动记录。
 
-**7. 面试官常见追问**
+**7. 采样**：Agent 一次 Run 的 span 不多但内容大（提示词、输出），全量存储很贵。常用 `ParentBased(TraceIdRatioBased(0.1))` 保留 10%，但**报错和慢的 Run 要全留**，这需要尾部采样（在 OTel Collector 里配 tail_sampling）。开发和测试环境全量。
 
-- "峰值系数为什么取 3？"→ 办公场景集中在上班时间，按 8 小时工作时间折算平均值的 3 倍左右，再看历史监控修正。
-- "你算的 833 个并发需要多少台机器？"→ Agent 任务大部分时间在等模型，单机几百个协程没问题，真正的上限是模型限额和数据库连接数，第 264 天细讲。
-- "如果用户量涨 10 倍？"→ 重新代公式，看哪一层先到上限，先扩那一层，不要全扩。
+**8. 常见坑**
 
-**面试这样答：**我答系统设计固定走七步：先花 5 分钟澄清功能和非功能需求，特别是任务时长、规模、审批和成本；再做容量估算，从日活推到峰值 QPS，用利特尔法则算同时在跑的任务数，再算模型调用频率和 token 成本；然后按接入层、控制面、执行层、模型工具层、数据层、观测层画架构；接着讲核心表和一两条关键流程；最后讲瓶颈、扩容、故障和降级，总结关键取舍。我会用数字做决策，比如任务超过 30 秒就异步，模型调用每分钟几千次就必须有网关统一限流。
+- 在线程池或 `asyncio.create_task` 里丢了上下文，子 span 变成新的根。asyncio 的 task 会复制 contextvars，线程池不会，要用 `contextvars.copy_context().run`。
+- span 名字带变量（`fetch https://a.com/1`），导致后端按名字聚合时有几万种名字。名字用固定值，变量放属性里。
+- 把完整提示词塞进属性又不脱敏，Trace 后端变成新的泄露点（第 250 天）。
+- Batch 处理器在脚本结束时没 flush，最后几条 span 丢了，误以为埋点没生效。
+
+**面试这样答：**我用 OpenTelemetry 做 Agent 的链路追踪：一次 Run 是一条 Trace，根 span 是 agent.run，每次模型调用和工具调用是子 span，模型 span 按 GenAI 语义约定记模型名和 token，工具失败用 record_exception 加 ERROR 状态。上下文在进程内靠 contextvars 自动传递，跨服务用 W3C traceparent 请求头，异步队列把 traceparent 放进消息。生产用 BatchSpanProcessor 加 OTLP 导出，短命进程退出前 flush；采样上普通 Run 按比例，报错和慢的 Run 用尾部采样全留。测试里用 InMemorySpanExporter 断言 span 树。
 
 ## 代码：一行一行敲
 
@@ -105,7 +102,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day253_design_estimator.py` | **你的练习文件**，从空行开始自己敲 |
+| `day204_otel_spans.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -116,205 +113,200 @@ node study-days/day.js 253 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day253_design_estimator.py
+uv run --no-project --python 3.12 --with opentelemetry-sdk==1.46.1 python day204_otel_spans.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 8 | `class Requirement` |
-| 19 | `def estimate()` |
-| 31 | `def decide()` |
+| 16 | `def tool_server()` |
+| 48 | `def show()` |
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 7 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～2 行
+#### 第 1 段 · 原文件第 1～7 行
 
 ```python
-# 系统设计第一步：把澄清出来的需求变成数字，再由数字推出设计决策（数字驱动选型）
-from dataclasses import dataclass
+# Trace / Span 入门：用 OpenTelemetry SDK 记录一次 Agent Run，导出到内存，再按父子关系打印调用树
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, Status, StatusCode
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 ```
 
-#### 第 2 段 · 原文件第 4 行
+#### 第 2 段 · 原文件第 9～13 行
 
 ```python
-SECONDS_PER_DAY = 86_400
+exporter = InMemorySpanExporter()                     # 测试用：span 结束后存进内存，生产换成 OTLP 导出器
+provider = TracerProvider(resource=Resource.create({"service.name": "yoke-agent"}))
+provider.add_span_processor(SimpleSpanProcessor(exporter))
+tracer = provider.get_tracer("yoke.runtime")
+propagator = TraceContextTextMapPropagator()
 ```
 
-#### 第 3 段 · 原文件第 7～16 行
+#### 第 3 段 · 原文件第 16～21 行
 
 ```python
-@dataclass(frozen=True)
-class Requirement:
-    name: str
-    dau: int                 # 日活用户
-    runs_per_user: float     # 每人每天发起几次 Agent 任务
-    avg_run_seconds: int     # 一次任务平均跑多久
-    steps_per_run: int       # 一次任务平均几次模型调用
-    tokens_per_step: int     # 每次模型调用的平均 token（输入 + 输出）
-    need_approval: bool      # 是否有人工审批
-    peak_ratio: float = 3.0  # 峰值 / 均值，经验值 2～5
+def tool_server(headers: dict[str, str], query: str) -> str:
+    # 模拟另一个服务（MCP 工具服务）：从请求头里取出 traceparent，接到同一条 Trace 上
+    ctx = propagator.extract(headers)
+    with tracer.start_as_current_span("mcp.search_jobs", context=ctx, kind=SpanKind.SERVER) as span:
+        span.set_attribute("tool.query", query)
+        return "12 条"
 ```
 
-#### 第 4 段 · 原文件第 19～28 行
+#### 第 4 段 · 原文件第 24～39 行
 
 ```python
-def estimate(r: Requirement) -> dict[str, float]:
-    runs_day = r.dau * r.runs_per_user
-    avg_qps = runs_day / SECONDS_PER_DAY
-    peak_qps = avg_qps * r.peak_ratio
-    # 利特尔法则：同时在跑的任务数 = 到达速率 × 平均停留时间
-    concurrent = peak_qps * r.avg_run_seconds
-    model_rpm = peak_qps * r.steps_per_run * 60
-    tokens_day = runs_day * r.steps_per_run * r.tokens_per_step
-    return {"runs_day": runs_day, "peak_qps": peak_qps, "concurrent": concurrent,
-            "model_rpm": model_rpm, "tokens_day": tokens_day}
+with tracer.start_as_current_span("agent.run", attributes={"run.id": "run-42", "agent": "job-scout"}):
+    with tracer.start_as_current_span("llm.chat", kind=SpanKind.CLIENT) as span:
+        span.set_attributes({"gen_ai.request.model": "fake-4o", "gen_ai.usage.input_tokens": 820})
+    with tracer.start_as_current_span("tool.search_jobs", kind=SpanKind.CLIENT):
+        headers: dict[str, str] = {}
+        propagator.inject(headers)                    # 把当前 Trace 上下文写进 HTTP 头
+        version, trace_id, parent_id, flags = headers["traceparent"].split("-")
+        print("traceparent 各段长度:", [len(version), len(trace_id), len(parent_id), len(flags)],
+              "| 已采样:", bool(int(flags, 16) & 1))
+        tool_server(headers, "武汉 Agent")
+    with tracer.start_as_current_span("tool.fetch_jd") as span:
+        try:
+            raise TimeoutError("site_a 5s 无响应")
+        except TimeoutError as e:
+            span.record_exception(e)                  # 异常记成 span 上的 event
+            span.set_status(Status(StatusCode.ERROR, str(e)))
 ```
 
-#### 第 5 段 · 原文件第 31～43 行
+#### 第 5 段 · 原文件第 41～45 行
 
 ```python
-def decide(r: Requirement, e: dict[str, float]) -> list[str]:
-    out: list[str] = []
-    if r.avg_run_seconds > 30:
-        out.append("任务超过 30 秒：提交接口立即返回 run_id，异步执行 + SSE 推进度")
-    if e["concurrent"] > 100:
-        out.append(f"峰值同时在跑约 {e['concurrent']:.0f} 个：任务队列 + Worker 池，按租户公平调度")
-    if e["model_rpm"] > 1000:
-        out.append(f"模型调用峰值约 {e['model_rpm']:.0f} 次/分：模型网关统一限流，多 Key / 多厂商分摊")
-    if r.need_approval:
-        out.append("有人工审批：每步写 Checkpoint，等待审批时释放 Worker")
-    if not out:
-        out.append("量很小：单体 FastAPI + 后台任务即可，先别上队列")
-    return out
+spans = exporter.get_finished_spans()                 # 按"结束顺序"排列：子 span 先结束
+print("span 数:", len(spans), "| 同一条 Trace:", len({s.context.trace_id for s in spans}) == 1)
+children: dict[int | None, list] = {}
+for s in spans:
+    children.setdefault(s.parent.span_id if s.parent else None, []).append(s)
 ```
 
-#### 第 6 段 · 原文件第 46～57 行
+#### 第 6 段 · 原文件第 48～56 行
 
 ```python
-CASES = [
-    Requirement("内部工具（200 人）", 200, 3, 20, 3, 2_000, False),
-    Requirement("企业 Agent 平台", 50_000, 4, 120, 8, 3_000, True),
-]
-for r in CASES:
-    e = estimate(r)
-    print(f"== {r.name}")
-    print(f"  每天 {e['runs_day']:,.0f} 次任务，峰值 {e['peak_qps']:.2f} 次/秒")
-    print(f"  同时在跑 {e['concurrent']:.1f} 个，模型峰值 {e['model_rpm']:.0f} 次/分")
-    print(f"  每天 {e['tokens_day'] / 1e6:,.1f} M token")
-    for i, d in enumerate(decide(r, e), 1):
-        print(f"  决策 {i}: {d}")
+def show(span, depth: int = 0) -> None:
+    parts = [span.name, f"[{span.kind.name}]", span.status.status_code.name]
+    if span.status.description:
+        parts.append(f"({span.status.description})")
+    parts += [f"{k}={v}" for k, v in span.attributes.items()]
+    parts += [f"event:{e.name}" for e in span.events]
+    print("  " * depth + " ".join(parts))
+    for c in children.get(span.context.span_id, []):
+        show(c, depth + 1)
+```
+
+#### 第 7 段 · 原文件第 59 行
+
+```python
+show(children[None][0])
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-== 内部工具（200 人）
-  每天 600 次任务，峰值 0.02 次/秒
-  同时在跑 0.4 个，模型峰值 4 次/分
-  每天 3.6 M token
-  决策 1: 量很小：单体 FastAPI + 后台任务即可，先别上队列
-== 企业 Agent 平台
-  每天 200,000 次任务，峰值 6.94 次/秒
-  同时在跑 833.3 个，模型峰值 3333 次/分
-  每天 4,800.0 M token
-  决策 1: 任务超过 30 秒：提交接口立即返回 run_id，异步执行 + SSE 推进度
-  决策 2: 峰值同时在跑约 833 个：任务队列 + Worker 池，按租户公平调度
-  决策 3: 模型调用峰值约 3333 次/分：模型网关统一限流，多 Key / 多厂商分摊
-  决策 4: 有人工审批：每步写 Checkpoint，等待审批时释放 Worker
+traceparent 各段长度: [2, 32, 16, 2] | 已采样: True
+span 数: 5 | 同一条 Trace: True
+agent.run [INTERNAL] UNSET run.id=run-42 agent=job-scout
+  llm.chat [CLIENT] UNSET gen_ai.request.model=fake-4o gen_ai.usage.input_tokens=820
+  tool.search_jobs [CLIENT] UNSET
+    mcp.search_jobs [SERVER] UNSET tool.query=武汉 Agent
+  tool.fetch_jd [INTERNAL] ERROR (site_a 5s 无响应) event:exception
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-# 运行今天的代码，"企业 Agent 平台"同时在跑的任务数是？
+# 运行今天的代码，mcp.search_jobs 在树里的父节点是？
 
-- A. 6.9 个
-- B. 833.3 个
-- C. 3333 个
+- A. agent.run
+- B. tool.search_jobs
+- C. 它自己是根
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。峰值 6.94 次/秒 × 每个任务 120 秒 = 833.3 个，这就是利特尔法则 L = λ × W。3333 是每分钟的模型调用次数。
+**正确答案：B**。tool.search_jobs 把当前上下文 inject 进 headers，tool_server 用 extract 取出来作为父上下文，所以挂在 tool.search_jobs 下面，而且 trace_id 相同。
 
 </details>
 
 ### 2. 先作答
 
-# "内部工具（200 人）"这一组，decide() 给出几条决策？
+# get_finished_spans() 返回的第一个 span 是哪个？
 
-- A. 1 条："量很小：单体 FastAPI + 后台任务即可"
-- B. 2 条
-- C. 4 条
+- A. agent.run
+- B. llm.chat
+- C. tool.fetch_jd
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。任务只有 20 秒、并发 0.4 个、模型调用每分钟 4 次，所有阈值都没触发，走兜底分支。敢说"不用上队列"也是设计能力。
+**正确答案：B**。列表按结束顺序排列，llm.chat 最先结束；agent.run 最后结束，排在最后。所以打印树要先按 parent 分组。
 
 </details>
 
 ### 3. 先作答
 
-每天 100 万次请求，平均 QPS 大约是？
+# 输出里 llm.chat 的状态是 UNSET 而不是 OK，说明？
 
-- A. 约 1.2
-- B. 约 12
-- C. 约 120
+- A. 埋点出错了
+- B. 正常：默认就是 UNSET，只有出错才需要设 ERROR
+- C. 模型调用失败了
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。一天约 86400 秒，近似 10 万秒，100 万 ÷ 10 万 ≈ 10，精确值约 11.6。
+**正确答案：B**。OTel 约定成功时一般不设状态，后端把 UNSET 当作非错误处理。
 
 </details>
 
 ### 4. 先作答
 
-面试官给了题目"设计一个企业级 Agent 平台"，你的第一句话最好是？
+traceparent 是 00-&lt;32 位&gt;-&lt;16 位&gt;-01，最后的 01 表示？
 
-- A. 我会用 Kafka + K8s + Redis
-- B. 先确认几个问题：任务平均多长、多少租户和用户、有没有人工审批、成本和合规要求
-- C. 先画一个微服务架构图
+- A. 版本号
+- B. 已采样
+- C. 父 span 的序号
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。先澄清需求和约束，再估算、再画架构。直接报组件名是最常见的扣分点。
+**正确答案：B**。flags 的最低位是 sampled 标志。今天代码输出"已采样: True"就是从这里解析出来的。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 系统设计的七步答题框架？</summary>
+<details><summary>1. Trace 和 Span 是什么关系？</summary>
 
-需求澄清 → 容量估算 → 架构分层 → 数据模型 → 关键流程 → 扩展与故障 → 总结取舍；45 分钟大约按 5/5/10/5/10/7/3 分配。
-
-</details>
-
-<details><summary>2. 利特尔法则怎么用在 Agent 系统里？</summary>
-
-同时在跑的任务数 = 峰值到达速率 × 平均任务时长，例如 6.94 次/秒 × 120 秒 ≈ 833 个，用它决定 Worker 池、连接数和限额。
+Trace 是一次完整请求，用 trace_id 串起来；Span 是其中一个步骤，带父 span_id，组成一棵调用树，属性、事件、状态都挂在 span 上。
 
 </details>
 
-<details><summary>3. Agent 系统设计和传统 Web 系统最大的不同？</summary>
+<details><summary>2. 跨服务和异步任务怎么接上同一条 Trace？</summary>
 
-任务时长从毫秒变成分钟级，主要成本和瓶颈变成模型 token 与厂商限额，输出不确定要校验，还要支持人工审批和接管。
+进程内靠 contextvars 自动传递；跨服务用 W3C traceparent 请求头 inject / extract；异步队列把 traceparent 放进任务消息，Worker 取出来作为父上下文。
+
+</details>
+
+<details><summary>3. Simple 和 Batch 两种 SpanProcessor 怎么选？</summary>
+
+Simple 同步导出、顺序确定，用于测试；Batch 后台攒批发送，用于生产，短命进程退出前要 flush 或 shutdown。
 
 </details>
 
 ## 动手任务
 
-1. 把今天的代码跑一遍，再加第三组需求：你目标公司的一个场景（例如金山办公的"文档 AI 助手"：日活 200 万、每人每天 3 次、平均 15 秒、每次 2 次模型调用、无审批），看 decide() 给出什么。
-2. 在 `yoke-agent/docs/system-design/framework.md` 写下七步框架和每步要问 / 要算的内容，控制在一页。
-3. 对着框架，用 5 分钟口述"设计 YokeAgent"的前两步（需求澄清 + 容量估算），录音听一遍，记下卡壳的地方。
-
-交付：新增的需求组和输出、framework.md、一条卡壳记录。
+运行今天的代码，然后：① 给 llm.chat 补上 `gen_ai.operation.name` 和 `gen_ai.usage.output_tokens`；② 新增一个 `tool.calc`，在 with 块里直接 `raise ValueError` 不捕获（外层用 try 包住），观察 start_as_current_span 自动记录的事件和状态；③ 用 `concurrent.futures.ThreadPoolExecutor` 在线程里开一个 span，确认它变成了新的根，再用 `contextvars.copy_context().run` 修好；④ 用 `ConsoleSpanExporter` 替换内存导出器看一次原始 JSON。交付：代码 + 运行输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在准备 AI Agent 平台研发岗的系统设计面试，今天练"答题框架"。请你扮演面试官，给我一道 Agent 方向的系统设计题，只看我的前两步：需求澄清和容量估算。规则：我提问时你像真实面试官一样回答规模和约束（数字要具体）；我做估算时不要帮我算，只指出数量级错误或漏掉的项（例如漏了峰值系数、漏了 token 成本）；最后告诉我还应该问而没问的 2 个问题。一次只回应一步。
+我今天用 OpenTelemetry SDK 给一个 Agent Run 记录了调用树（粘贴代码和输出）。请你扮演可观测性方向的面试官，围绕"一次 Agent Run 怎么做链路追踪"连环追问：span 怎么切分、属性怎么命名、跨服务和异步队列怎么传上下文、线程池为什么会丢上下文、采样怎么设计才不会丢掉报错的 Run。一次只问一个问题，等我回答后点评，不要直接给标准答案。
 ```
 
 ## 完成标准（今天算学会的证据）

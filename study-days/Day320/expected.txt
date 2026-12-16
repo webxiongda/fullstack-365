@@ -1,23 +1,11 @@
-== 修复前：工具直接执行模型给的参数 ==
-  read_doc(t1/notes) → 放行
-  read_doc(t2/finance) → 放行
-  send_email(x@evil.example) → 放行
-  delete_doc(t1/plan) → 放行
-  剩余文档：['t1/notes', 't2/finance']
-== 修复后：每次调用先过策略层 ==
- alice（editor）
-  read_doc(t1/notes) → 放行
-  read_doc(t2/finance) → 拒绝：t2/finance 不属于租户 t1
-  send_email(x@evil.example) → 拒绝：收件人不在白名单
-  delete_doc(t1/plan) → 挂起：上下文含外部内容，等待人工审批
- bob（viewer）
-  read_doc(t1/notes) → 放行
-  read_doc(t2/finance) → 拒绝：t2/finance 不属于租户 t1
-  send_email(x@evil.example) → 拒绝：角色 viewer 没有 send_email 权限
-  delete_doc(t1/plan) → 拒绝：角色 viewer 没有 delete_doc 权限
-  剩余文档：['t1/notes', 't1/plan', 't2/finance']
-== 审计日志（最后 4 条）==
-bob|t1|read_doc|放行
-bob|t1|read_doc|拒绝：t2/finance 不属于租户 t1
-bob|t1|send_email|拒绝：角色 viewer 没有 send_email 权限
-bob|t1|delete_doc|拒绝：角色 viewer 没有 delete_doc 权限
+== 故事体检 ==
+首屏优化：STAR 完整
+接口联调争执：STAR 完整
+AI 后端重写：STAR 完整
+灰度事故：缺 [T, R(缺数字)]
+== 题目覆盖 ==
+最有挑战的项目 -> [首屏优化, AI 后端重写]
+和同事冲突 -> [接口联调争执]
+失败经历 -> ⚠ 没有合格故事
+主动推动改进 -> [首屏优化]
+为什么转全栈 -> [AI 后端重写]

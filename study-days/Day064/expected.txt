@@ -1,9 +1,10 @@
-PLAN_SCHEMA strict 检查: 通过
-loose strict 检查: ['$ 没写 additionalProperties: false', "$ 有字段不在 required 里: ['b']"]
-[合格] 通过 -> steps=['加依赖', '写缓存']
-[多字段+枚举错] 位置 $ 规则 additionalProperties: Additional properties are not allowed ('eta' was unexpected)
-[多字段+枚举错] 位置 $.priority 规则 enum: 'urgent' is not one of ['low', 'medium', 'high']
-[缺字段+空数组+超长] 位置 $ 规则 required: 'owner' is a required property
-[缺字段+空数组+超长] 位置 $.steps 规则 minItems: [] should be non-empty
-[缺字段+空数组+超长] 位置 $.title 规则 maxLength: '一个超级超级超级超级超级超级超级超级长的标题' is too long
-[不是 JSON] JSON 解析失败: 第 1 列
+runnable-线程 刚 new 出来是 NEW
+t1 结果 = 3，状态 TERMINATED
+Callable 返回 = 100
+虚拟线程 是虚拟线程 true，结果 = 42
+run() 里当前线程是 main
+wait线程 现在是 WAITING
+抢锁线程 现在是 BLOCKED
+sleep线程 现在是 TIMED_WAITING
+sleep线程 被中断，提前醒来
+全部结束：TERMINATED TERMINATED TERMINATED

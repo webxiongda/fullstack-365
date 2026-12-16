@@ -1,20 +1,21 @@
-# Day 276 · 用 STAR 讲 YokeAgent
+# Day 276 · 接口幂等设计
 
-> 第 40 周 · 简历与项目包装 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-15（周三） ｜ 类型：课程日
+> 第 40 周 · 高并发实战（140 万用户） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-09-22（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：用 STAR 结构写出 YokeAgent 的 30 秒、2 分钟、5 分钟三个版本的讲稿，并准备好面试官最可能的 6 个追问，计时练到 2 分钟版能脱稿讲完
+**今天学完你要能做到**：能说清接口重复请求的 6 种来源，并按场景选择 Token、唯一索引、状态机三种幂等方案
 
-**为什么值得学**："介绍一个你最有挑战的项目"是每一轮面试都会问的题，讲得好能把面试引到你最熟的领域；YokeAgent 是你转型的核心证据，讲不清楚前面一年就白做了
+**为什么值得学**：支付、下单、MQ 消费都会遇到重复请求，"接口幂等怎么做"是后端面试必问题，答错一个点就可能被追问出资损
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. STAR 讲项目的时间怎么分配？
-2. YokeAgent 的 30 秒版本怎么讲？
+1. 接口幂等有哪几种方案？
+2. 重复请求从哪里来？
+3. 重复请求应该返回什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,62 +23,47 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| STAR | Situation 背景、Task 目标、Action 行动、Result 结果，讲项目的四段式 |
-| 电梯版 | 30 秒讲完项目是什么、难在哪、结果如何，用在自我介绍里 |
-| 追问链 | 面试官顺着你的回答一层层往下问，提前准备每一层的答案 |
-| 钩子 | 讲稿里故意留一个值得追问的点，引导面试官问你准备好的内容 |
+| Redisson | Java 的 Redis 客户端，封装好了分布式锁；见第 221 天 |
+| DuplicateKey | 插入违反唯一索引时数据库报的错，Spring 里叫 DuplicateKeyException |
+| 拦截器 | 请求进 Controller 前统一执行的一段逻辑，像 axios 拦截器 |
 
-**结论**：讲项目的重点是 **A（你做了什么决策、为什么这么做）**，占一半以上的时间；背景 S 和目标 T 加起来不超过 1/3；结果 R 一定要有数字。主语用"**我**"，个人项目就大方说是个人项目、按生产标准做的。前端类比：S/T 是需求背景，A 是技术方案评审，R 是上线数据。
+**结论**：幂等就是**同一个请求执行一次和执行 N 次，结果一样**。分布式系统里重复请求是常态，不是意外，所以写接口要假设"它一定会被调用多次"。
 
-**1. 30 秒电梯版**
+**重复从哪来**：用户连点、前端超时自动重试、网关 / Feign 重试、Nginx upstream 重试、MQ 至少一次投递、支付平台回调重复推送。
 
-```
-YokeAgent 是我用 Python 从零做的企业级多 Agent 执行平台。难点不在调模型，而在让长任务可靠地跑完：
-我做了断点续跑、工具幂等、按租户公平调度和 Docker 沙箱，每一步都有 Trace，提交代码时 CI 自动跑评测回归。
-在它上面我还做了一个 AI 研发 Agent YokeDev，能把需求从方案走到测试通过。
-```
-
-**2. 2 分钟标准版（今天代码检查的就是它的精简版）**
-
-```
-【S】YokeAgent 一开始只是一个"模型 + 工具调用"的接口。任务一长问题就出来了：进程崩溃要从头重跑，
-     有副作用的工具（比如写数据库、发请求）可能被执行两次，一个租户提交大量任务会把别人饿死，出了错也不知道是哪一步。
-【T】我给自己定的目标是按生产标准做：任务可暂停、可恢复，副作用不重复，多租户公平，每一步可观测、可回归测试。
-【A】我分了四步做。
-     第一，先不用框架手写 Agent Loop，搞清楚停止条件：步数、token、总超时三道闸，相同调用连续 3 次判定死循环。
-     第二，用 LangGraph 重写，Checkpoint 存 PostgreSQL；危险工具前 interrupt 等人工审批；
-          工具调用带幂等键 run_id + tool_call_id，恢复时先查结果表，所以重放不会重复扣费或重复写。
-     第三，做调度：Worker 用 SKIP LOCKED 领任务、心跳超时由别的 Worker 接管，按租户公平调度，模型调用走令牌桶。
-     第四，做质量保障：OpenTelemetry 全链路 Trace，30 个任务的评测集接进 CI。
-【R】现在执行中杀掉进程，重启后从最后一个 Checkpoint 继续，已执行的工具不会重复；
-     单个租户提交 100 个任务时其他租户照常执行；成功率下降超过 5% 时 CI 直接拦住合并；
-     mock 模型下压测 100 个并发任务，P95 是 [你的压测数字]，找到并优化了 [你的瓶颈]。
-```
-
-**注意**：上面每个数字都来自对应里程碑的验收标准（M17、M21、M27、M28、M31、M36）。**你没做完的里程碑，就删掉对应的句子**，宁可少讲一点，也不要讲一个被追问就露馅的点。
-
-**3. 5 分钟深挖版：在 2 分钟版基础上，挑 2 个点展开**
-
-- **断点续跑和幂等**（最有区分度）：Checkpoint 存什么、什么时候写；为什么幂等键是 run_id + tool_call_id；"工具执行了但结果没来得及写"怎么办。
-- **停止条件和失败模式**：软预算和硬预算、死循环检测为什么要规范化参数、错误回传给模型 vs 直接停。
-- 备选：公平调度（按租户轮转 + 令牌桶）、沙箱（无网络、只读挂载、超时杀进程）。
-
-**4. 追问链（提前准备，每题 30 秒答案）**
-
-| 面试官会问 | 答题要点 | 对应 |
+| 方案 | 做法 | 适用场景 |
 | --- | --- | --- |
-| 为什么不直接用 LangGraph，还要手写？ | 手写是为了搞清楚框架在做什么；生产用 LangGraph 拿 Checkpoint 和 interrupt，自己负责停止条件和工具层 | M17、M20、M25 |
-| Checkpoint 写失败怎么办？ | 这一步不算完成，按失败重试；工具结果先落幂等表，所以重试不会重复副作用 | M21、M27 |
-| 多租户怎么隔离？ | 数据层按 tenant_id + 行级安全，调度层按租户轮转，限流按租户令牌桶 | M7、M28 |
-| 怎么知道 Agent 变好还是变差？ | 30 个任务的评测集，成功率 + 轨迹评分，PR 上自动跑，下降超过 5% 失败 | M31 |
-| 最难的一个 bug 是什么？ | 准备一个你真实遇到的，按"现象 → 定位 → 根因 → 修复 → 防再犯"讲 | 你的复盘文档 |
-| 如果重做，你会改什么？ | 说一个真实的设计遗憾和改进方向，体现反思 | 半年复盘 |
+| **Token 机制** | 进页面先领 token 存 Redis，提交时带上；服务端**原子删除**，删成功才处理 | 表单提交、下单按钮 |
+| **唯一索引** | 请求带业务唯一号（requestId、订单号），表上建唯一索引，重复插入报 DuplicateKey 就返回原结果 | 创建类接口、MQ 消费去重表 |
+| **状态机** | `UPDATE ... SET status='PAID' WHERE id=? AND status='UNPAID'`，影响行数 0 说明处理过了 | 支付回调、订单流转 |
+| 乐观锁 | `WHERE version = ?`，更新时 version+1 | 更新类接口 |
+| 分布式锁 | 同一业务号加锁，防止**同时**处理 | 只解决并发，锁释放后再来一次仍会执行，要配合上面的方案 |
 
-**5. 四个常见坑**：讲成功能清单（"有登录、有知识库、有 Agent……"）；全程"我们"，听不出你做了什么；背景讲了一分钟还没到重点；为了好听编数字。个人项目被问"有多少真实用户"时，如实说"没有真实用户，压测和评测是在 mock 模型下做的"，然后讲你怎么保证测试条件可信。
+**三个最容易答错的点**：
 
-**今天的代码**：一个讲稿体检脚本，按每秒约 4 个字估算每段时长，检查 A 段占比、结果里的数字和"我 / 我们"的比例。示例讲稿 86 秒，A 段占 49%，被提示"多讲决策和取舍"。
+- **Token 的校验和删除必须原子**。先 GET 判断存在再 DEL，两个并发请求都会 GET 到。直接用 `DEL` 的返回值（1 才处理），或者用 Lua 脚本。
+- **重复请求应该返回第一次的结果**，而不是报错。用户网络超时重试，看到"重复提交"错误会以为下单失败。
+- **HTTP 方法的幂等是语义上的**：GET、PUT、DELETE 按规范应该幂等，POST 不是。但 `PUT /balance` 写成"余额 +100"就不幂等了，要看实现。
 
-**面试这样答：**（题目：介绍一个你最有挑战的项目）就用上面的 2 分钟标准版，结尾加一个钩子："这里面我觉得最有意思的是断点续跑时怎么保证工具不重复执行，需要的话我可以展开讲。"
+```
+// 常见落地：自定义注解 + 拦截器，读请求头 Idempotency-Key（Stripe 的做法）
+@PostMapping("/orders")
+@Idempotent(expire = 600)   // 拦截器里：SET key "PROCESSING" NX EX 600，失败说明处理中或已处理
+public OrderVO create(@RequestHeader("Idempotency-Key") String key, @RequestBody OrderReq req) {
+    return orderService.create(req);   // 处理完把结果写回 key，重复请求直接返回这个结果
+}
+
+-- 订单表兜底
+ALTER TABLE orders ADD UNIQUE KEY uk_request_id (request_id);
+```
+
+**两种 Token 写法的关系**：大图里是"服务端先发 token，提交时 DEL token，返回 1 才处理"，适合表单页；上面片段是"客户端自己生成 Idempotency-Key，服务端 SET NX 占位"，不用先取 token。两者本质相同：都靠 Redis 一条原子命令保证只有第一个请求通过。
+
+**示例代码**：10 个线程拿同一个 token 同时提交，只有 1 个处理成功；同一个 requestId 插入 3 次，后两次命中唯一索引；支付回调推送 3 次，只有第一次影响行数为 1。
+
+**和前端的对比**：按钮 loading 禁用、防抖是体验层的防重，挡不住接口重放和网关重试。前端能做的贡献是：生成 `Idempotency-Key`（比如 `crypto.randomUUID()`）并在重试时**复用同一个**，这样后端才能识别出是同一个请求。
+
+**面试这样答：**"幂等是指同一请求执行多次结果一致。重复来源包括用户连点、网关和 RPC 重试、MQ 至少一次投递和支付回调重推。我按场景选方案：提交类接口用 Token 机制，服务端用 DEL 返回值原子校验并删除；创建类用业务唯一号加唯一索引兜底；支付回调和订单流转用状态机条件更新，看影响行数。分布式锁只能防并发，不能替代幂等。重复请求要返回第一次的处理结果，而不是报错。"
 
 ## 代码：一行一行敲
 
@@ -86,8 +72,8 @@ YokeAgent 是我用 Python 从零做的企业级多 Agent 执行平台。难点�
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day276_star_check.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Idempotent.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,89 +84,106 @@ node study-days/day.js 276 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day276_star_check.py
+java Idempotent.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 15 | `def check()` |
+#### 第 1 段 · 原文件第 1～3 行
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# STAR 讲稿体检：每段多长、讲多久、行动占比够不够、结果有没有数字、是"我"还是"我们"
-import re
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 ```
 
-#### 第 2 段 · 原文件第 4 行
+#### 第 2 段 · 原文件第 5～11 行
 
-```python
-SPEED = 4  # 面试口语约每秒 4 个字（240 字/分钟）
+```java
+// 接口幂等三板斧：Token 机制 / 唯一索引 / 状态机条件更新
+public class Idempotent {
+    // ① Token：下单页先领 token，提交时原子删除，删成功的那一次才处理（模拟 Redis DEL 返回 1）
+    static final Map<String, Boolean> tokens = new ConcurrentHashMap<>();
+    static int seq = 0;
+    static String issueToken() { String t = "tk-" + (++seq); tokens.put(t, true); return t; }
+    static boolean consume(String token) { return tokens.remove(token) != null; }
 ```
 
-#### 第 3 段 · 原文件第 6～13 行
+#### 第 3 段 · 原文件第 13～17 行
 
-```python
-story = {
-    "S": "YokeAgent 是我做的企业级多 Agent 执行平台。最早的版本是一个模型调用接口，长任务跑到一半进程挂了就全部重来，工具也可能被重复执行。",
-    "T": "我的目标是让任务可以暂停、可以恢复、有副作用的工具不重复执行，并且每一步都能回放排查。",
-    "A": "我先手写了 Agent Loop，加上步数、token、超时三道闸和死循环检测；然后用 LangGraph 重写，"
-         "把 Checkpoint 存进 PostgreSQL，危险工具前用 interrupt 等人工审批；工具调用带幂等键，"
-         "键是 run_id 加 tool_call_id，恢复时先查结果表；最后给每次 Run 接了 Trace，在 CI 里跑 30 个任务的评测集。",
-    "R": "现在执行中杀掉进程，重启后从最后一个 Checkpoint 继续，已执行的工具不会重复；评测成功率下降超过 5% 时 CI 直接拦住。",
+```java
+    // ② 唯一索引：订单表 request_id 唯一，重复插入报 DuplicateKey（模拟）
+    static final Map<String, String> orderTable = new ConcurrentHashMap<>();
+    static String insertOrder(String requestId) {
+        return orderTable.putIfAbsent(requestId, "PAID") == null ? "插入成功" : "唯一索引冲突，返回原订单";
+    }
+```
+
+#### 第 4 段 · 原文件第 19～23 行
+
+```java
+    // ③ 状态机：UPDATE orders SET status='PAID' WHERE id=? AND status='UNPAID'
+    static final Map<Long, String> status = new ConcurrentHashMap<>(Map.of(1L, "UNPAID"));
+    static int payCallback(long orderId) {
+        return status.replace(orderId, "UNPAID", "PAID") ? 1 : 0;  // 返回影响行数
+    }
+```
+
+#### 第 5 段 · 原文件第 25～40 行
+
+```java
+    public static void main(String[] args) throws Exception {
+        String token = issueToken();
+        // 用户手抖连点 10 次"提交订单"，10 个请求同时到达
+        AtomicInteger handled = new AtomicInteger(), rejected = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(10);
+        CountDownLatch start = new CountDownLatch(1), done = new CountDownLatch(10);
+        for (int i = 0; i < 10; i++) {
+            pool.submit(() -> {
+                try { start.await(); } catch (InterruptedException e) { return; }
+                if (consume(token)) handled.incrementAndGet(); else rejected.incrementAndGet();
+                done.countDown();
+            });
+        }
+        start.countDown();   // 发令枪，10 个线程一起冲
+        done.await();
+        pool.shutdown();
+```
+
+#### 第 6 段 · 原文件第 41 行
+
+```java
+        System.out.println("Token 方案：处理 " + handled.get() + " 次，拒绝 " + rejected.get() + " 次");
+```
+
+#### 第 7 段 · 原文件第 43～44 行
+
+```java
+        // 网关超时重试，同一个 requestId 发了 3 次
+        for (int i = 1; i <= 3; i++) System.out.println("第 " + i + " 次插入 req-42：" + insertOrder("req-42"));
+```
+
+#### 第 8 段 · 原文件第 46～50 行
+
+```java
+        // 支付平台回调通知会重复推送（至少一次投递），只有第一次能改状态
+        for (int i = 1; i <= 3; i++) System.out.println("第 " + i + " 次支付回调，影响行数 " + payCallback(1L));
+        System.out.println("订单最终状态：" + status.get(1L) + "，订单表行数：" + orderTable.size());
+    }
 }
-```
-
-#### 第 4 段 · 原文件第 15～30 行
-
-```python
-def check(story: dict[str, str]) -> None:
-    lengths = {k: len(re.sub(r"\s", "", v)) for k, v in story.items()}
-    total = sum(lengths.values())
-    for k, n in lengths.items():
-        print(f"{k}: {n:>3} 字 ≈ {n / SPEED:>4.0f} 秒  占比 {n / total:.0%}")
-    print(f"合计 {total} 字 ≈ {total / SPEED:.0f} 秒")
-    tips = []
-    if lengths["A"] / total < 0.5:
-        tips.append("行动 A 少于一半：多讲你做的决策和取舍")
-    if lengths["S"] + lengths["T"] > lengths["A"]:
-        tips.append("背景铺垫比行动还长")
-    numbers = re.findall(r"\d+", story["R"])
-    if not numbers:
-        tips.append("结果 R 没有数字")
-    text = "".join(story.values())
-    we, me = text.count("我们"), text.count("我") - text.count("我们")
-```
-
-#### 第 5 段 · 原文件第 31～34 行
-
-```python
-    if we > me:
-        tips.append("“我们”比“我”多：面试官分不清你做了什么")
-    print(f"结果里的数字: {numbers}；“我” {me} 次，“我们” {we} 次")
-    print("建议:", tips if tips else "结构合格，可以开始计时练习")
-```
-
-#### 第 6 段 · 原文件第 36 行
-
-```python
-check(story)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-S:  70 字 ≈   18 秒  占比 20%
-T:  43 字 ≈   11 秒  占比 13%
-A: 169 字 ≈   42 秒  占比 49%
-R:  61 字 ≈   15 秒  占比 18%
-合计 343 字 ≈ 86 秒
-结果里的数字: ['5']；“我” 3 次，“我们” 0 次
-建议: ['行动 A 少于一半：多讲你做的决策和取舍']
+Token 方案：处理 1 次，拒绝 9 次
+第 1 次插入 req-42：插入成功
+第 2 次插入 req-42：唯一索引冲突，返回原订单
+第 3 次插入 req-42：唯一索引冲突，返回原订单
+第 1 次支付回调，影响行数 1
+第 2 次支付回调，影响行数 0
+第 3 次支付回调，影响行数 0
+订单最终状态：PAID，订单表行数：1
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -188,89 +191,101 @@ R:  61 字 ≈   15 秒  占比 18%
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码
-# 示例讲稿大约讲多久？
+Token 校验这样写有什么问题？
+if (redis.exists(token)) {
+    redis.del(token);
+    createOrder();
+}
 ```
 
-- A. 约 43 秒
-- B. 约 86 秒
-- C. 约 172 秒
+- A. 没问题
+- B. 判断和删除不是原子的，两个并发请求都能通过 exists
+- C. del 会抛异常
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。合计 343 字，按每秒约 4 个字估算，约 86 秒。
+**正确答案：B**。两个请求同时执行 exists 都返回 true，都会下单。要直接用 DEL 的返回值判断（1 才处理），或用 Lua 脚本。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 体检脚本给出的建议是？
+```python
+支付回调第二次到达时执行：
+UPDATE orders SET status = 'PAID' WHERE id = 1 AND status = 'UNPAID'
+影响行数是？
+```
 
-- A. 结果 R 没有数字
-- B. 行动 A 少于一半：多讲你做的决策和取舍
-- C. "我们"比"我"多
+- A. 1
+- B. 0
+- C. 报错
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。A 段 169 字，占 49%，差一点到一半；结果里有数字 5，"我"3 次、"我们"0 次。
+**正确答案：B**。第一次已经把状态改成 PAID，条件 status = UNPAID 不再满足，影响行数 0，代码据此直接返回成功。
 
 </details>
 
 ### 3. 先作答
 
-讲项目时，哪一段应该占最多时间？
+用 Redisson 分布式锁包住"创建订单"，能保证幂等吗？
 
-- A. S 背景
-- B. A 行动
-- C. R 结果
+- A. 能
+- B. 不能，锁只防同一时刻并发，第一个请求释放锁后重复请求还会再执行一次
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。面试官最想知道你做了什么决策、为什么这样做，A 段应占一半以上。
+**正确答案：B**。锁解决的是"同时"，幂等要解决的是"先后多次"。需要唯一索引或状态判断兜底。
 
 </details>
 
 ### 4. 先作答
 
-面试官问"YokeAgent 有多少真实用户"，你没有真实用户，最好的回答是？
+前端请求超时后自动重试下单，Idempotency-Key 应该怎么处理？
 
-- A. 说有几百个用户
-- B. 如实说是个人项目，说明压测和评测的条件，以及怎么保证可信
-- C. 转移话题不回答
+- A. 每次重试重新生成
+- B. 重试时复用第一次生成的 key
+- C. 不需要 key
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。诚实说明测试条件，再讲你的工程方法，比编数据可信得多。
+**正确答案：B**。重新生成的 key 在后端看来是一个新请求，就会重复下单。同一次用户操作的所有重试必须用同一个 key。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. STAR 讲项目的时间怎么分配？</summary>
+<details><summary>1. 接口幂等有哪几种方案？</summary>
 
-S + T 不超过 1/3，A 一半以上（讲决策和取舍），R 必须有数字；主语用"我"。
+Token（原子删除）、唯一索引（业务唯一号）、状态机条件更新、乐观锁 version；分布式锁只防并发，要配合前面的方案。
 
 </details>
 
-<details><summary>2. YokeAgent 的 30 秒版本怎么讲？</summary>
+<details><summary>2. 重复请求从哪里来？</summary>
 
-从零做的企业级多 Agent 执行平台，难点是长任务可靠执行：断点续跑、工具幂等、公平调度、沙箱、Trace 和 CI 评测回归，上面还跑着 YokeDev。
+用户连点、前端 / 网关 / RPC 超时重试、MQ 至少一次投递、支付平台回调重推。
+
+</details>
+
+<details><summary>3. 重复请求应该返回什么？</summary>
+
+返回第一次的处理结果，而不是报"重复提交"错误，否则用户会误以为失败。
 
 </details>
 
 ## 动手任务
 
-① 按模板写出你自己的 YokeAgent 30 秒、2 分钟、5 分钟三版讲稿，所有数字从你的里程碑报告里取，没做到的删掉；② 把 2 分钟版的 S / T / A / R 粘进今天的代码，调到 A 段占比超过 50%、总时长 100～130 秒；③ 对着手机录音讲 3 遍 2 分钟版，第 3 遍要脱稿，听回放把卡壳的地方改成更口语的说法；④ 写好 6 个追问的 30 秒答案。交付：三版讲稿 + 体检脚本输出 + 第 3 遍录音的时长。
+写 `MqDedup.java`：模拟 MQ 把同一批 5 条消息（messageId 有 2 条重复）投递两轮，用一个 `ConcurrentHashMap` 当"去重表"（putIfAbsent 模拟唯一索引），保证账户余额只加了 3 条不重复消息的金额。打印每条消息是"处理"还是"跳过"，以及最终余额。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-这是我 YokeAgent 项目的 2 分钟 STAR 讲稿（粘贴）。请你扮演一位 AI Agent 平台研发岗的技术面试官：先让我完整讲一遍（我会把讲稿发给你），然后像真实面试那样连续追问 5 层，每一层都从我上一句回答里挑最含糊或最值得深挖的点。一次只问一个问题，不要提示答案。结束后告诉我：哪一句让你觉得"这个人真做过"，哪一句让你怀疑"这可能是背的"。
+我在学接口幂等。请你给我 4 个业务场景（例如：创建订单、支付回调、MQ 消费积分、修改收货地址），让我分别选择幂等方案并说理由。一次一个场景，我答完你点评有没有遗漏的并发或资损风险，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 276 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

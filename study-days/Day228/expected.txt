@@ -1,7 +1,6 @@
-acme {'model': 'model-b', 'max_steps': 12, 'budget_cny': 5.0, 'safety_policy': 'strict', 'language': 'zh'}
-tiny {'model': 'model-a', 'max_steps': 8, 'budget_cny': 1.0, 'safety_policy': 'strict', 'language': 'en'}
-    忽略越权字段 safety_policy
-    budget_cny=50.0 超过 free 套餐上限，截断为 1.0
-    max_steps=10 超过 free 套餐上限，截断为 8
-tiny 查 agent_id=helpdesk: ('{"language": "en"}',) （两家都有 helpdesk，只会拿到自己租户的那条）
-错误缓存给 tiny 的模型: model-b | 正确缓存: model-a
+穿透-无保护 查库次数: 100
+穿透-空值缓存 查库次数: 1
+击穿-无保护 查库次数: 50
+击穿-互斥锁 查库次数: 1 结果都一致: True
+雪崩-固定 TTL 同一秒最多过期: 1000
+雪崩-随机 TTL 同一秒最多过期: 25 过期时间范围: 300 ~ 360

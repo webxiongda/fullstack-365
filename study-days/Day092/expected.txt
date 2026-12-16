@@ -1,7 +1,9 @@
-LLM 生成的题: 密码输错 5 次锁定 15 分钟是真的吗？ （照抄原文，要人工改写成用户口吻）
-体检: q6: 和 q5 重复
-体检: q7: gold 片段不存在 ['c9']
-题型分布: {'单跳': 3, '口语改写': 1, '多跳': 1, '无答案': 1}
-来源分布: {'LLM 生成后人工审': 1, '人工': 4, '线上日志': 1}
-切分: {'q1': 'dev', 'q2': 'dev', 'q3': 'test', 'q4': 'dev', 'q5': 'dev', 'q8': 'dev'}
-一行 JSONL: {"id": "q3", "question": "VIP 退款后多久到账？", "answer": "30 天内可退，5 个工作日到账", "gold": ["c1", "c3"], "kind": "多跳", "source": "人工"}
+合并规则: l o | lo w | e s | es t
+low     → [low]  1 个 token
+lower   → [low, e, r]  3 个 token
+lowest  → [low, est]  2 个 token
+newest  → [n, e, w, est]  4 个 token
+widest  → [w, i, d, est]  4 个 token
+low     → [low]  1 个 token
+预算 70 token：保留 4 条，丢弃最早的 2 条，实际占用 68
+保留的角色: system → user → assistant → user

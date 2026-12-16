@@ -1,67 +1,55 @@
-# Day 035 · 复盘日：FastAPI 入门（闭卷 + 模拟面试）
+# Day 035 · 复盘日：Java 工程化与 Spring Boot 入门（闭卷 + 模拟面试）
 
-> 第 5 周 · FastAPI 入门 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-17（周日） ｜ 类型：复盘日
+> 第 5 周 · Java 工程化与 Spring Boot 入门 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-24（周日） ｜ 类型：复盘日
 
 ## 先说结论
 
-**今天学完你要能做到**：闭卷复盘第 5 周 FastAPI：先测再看，能用 30 秒讲清路由、参数、依赖注入、错误处理和生命周期
+**今天学完你要能做到**：闭卷复盘第 5 周「Java 工程化与 Spring Boot 入门」，能讲清 5 个主题并说出本周项目证据
 
-**为什么值得学**：FastAPI 是 Python 后端岗和 AI 应用岗的必考框架；复盘日用模拟面试检查"会写"能不能变成"会讲"
+**为什么值得学**：不复盘就会“学过但讲不出”；面试考的是提取和表达，不是重读
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 4 个问题：
 
-1. 用一句话讲清 FastAPI 的依赖注入
-2. 本周最容易错的 3 个点？
+1. Maven 依赖冲突的仲裁规则？
+2. dependencyManagement 和 dependencies 的区别？
+3. provided 和 compile 的区别？
+4. JUnit 5 的常用注解？
 
 都能说清 → 直接跳到「自测题」和「动手任务」，用闭卷作答验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-今天是**复盘日（约 2 小时）**，不学新内容，**先不要翻笔记**：
-
-1. **10 分钟**：白纸闭卷画一张"一个请求在 FastAPI 里经过了什么"的图，从 Uvicorn 收到请求画到返回响应。
-2. **15 分钟**：做下面的周测，再到"复习"页把本周卡片过一遍。
-3. **15 分钟**：对照第 29～33 天和下面的知识地图，找出漏掉和做错的。
-4. **30 分钟**：到"面试"页选 **Python 后端**做一轮模拟面试，重点让面试官追问依赖注入和错误处理。
-5. **10 分钟**：把 M5 的分层架构用 1 分钟讲给自己听（录音），再写周复盘。
+**今天不学新知识**，把第 5 周「Java 工程化与 Spring Boot 入门」闭卷过一遍。判断标准只有一个：能不能不看资料，把下面 5 个主题讲给一个前端同事听。
 
 #### 本周知识地图
 
-| 天 | 必须能说出来的 | 最常见的错 |
-| --- | --- | --- |
-| 29 | FastAPI = Starlette + Pydantic；APIRouter；路由按注册顺序匹配；def 进线程池，async def 跑事件循环 | 固定路径写在参数路径后面；async def 里调用 time.sleep / requests |
-| 30 | 参数来源三条规则；Annotated + Query / Path 约束；In / Out 模型分离；422 的 loc | 以为 "20" 会被拒绝（实际被宽松转换）；分页没上限；敏感字段原样返回 |
-| 31 | Depends 依赖树；同请求缓存；yield 依赖清理；dependency_overrides | override 的 key 写成别名；value 写成类名导致每次新实例 |
-| 32 | 四类异常 handler；{code, message}；中间件洋葱，后注册在外层 | 只注册 fastapi.HTTPException 接不住路由 404；500 兜底不经过自定义中间件 |
-| 33 | lifespan 管进程级资源；CORS 预检；OpenAPI 生成前端类型 | TestClient 不用 with；以为 CORS 能拦住请求；带凭据时写 * |
-| 34 | router → service → repository；Protocol 定存储接口；测试隔离 | router 里直接改存储；PATCH 没用 exclude_unset |
+1. Maven 依赖与多模块
+2. JUnit 5 + Mockito 单测
+3. IoC / DI 与第一个 Spring Boot 项目
+4. 请求参数、@RequestBody 与 DTO
+5. 参数校验 Validation
 
-#### 请求的完整路径（白纸图的参考答案）
+#### 闭卷三问（先作答，再看回忆卡）
 
-```
-Uvicorn 收到请求
-  → ServerErrorMiddleware（Exception 兜底在这里）
-  → 你的中间件和 CORSMiddleware（按注册顺序，后注册的在外层）
-  → ExceptionMiddleware（HTTPException / AppError 的 handler 在这里）
-  → 路由匹配（不匹配 → 404 / 405）
-  → 解析并校验参数（失败 → RequestValidationError → 422）
-  → 解析依赖树（yield 依赖执行到 yield）
-  → 执行路由函数 → 按 response_model 过滤序列化
-  → yield 依赖的清理代码 → 响应从里往外穿过中间件
-```
+1. Maven 依赖冲突的仲裁规则？
+2. dependencyManagement 和 dependencies 的区别？
+3. provided 和 compile 的区别？
 
-#### 怎么判断自己真的掌握了
+#### 复盘流程（2 小时）
 
-- 周测 6 题对 5 题以上，错题能说出原因。
-- 能不看代码说清"为什么 500 响应里没有 Request ID"。
-- 能用 1 分钟讲 M5：分了几层、每层干什么、测试怎么隔离、下周换数据库改哪里。
+1. 30 分钟：闭卷做下面的 5 道题，不查资料。
+2. 30 分钟：把错题和没讲清的概念写成 3 条「下周要补」。
+3. 30 分钟：更新项目页 / 简历：这周新增了什么证据、什么数据。
+4. 30 分钟：做一轮 AI 模拟面试，重点讲这周的项目和取舍。
 
-#### 模拟面试建议
+#### 下周预习
 
-去"面试"页选 **Python 后端**。本周重点练两类问题：一是对比题（FastAPI 和 Express / NestJS / Flask 的区别），用你的前端经验答，这是你的优势；二是原理题（依赖注入怎么解析、异常在哪一层被处理），先给结论再画链路。答不出的题记成"知识点：正确答案"，会自动变成复习卡。
+下周主题是「Spring Boot 分层与接口规范」。先花 10 分钟看标题，写下 3 个你猜会讲的问题，带着问题上课。
+
+**面试这样答：**我能把「Java 工程化与 Spring Boot 入门」讲成一条线：为什么需要、怎么做、失败了怎么办、在 140 万用户业务里怎么取舍。每个点都有一个项目或数据作为证据。
 
 ## 今天没有新代码
 
@@ -72,122 +60,119 @@ Uvicorn 收到请求
 ### 1. 看代码，猜输出
 
 ```python
-@app.get("/agents/{agent_id}")  # agent_id: int，先注册
-@app.get("/agents/me")          # 后注册
-GET /agents/me 返回？
+项目 → A → C:1.0
+项目 → B → D → C:2.0
+最终用哪个 C？
 ```
 
-- A. 200
-- B. 422
-- C. 404
+- A. C:1.0
+- B. C:2.0
+- C. 两个都打进 jar
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 29 天：先注册先匹配，me 被当成 int 解析失败，返回 422。
+**正确答案：A**。最短路径优先：C:1.0 深度 2，C:2.0 深度 3。classpath 上同一个包只能有一个版本。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-def list(page: int = 1, body: AgentIn = ...)
-body 从哪里来？
+assertEquals(calc.pay(100), 90);
+这行有什么不规范？
 ```
 
-- A. 查询参数
-- B. 请求体
+- A. 没问题
+- B. 期望值和实际值写反了，失败信息会误导人
+- C. 必须用 assertTrue
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 30 天：类型是 Pydantic 模型的参数来自请求体。
+**正确答案：B**。JUnit 的签名是 assertEquals(expected, actual)。写反后失败提示会显示"expected: 程序算出的值 but was: 你写的期望值"，看报错的人会把两者理解反，去改错地方。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-依赖 A 和路由都依赖 get_session（yield 依赖）。
-一次请求打开几次会话？
-```
+启动类在 com.bear.app，UserService 在 com.bear.service。UserService 会被扫描到吗？
 
-- A. 1 次
-- B. 2 次
+- A. 会
+- B. 不会
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。第 31 天：同一请求内依赖结果缓存复用。
+**正确答案：B**。@ComponentScan 默认只扫描启动类所在包 com.bear.app 及其子包。
 
 </details>
 
-### 4. 看代码，猜输出
+### 4. 先作答
 
-```python
-先注册中间件 X，再注册中间件 Y。
-响应返回时，谁最后处理响应？
-```
+直接用 UserEntity 接收注册请求，最大的风险是？
 
-- A. X
-- B. Y
+- A. 性能差
+- B. 前端多传 role、id 等字段就能改掉不该改的数据
+- C. 无法编译
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 32 天：后注册的 Y 在最外层，最先拿到请求，也最后拿到响应。
+**正确答案：B**。批量赋值（mass assignment）漏洞。DTO 只放允许前端传的字段。
 
 </details>
 
 ### 5. 先作答
 
-TestClient(app) 不用 with，lifespan 会执行吗？
+字段 @NotEmpty String name，传入 "   "（3 个空格），校验结果？
 
-- A. 会
-- B. 不会
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。第 33 天：只有 with TestClient(app) 才会触发启动和关闭。
-
-</details>
-
-### 6. 先作答
-
-陌生源的简单 GET 请求，CORS 不允许。服务端的接口代码会执行吗？
-
-- A. 会
-- B. 不会
+- A. 通过
+- B. 失败
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。第 33 天：CORS 只限制浏览器读取响应，请求本身照常到达服务器。
+**正确答案：A**。@NotEmpty 只要求长度大于 0；要拦住全空白字符串用 @NotBlank。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 用一句话讲清 FastAPI 的依赖注入</summary>
+<details><summary>1. Maven 依赖冲突的仲裁规则？</summary>
 
-用 Depends 声明，调用路由前按依赖树解析，同请求缓存，yield 依赖负责清理，测试用 dependency_overrides 替换。
+最短路径优先；路径长度相同时先声明优先。可以用 dependencyManagement 锁版本或 exclusions 排除。
 
 </details>
 
-<details><summary>2. 本周最容易错的 3 个点？</summary>
+<details><summary>2. dependencyManagement 和 dependencies 的区别？</summary>
 
-路由顺序导致 422、只注册 fastapi.HTTPException 接不住路由 404、TestClient 不用 with 不触发 lifespan。（写出你自己的版本）
+dependencyManagement 只声明版本不引入；dependencies 真正引入依赖，没写版本时用 dependencyManagement 里的版本。
+
+</details>
+
+<details><summary>3. provided 和 compile 的区别？</summary>
+
+都参与编译；provided 运行时由容器或环境提供，不打进包，compile 会打进包。
+
+</details>
+
+<details><summary>4. JUnit 5 的常用注解？</summary>
+
+@Test、@BeforeEach / @AfterEach、@BeforeAll / @AfterAll（static）、@DisplayName、@ParameterizedTest。
 
 </details>
 
 ## 动手任务
 
-在 YokeAgent 仓库写 `docs/weekly/week05.md`：① 本周掌握了什么（用自己的话画出请求链路）；② 周测和模拟面试错了哪些、为什么；③ M5 完成情况和还没做完的部分；④ 下周目标：接入 PostgreSQL。push 到 GitHub。
+1. 闭卷做 5 道题，错题写进 mistakes.md。
+2. 写 300 字周复盘：学会了什么、哪里卡住、下周怎么改。
+3. 更新项目页 M5 的证据；做一轮模拟面试。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位武汉 AI 公司的 Python 后端面试官，我是 7 年前端转 AI 全栈，刚学完一周 FastAPI 并完成了一个分层的 Agent 增删改查服务。请对我做 20 分钟模拟面试：先让我 1 分钟介绍这个服务的架构，然后围绕路由匹配、参数校验、依赖注入、统一错误处理、中间件顺序、lifespan 和 CORS 追问，每次只问一个问题，根据我的回答往深处追问两层。结束后按"知识准确性、表达结构、深度"三项各打 10 分制分数，列出我答得最弱的 3 个点，不要在面试过程中给答案。
+你是资深技术面试官。今天复盘第 5 周「Java 工程化与 Spring Boot 入门」，范围是：Maven 依赖与多模块；JUnit 5 + Mockito 单测；IoC / DI 与第一个 Spring Boot 项目；请求参数、@RequestBody 与 DTO；参数校验 Validation。请一次只问一个问题，先问概念，再追项目里的落地和失败场景。我答完你再指出漏洞，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 4 张回忆卡能不看资料说清楚
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）
 - [ ] 能用自己的话向一个前端同事解释今天的内容

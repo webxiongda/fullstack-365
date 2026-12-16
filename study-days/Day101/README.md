@@ -1,21 +1,20 @@
-# Day 101 · Context Engineering 原则
+# Day 101 · ChatMemory 与多轮上下文
 
-> 第 15 周 · 多轮对话与上下文工程 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-03-24（周三） ｜ 类型：课程日
+> 第 15 周 · Spring AI 企业接入 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-03-31（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 Context Engineering 的几条核心原则，并写一个按优先级和预算组装系统提示、工具、检索资料、记忆、历史的 Context Builder
+**今天学完你要能做到**：理解大模型"记忆"的本质，会配置 ChatMemory，并能处理会话隔离和历史截断
 
-**为什么值得学**：同一个模型，上下文给得好不好决定了效果的上限；"写 / 选 / 压 / 隔离"是 2025 年以后 Agent 岗面试的高频词，YokeAgent 每一次模型调用都要经过 Context Builder
+**为什么值得学**：多轮对话是 AI 应用的基本功能；"记忆串号"和"上下文超长"是线上真实问题，也是面试高频追问
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. Context Engineering 和 Prompt 工程的区别？
-2. 上下文布局的原则？
-3. 写、选、压、隔离分别指什么？
+1. 大模型怎么实现多轮记忆？
+2. 历史太长怎么办？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,65 +22,53 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Context Engineering | 决定每次调用时把什么信息、以什么顺序和格式放进上下文，比"写好一句 Prompt"范围大得多 |
-| 上下文预算 | 给系统提示、工具、检索资料、记忆、历史分别定一个 token 上限，超了按优先级砍 |
-| Lost in the Middle | 研究发现模型对上下文开头和结尾的信息利用得最好，中间的容易被忽略 |
-| 动态挂载工具 | 按意图只把相关的工具定义放进请求，工具 Schema 本身也占 token，还会干扰选择 |
-| 上下文污染 | 错误信息、过时信息、注入指令进了上下文，模型会被带偏 |
-| 稳定前缀 | 每次都一样的内容（系统提示、工具定义）放最前面，命中第 11 周学的 Prompt 缓存 |
+| JDBC | Java 连数据库的标准接口，见第 50 天 |
+| IllegalArgumentException | 参数不合法时抛的异常，像 JS 里 throw new TypeError |
+| Builder 链式配置 | .a().b().build() 一步步设参数，见第 99 天 |
+| a -> a.param(...) | lambda，见第 24 天，等于 JS 的箭头函数 |
 
-**结论**：Prompt 工程关心"这句话怎么写"，Context Engineering 关心"**这次调用模型能看到什么**"。原则只有一条主线：**上下文是有限预算，只放和当前任务相关的、可信的、结构清楚的信息**，并且能观测到每次实际放了什么。
+#### 核心讲解
 
-**1. 一次调用的上下文由什么组成**
+结论：**模型本身没有记忆**，每次请求都是独立的。所谓记忆，就是服务端把历史消息存起来，下次请求时再一起发过去。第 6 天的 TS 脚本里你每轮手动把历史 messages 带上，第 92 天又在 TS 里按 token 预算裁剪过历史；Spring AI 把"存历史 + 按窗口裁剪"封装成了 `ChatMemory`。
 
-| 部分 | 来源 | 典型大小 | 在今天代码里 |
-| --- | --- | --- | --- |
-| 系统提示 | 人写的角色、规则、输出格式 | 几百 | 必须保留 |
-| 工具定义 | Tool Registry 生成的 JSON Schema | 每个工具 100～500 | 按意图挑 |
-| 检索资料 | RAG（第 12～13 周） | 2K～8K | 去重 + 低分丢弃 + 按分数截断 |
-| 长期记忆 | 用户画像、偏好（第 21 周） | 几百 | 预算不够先砍 |
-| 对话历史 / 摘要 | 第 99～100 天 | 2K～8K | 砍最旧的 |
-| 当前问题 | 用户输入 | 几十到几千 | 必须保留，放最后 |
-
-**2. 六条原则**
-
-1. **只放相关的**：挂 30 个工具，模型选错工具的概率明显上升，还白白多几千 token。按意图或按 Agent 角色挂工具，今天代码里"问制度"只挂 search_kb。
-2. **结构清楚**：用 XML 标签或 Markdown 标题把资料、历史、问题分开（第 59 天的分隔符），模型更容易区分"指令"和"数据"，也是防注入的第一步（明天）。
-3. **重要的放头尾**：规则放开头，当前问题和输出要求放结尾，检索资料按相关度从高到低放中间。
-4. **稳定的放前面**：系统提示、工具定义每次都一样，放最前面能命中厂商的前缀缓存，又省钱又快；用户名、当前时间这种每次变化的内容不要插在系统提示中间。
-5. **分预算、按优先级砍**：每部分都有上限，超了从最不重要的砍起。优先级随场景变：客服场景历史比长期记忆重要，个性化推荐场景反过来。
-6. **可观测**：每次调用把"实际发给模型的上下文"连同 token 分布写进 Trace（第 30 周），答错了先看模型当时看到了什么，大部分问题出在这里。
-
-**3. 常见归纳：写、选、压、隔离**
-
-| 策略 | 意思 | 例子 |
+| 组件 | 作用 | 前端类比 |
 | --- | --- | --- |
-| 写 write | 把信息存到上下文外面 | 草稿本、长期记忆、文件 |
-| 选 select | 需要时再取回来 | RAG、按意图选工具、检索记忆 |
-| 压 compress | 用更少的 token 表达 | 摘要（昨天）、工具结果裁剪 |
-| 隔离 isolate | 拆到不同的上下文里 | 子 Agent 各自干活只回传结论（第 24 周）、沙箱 |
-
-**4. 一个推荐的布局**
+| **ChatMemoryRepository** | 存储层：内存、JDBC、Redis 等 | localStorage / IndexedDB |
+| **ChatMemory** | 策略层：存什么、留多少。常用 `MessageWindowChatMemory`，只保留最近 N 条 | 只保留最近 20 条的数组 |
+| **MessageChatMemoryAdvisor** | 拦截器：请求前取历史拼进去，响应后把本轮问答写回 | axios 拦截器 |
 
 ```
-[system]   角色 + 规则 + 输出格式            ← 稳定前缀，命中缓存
-[tools]    按意图挑出的 2～5 个工具           ← 稳定前缀
-[system]   <记忆>用户是研发部，偏好简短</记忆>
-           <早期对话摘要>{...}</早期对话摘要>
-[messages] 最近 N 轮原文
-[user]     <资料 id="1" score="0.91">...</资料>
-           <资料 id="2" score="0.62">...</资料>
-           问题：VPN 一直断线怎么办？
-           要求：只依据资料回答，引用资料 id，资料里没有就说不知道
+@Bean
+ChatMemory chatMemory(ChatMemoryRepository repository) {      // 默认内存实现，可换 JDBC
+    return MessageWindowChatMemory.builder()
+        .chatMemoryRepository(repository)
+        .maxMessages(20)
+        .build();
+}
+
+@Bean
+ChatClient chatClient(ChatClient.Builder builder, ChatMemory chatMemory) {
+    return builder.defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build()).build();
+}
+
+// 每次调用必须带会话 ID
+chatClient.prompt()
+    .user(question)
+    .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+    .call().content();
 ```
 
-**5. 今天的代码在做什么**：预算 200 时全部放得下（138 tokens）。预算 110 时，先砍优先级最低的长期记忆（2 条全砍），还超，再从最旧的历史砍起，砍到 103 tokens 为止；系统提示、工具、检索资料、当前问题都没动。检索资料本来有 4 条，一条重复、一条分数 0.31 低于阈值，进上下文前就被过滤了。
+注意：不同版本对会话 ID 的要求不同。较新的版本里不传会话 ID 会直接抛 `IllegalArgumentException`，没有默认值；旧版本有默认 ID，容易让所有用户共用一份记忆。**以你所用版本的官方文档为准**，自己的代码里永远显式传。
 
-**6. 前端类比**：Context Builder 很像首屏性能优化：首屏预算有限，关键 CSS 内联（必须保留），图片按优先级懒加载（按优先级砍），不变的资源走长缓存（稳定前缀），用 Performance 面板看实际加载了什么（可观测）。
+**三个线上必踩的坑**：
 
-**在 YokeAgent 里**：所有模型调用都走一个 `ContextBuilder`，输入是 Run 的状态，输出是 messages + tools + token 分布报告；Agent 的每一步、子 Agent、摘要任务都复用它，这样上下文策略只改一个地方。
+- **串号**：会话 ID 用前端传的值要校验归属（这个会话是不是当前登录用户的），否则 A 能读到 B 的聊天记录。会话 ID 建议用"用户 ID + 会话 ID"组合。
+- **超长**：历史越来越长，Token 费用线性上涨，超过上下文窗口还会直接报错。策略：① 滑动窗口，只留最近 N 条；② 按 Token 预算截断；③ 老对话让模型总结成一段摘要，放在 system 后面。
+- **截断位置**：system 消息永远保留；不要把一问一答拆散，只留下 assistant 没有对应 user，模型会困惑。今天的代码演示了这两条规则。
 
-**面试这样答：**我把上下文当成有限预算来管理。系统提示、工具定义、记忆、检索资料、历史、当前问题分别有优先级和上限，系统提示和当前问题必须保留，其余超预算时从优先级最低的砍起；工具按意图挂载，检索结果先去重、按阈值过滤再按分数截断。布局上稳定内容放前面命中 Prompt 缓存，规则放开头、问题放结尾，用标签把数据和指令分开。每次调用实际发出的上下文和 token 分布都写进 Trace，排查答错时先看模型看到了什么。
+**存哪里**：内存实现重启就丢、多实例之间不共享，只适合演示。生产用 JDBC（MySQL）或 Redis，并设置过期时间。完整聊天记录（给用户看的）和给模型的记忆（截断后的）最好分开存。
+
+**面试这样答：**大模型接口是无状态的，记忆靠服务端存历史、每次请求带上。Spring AI 里用 ChatMemory 管策略、Repository 管存储、MessageChatMemoryAdvisor 在请求前后自动读写。生产上要注意三点：会话 ID 必须带用户维度并校验归属，防止串号；用滑动窗口或 Token 预算截断，配合摘要压缩控制成本；存储用 Redis 或数据库而不是内存，保证多实例共享和重启不丢。
 
 ## 代码：一行一行敲
 
@@ -90,8 +77,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day101_context_builder.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `ChatMemoryDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -102,221 +89,203 @@ node study-days/day.js 101 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day101_context_builder.py
+java ChatMemoryDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 6 | `def count_tokens()` |
-| 12 | `class Section` |
-| 29 | `def build()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～3 行
-
-```python
-# Context Builder：把系统提示、工具、记忆、检索片段、历史、问题按优先级装进固定预算
-import re
-from dataclasses import dataclass, field
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 6～8 行
+#### 第 2 段 · 原文件第 3～7 行
 
-```python
-def count_tokens(text: str) -> int:  # 和第 99 天同一个粗估
-    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
-    return cjk + (len(re.sub(r"[\u4e00-\u9fff\s]", "", text)) + 3) // 4
+```java
+// 模拟 Spring AI 的 MessageWindowChatMemory：按会话 ID 隔离，只保留最近 N 条，system 消息永远保留
+public class ChatMemoryDemo {
+    record Msg(String role, String content) {
+        public String toString() { return role + ":" + content; }
+    }
 ```
 
-#### 第 3 段 · 原文件第 11～17 行
+#### 第 3 段 · 原文件第 9～11 行
 
-```python
-@dataclass
-class Section:
-    name: str
-    priority: int  # 数字越小越重要；预算不够时从大的开始砍
-    items: list[str]
-    required: bool = False  # 必须保留的（系统提示、当前问题）不参与裁剪
-    dropped: list[str] = field(default_factory=list)
+```java
+    static class WindowChatMemory {
+        private final int maxMessages;
+        private final Map<String, List<Msg>> store = new HashMap<>(); // 真实项目换成 Redis / JDBC
 ```
 
-#### 第 4 段 · 原文件第 20～26 行
+#### 第 4 段 · 原文件第 13 行
 
-```python
-TOOLS = {
-    "search_kb": "search_kb(query): 检索企业知识库",
-    "create_ticket": "create_ticket(title): 创建工单",
-    "send_email": "send_email(to, body): 发送邮件",
-    "query_sql": "query_sql(sql): 查询数据仓库",
+```java
+        WindowChatMemory(int maxMessages) { this.maxMessages = maxMessages; }
+```
+
+#### 第 5 段 · 原文件第 15～26 行
+
+```java
+        void add(String conversationId, Msg m) {
+            List<Msg> list = store.computeIfAbsent(conversationId, k -> new ArrayList<>());
+            list.add(m);
+            // 超出窗口：从最老的非 system 消息开始删
+            while (list.size() > maxMessages) {
+                int idx = list.get(0).role().equals("system") ? 1 : 0;
+                list.remove(idx);
+            }
+            // 删完如果第一条非 system 消息是 assistant，说明问答被拆散了，一并删掉
+            int first = list.get(0).role().equals("system") ? 1 : 0;
+            if (list.size() > first && list.get(first).role().equals("assistant")) list.remove(first);
+        }
+```
+
+#### 第 6 段 · 原文件第 28～31 行
+
+```java
+        List<Msg> get(String conversationId) {
+            return List.copyOf(store.getOrDefault(conversationId, List.of()));
+        }
+    }
+```
+
+#### 第 7 段 · 原文件第 33～41 行
+
+```java
+    // 模拟一轮对话：先取历史拼进请求，再把本轮问答写回记忆
+    static String chat(WindowChatMemory memory, String cid, String user) {
+        List<Msg> request = new ArrayList<>(memory.get(cid));
+        request.add(new Msg("user", user));
+        String answer = "答" + user.substring(1);
+        memory.add(cid, new Msg("user", user));
+        memory.add(cid, new Msg("assistant", answer));
+        return "发给模型 " + request.size() + " 条 → " + answer;
+    }
+```
+
+#### 第 8 段 · 原文件第 43～45 行
+
+```java
+    public static void main(String[] args) {
+        WindowChatMemory memory = new WindowChatMemory(5);
+        memory.add("alice", new Msg("system", "你是面试官"));
+```
+
+#### 第 9 段 · 原文件第 47～50 行
+
+```java
+        System.out.println(chat(memory, "alice", "问1"));
+        System.out.println(chat(memory, "alice", "问2"));
+        System.out.println(chat(memory, "bob", "问1"));
+        System.out.println(chat(memory, "alice", "问3"));
+```
+
+#### 第 10 段 · 原文件第 52～54 行
+
+```java
+        // 会话隔离：alice 和 bob 各存各的
+        System.out.println("alice = " + memory.get("alice"));
+        System.out.println("bob   = " + memory.get("bob"));
+```
+
+#### 第 11 段 · 原文件第 56～64 行
+
+```java
+        // 没有会话 ID 时直接拒绝，避免所有人共用一份记忆
+        String cid = null;
+        try {
+            Objects.requireNonNull(cid, "conversationId 不能为空");
+        } catch (NullPointerException e) {
+            System.out.println("拒绝请求：" + e.getMessage());
+        }
+    }
 }
-INTENT_TOOLS = {"问制度": ["search_kb"], "报故障": ["search_kb", "create_ticket"]}  # 按意图只挂相关工具
-```
-
-#### 第 5 段 · 原文件第 29～44 行
-
-```python
-def build(intent: str, question: str, chunks: list[tuple[float, str]], memory: list[str],
-          history: list[str], budget: int) -> list[Section]:
-    seen, picked = set(), []
-    for score, text in sorted(chunks, reverse=True):  # 检索片段：按相关度排序 + 去重 + 低分丢弃
-        if score >= 0.5 and text not in seen:
-            seen.add(text)
-            picked.append(f"[{score:.2f}] {text}")
-    sections = [
-        Section("系统提示", 0, ["你是 YokeAgent 企业助手。只依据<资料>回答，资料里没有就说不知道。"], required=True),
-        Section("工具", 1, [TOOLS[t] for t in INTENT_TOOLS[intent]]),
-        Section("检索资料", 2, picked),
-        Section("长期记忆", 4, memory),
-        Section("历史对话", 3, history),
-        Section("当前问题", 0, [question], required=True),  # 问题放最后，离生成位置最近
-    ]
-    total = lambda: sum(count_tokens(i) for s in sections for i in s.items)
-```
-
-#### 第 6 段 · 原文件第 45～48 行
-
-```python
-    for s in sorted(sections, key=lambda s: -s.priority):  # 从最不重要的开始砍
-        while total() > budget and s.items and not s.required:
-            s.dropped.append(s.items.pop(0 if s.name == "历史对话" else -1))  # 历史砍最旧，其余砍最后（分数最低）
-    return sections
-```
-
-#### 第 7 段 · 原文件第 51～63 行
-
-```python
-chunks = [(0.91, "VPN 断线先重启客户端，仍失败就提交 IT 工单。"),
-          (0.62, "VPN 账号和域账号相同，密码 90 天过期。"),
-          (0.91, "VPN 断线先重启客户端，仍失败就提交 IT 工单。"),  # 多路召回带来的重复
-          (0.31, "食堂周五供应火锅。")]
-memory = ["用户是研发部的张三", "用户偏好简短回答"]
-history = ["user: 昨天 VPN 也断过", "assistant: 建议先重启客户端", "user: 重启了还是不行"]
-question = "VPN 一直断线怎么办？"
-for budget in (200, 110):
-    sections = build("报故障", question, chunks, memory, history, budget)
-    print(f"== 预算 {budget}，实际 {sum(count_tokens(i) for s in sections for i in s.items)} tokens")
-    for s in sections:
-        print(f"  {s.name}：保留 {len(s.items)} 条，砍掉 {s.dropped}")
-print("问制度时挂的工具:", INTENT_TOOLS["问制度"], "（不相关的 send_email、query_sql 不进上下文）")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-== 预算 200，实际 138 tokens
-  系统提示：保留 1 条，砍掉 []
-  工具：保留 2 条，砍掉 []
-  检索资料：保留 2 条，砍掉 []
-  长期记忆：保留 2 条，砍掉 []
-  历史对话：保留 3 条，砍掉 []
-  当前问题：保留 1 条，砍掉 []
-== 预算 110，实际 103 tokens
-  系统提示：保留 1 条，砍掉 []
-  工具：保留 2 条，砍掉 []
-  检索资料：保留 2 条，砍掉 []
-  长期记忆：保留 0 条，砍掉 ['用户偏好简短回答', '用户是研发部的张三']
-  历史对话：保留 1 条，砍掉 ['user: 昨天 VPN 也断过', 'assistant: 建议先重启客户端']
-  当前问题：保留 1 条，砍掉 []
-问制度时挂的工具: ['search_kb'] （不相关的 send_email、query_sql 不进上下文）
+发给模型 2 条 → 答1
+发给模型 4 条 → 答2
+发给模型 1 条 → 答1
+发给模型 6 条 → 答3
+alice = [system:你是面试官, user:问2, assistant:答2, user:问3, assistant:答3]
+bob   = [user:问1, assistant:答1]
+拒绝请求：conversationId 不能为空
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码，预算 110
-# 长期记忆和历史对话各剩几条？
-```
+窗口 maxMessages = 5，历史是 [system, user1, asst1, user2, asst2]，再写入 user3 后会发生什么？
 
-- A. 长期记忆 1 条，历史对话 0 条
-- B. 都没砍
-- C. 长期记忆 0 条，历史对话 1 条
+- A. 删掉 system
+- B. 删掉 user1，紧接着孤立的 asst1 也删掉
+- C. 什么都不删，6 条全保留
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。从优先级最低的长期记忆（priority 4）开始砍，2 条全砍仍超预算，再从最旧的历史砍 2 条，剩 103 tokens。
+**正确答案：B**。system 永远保留；删掉最老的 user1 后，asst1 没有对应的问题，一并删除，保证问答成对。
 
 </details>
 
 ### 2. 先作答
 
-chunks 里有 4 条检索结果，为什么检索资料只保留了 2 条？
+服务部署了 3 个实例，ChatMemory 用默认内存实现，用户会遇到什么问题？
 
-- A. 一条和别的重复被去重，一条分数 0.31 低于 0.5 阈值被过滤
-- B. 随机丢弃
-- C. 预算不够被砍了
+- A. 没问题
+- B. 请求落到不同实例时记忆时有时无
+- C. 每次回答变慢 3 倍
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。去重和低分过滤发生在组装之前，和预算无关；预算 200 时也是 2 条。
+**正确答案：B**。内存实现各实例各存一份，负载均衡把请求打到别的实例就丢了上下文。要换成 Redis / JDBC。
 
 </details>
 
 ### 3. 先作答
 
-为什么系统提示和工具定义要放在上下文最前面，且尽量每次一样？
+会话 ID 直接用前端传来的 conversationId，有什么风险？
 
-- A. 模型只读前面的内容
-- B. 稳定前缀能命中厂商的 Prompt 缓存，降低成本和首 token 时延
-- C. 为了好看
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。Prompt 缓存按前缀匹配，前缀里插入每次变化的内容（如当前时间）会让缓存全部失效。
-
-</details>
-
-### 4. 先作答
-
-给 Agent 挂 30 个工具定义，最直接的坏处是？
-
-- A. 接口会拒绝请求
-- B. 没有坏处，工具越多越强
-- C. 多占几千 token，并且模型更容易选错工具
+- A. 没有风险
+- B. 用户改个 ID 就能读别人的对话
+- C. 会导致 Token 变多
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。工具 Schema 也是上下文，按意图或角色只挂相关的几个。
+**正确答案：B**。这是水平越权。要校验会话属于当前登录用户，或者把用户 ID 拼进会话 ID。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Context Engineering 和 Prompt 工程的区别？</summary>
+<details><summary>1. 大模型怎么实现多轮记忆？</summary>
 
-Prompt 工程关心一句话怎么写；Context Engineering 关心每次调用模型能看到什么：选哪些信息、按什么顺序、多大预算、怎么观测。
-
-</details>
-
-<details><summary>2. 上下文布局的原则？</summary>
-
-稳定内容放前面命中缓存；规则放开头、问题放结尾；资料按相关度排序并用标签和指令分开；各部分分预算按优先级砍。
+模型无状态，服务端按会话 ID 存历史消息，每次请求把历史带上；Spring AI 用 ChatMemory + MessageChatMemoryAdvisor 自动完成。
 
 </details>
 
-<details><summary>3. 写、选、压、隔离分别指什么？</summary>
+<details><summary>2. 历史太长怎么办？</summary>
 
-写：存到上下文外（记忆、文件）；选：需要时检索回来；压：摘要和裁剪；隔离：拆给子 Agent 或沙箱，只回传结论。
+滑动窗口只留最近 N 条，或按 Token 预算截断，老内容让模型总结成摘要；system 消息保留，问答成对删除。
 
 </details>
 
 ## 动手任务
 
-改今天的代码：① 给每个 Section 加 `max_tokens` 上限（检索资料最多 30、历史最多 20），先按各自上限截断，再按总预算砍；② 加一个"问制度"意图的调用，打印两种意图下工具部分的 token 数；③ 把 build 的结果按第 4 节的布局拼成真正的 messages 列表并打印。交付：代码 + 输出。
+改造 `ChatMemoryDemo.java`：把"按条数截断"改成"按字数预算截断"——每条消息按 content 长度计算，总长度超过 20 时从最老的非 system 消息开始删（仍然保证问答成对）。打印每轮发给模型的消息和总长度，证明不会超预算。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Context Engineering：上下文预算、优先级裁剪、按意图挂工具、稳定前缀、写选压隔离。请你扮演 AI Agent 平台的面试官，给我一个场景（比如"一个能查数据库、发邮件、检索文档的企业助手"），让我设计它每次调用的上下文布局和预算，然后追问我取舍理由。一次只问一个问题，不要直接给答案，最后指出我设计里最大的风险。
+我在学大模型对话记忆。请你出一个场景题：一个 AI 客服系统，用户反馈"有时候它记得我刚才说的，有时候又不记得"。让我一步步排查原因，你只在我卡住时给一个提示，最后点评我的排查思路。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 101 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

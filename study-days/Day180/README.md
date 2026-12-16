@@ -1,21 +1,21 @@
-# Day 180 · 半年复盘：把 Agent Runtime 讲清楚
+# Day 180 · 真实业务 AI 微创新验收
 
-> 第 26 周 · Agent 核心面试串讲 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-06-11（周五） ｜ 类型：课程日
+> 第 26 周 · AI 全栈整合上线 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-06-18（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 3 分钟把 YokeAgent 的 Agent Runtime 从定位、分层、Run 状态机、Step 落库、审批、崩溃恢复、幂等、预算到可观测讲清楚，并答出 8 道追问
+**今天学完你要能做到**：能用 1 分钟、3 分钟两个版本讲清 YokeAgent的架构，并扛住"全链路、流式、RAG、网关、上下文、安全、时延"七条追问链
 
-**为什么值得学**：半年做下来的 Runtime 是你简历上最值钱的一段，面试官会用"讲讲你的 Agent Runtime"开场然后一路深挖；今天把它整理成一段能脱稿讲、经得起追问的故事
+**为什么值得学**：阶段二要交付的不只是代码，还有"能讲清楚"。下周开始投 AI 应用研发岗，面试官问的就是这些，答案要和你真实做过的东西一一对得上
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 崩溃恢复怎么保证不丢步骤？
-2. 怎么保证副作用只执行一次？
-3. 讲 Runtime 的顺序？
+1. 用 30 秒讲一个问题从输入框到答案的全链路
+2. 回答技术题的结构？
+3. 项目 1 分钟介绍必须包含什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,61 +23,67 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Run / Step | Run 是一次任务，Step 是任务里的一步（一次模型调用或工具调用），都落库 |
-| 状态机 | Run 只能按规定的箭头换状态，比如 succeeded 不能再回到 running |
-| 游标 cursor | 记录 Run 做到第几步，崩溃后从这里接着做 |
-| 幂等键 | run_id + 步骤号组成的编号，下游按它去重，同一步只真正执行一次 |
-| 租约 / 心跳 | Worker 定期报"我还活着"，超时没报就认为它挂了，Run 交给别人恢复 |
+| 电梯演讲 | 1 分钟讲清"做了什么、架构怎么分层、一个亮点、一个数据" |
+| 追问链 | 面试官顺着你的回答一层层往下问，直到你答不上来，准备时要预判下一问 |
+| 全链路 Trace | 一次请求经过的每一层和耗时，用来讲"一个问题从输入框到答案经历了什么" |
+| 取舍 | 每个设计都说出"选了什么、放弃了什么、为什么"，这是区分初级和高级的关键 |
 
-**结论**：讲 Runtime 不要从代码讲起，按"**一句话定位 → 分层 → 数据模型 → 主循环 → 三个难点（审批、恢复、幂等） → 数据**"的顺序讲，每层一两句，留钩子让面试官追问你准备好的地方。
+**结论**：串讲的骨架是**一次请求的全链路**。先讲清楚这条线，每个节点都能展开成一道题：鉴权限流、会话上下文、RAG（改写、混合检索、重排）、模型网关、流式输出、落库和用量。今天的代码把这条线打成了一棵 Trace 树，首 token 前最大的三段是网关 prefill（59%）、查询改写（25%）、重排（8%），这就是你回答"时延怎么优化"时的数据依据。
 
-**3 分钟讲稿骨架（直接套用）**
+#### 题 1：介绍一下你的项目（1 分钟版）
 
-| 段落 | 说什么 | 时长 |
+**标准答案**："YokeAgent 是一个多租户的企业YokeAgent，也是我后面做 Agent 平台的底座。前端 React，后端 FastAPI + PostgreSQL（pgvector）+ Redis + arq，部署在阿里云 ECS。核心链路是：文档上传后异步解析切片向量化；提问时做查询改写、BM25 加向量混合检索、RRF 融合和重排，再经过自己写的模型网关调用大模型，以 SSE 流式返回并带引用。我建了 50 条评测集，召回率@5 从 X 提到 Y，首 token P95 是 Z 秒。"
+
+**追问链**：为什么自己写网关不用现成的 → 评测集怎么建的、X 提到 Y 改了什么 → 多租户怎么隔离 → 最难的一个问题是什么。
+
+#### 题 2：一个问题从输入框到答案经历了什么
+
+**标准答案**：按今天代码的 Trace 讲：Nginx → uvicorn → JWT 鉴权取租户 → Redis 令牌桶限流 → 读会话历史并按轮裁剪 + 摘要 → 查询改写 → BM25 和 pgvector 并行检索 → RRF 融合、重排取 Top 5 → Context Builder 拼 prompt（资料打标签）→ 模型网关（重试、Fallback、用量）→ SSE 流式返回 meta / delta / citations / done → finally 里落库消息、引用和用量。
+
+**追问链**：哪一步最慢 → 怎么知道的（Trace 和埋点）→ 改写那 180ms 能省吗（简单问题跳过、并行）→ 流式过程中用户关了页面会怎样（finally 标记 stopped、关闭上游）。
+
+#### 题 3：流式输出怎么实现，遇到过什么坑
+
+**标准答案**：后端 StreamingResponse + 带类型的事件协议，流前错误返回状态码、流中错误发 error 事件；前端 fetch + ReadableStream，自己维护 buffer 按空行切事件，TextDecoder stream 模式防中文乱码，rAF 合并渲染。坑：Nginx 缓冲导致一次性输出（关 proxy_buffering）、60 秒断开（调 proxy_read_timeout + 心跳）、未闭合代码块闪烁。
+
+**追问链**：为什么不用 WebSocket（单向推送 SSE 足够，走 HTTP 鉴权和代理更简单；需要双向实时交互时再上 WebSocket，第 38 周）→ 断线重连怎么补发 → 停止生成后服务端还在计费吗。
+
+#### 题 4：RAG 效果怎么评估、怎么优化
+
+**标准答案**：先建评测集（真实问题 + 标注的相关片段 + 参考答案），检索看命中率@k 和 MRR，生成用 LLM-as-Judge 看忠实度和答案相关性。每次改切片、检索、Prompt 都重跑对比。优化顺序：切片（父子块）→ 混合检索 → 重排 → 查询改写 → Prompt 要求引用和"不知道"。
+
+**追问链**：LLM-as-Judge 靠得住吗（和人工标注对齐抽检、固定 judge 模型和 Prompt）→ 答非所问怎么排查（先看召回了什么，再看上下文，再看生成）→ 什么时候需要 GraphRAG。
+
+#### 题 5：模型网关做了什么
+
+**标准答案**：统一 OpenAI 兼容协议适配多家厂商；超时、指数退避重试、Fallback 和按任务路由；Prompt 缓存和语义缓存；按租户的用量统计、配额和令牌桶限流；错误分类和统一错误结构。
+
+**追问链**：重试会不会把上游打挂（重试预算 + 抖动 + 熔断）→ 语义缓存的阈值怎么定、会不会答错 → 流式请求中途失败能 Fallback 吗（已经输出了内容就不能无缝切换，只能保留部分 + 让用户重试）。
+
+#### 题 6：多轮对话的上下文怎么管
+
+**标准答案**：第 161 天的"一条线"：摘要 + 最近 N 轮 + 按意图挂的工具 + 去重打标签的检索资料 + 问题，分预算按优先级砍，稳定前缀命中缓存。
+
+**追问链**：摘要失真怎么办 → 上下文超长报错怎么兜底 → 怎么知道上下文组装得好不好（Trace 记录实际发出的上下文 + 评测集回归）。
+
+#### 题 7：怎么防提示注入
+
+**标准答案**：三道闸门：输入检测 + 标签隔离，工具权限分级 + 写操作人工确认 + 参数白名单，输出过滤 canary、个人信息和外链图片；有注入回归用例集。
+
+**追问链**：检测器漏了怎么办（工具闸门兜底）→ 多租户下怎么防 A 租户的文档影响 B 租户（检索带租户过滤，根本进不了上下文）→ Agent 能执行代码时怎么办（沙箱，第 36 周）。
+
+#### 答题结构
+
+| 步骤 | 说什么 | 时长 |
 | --- | --- | --- |
-| 定位 | YokeAgent 是企业级多 Agent 执行平台，Runtime 负责把一次任务可靠地跑完：能暂停等审批、能崩溃恢复、能回放 | 20 秒 |
-| 分层 | 接口层（创建 Run、SSE 推进度）→ 调度层（队列、租户配额）→ 执行层（主循环，内层用 LangGraph）→ 工具层（执行器 + MCP 网关）→ 存储层（runs / steps / approvals 表） | 40 秒 |
-| 数据模型 | Run 有状态机和游标，每个 Step 一行：类型、输入输出、token、耗时 | 30 秒 |
-| 难点 | 审批挂起不占进程；Step 结果和游标同一事务提交，崩溃后从游标恢复；有副作用的工具带幂等键 | 60 秒 |
-| 数据 | 任务集成功率、P95 步数、平均成本，M25 选型对比的结论 | 30 秒 |
+| 结论 | 一句话回答问题 | 5 秒 |
+| 做法 | 2～3 个关键点，按链路顺序 | 30 秒 |
+| 取舍 | 为什么这样做、放弃了什么 | 15 秒 |
+| 数据或坑 | 一个数字或一个真实踩过的坑 | 10 秒 |
 
-**Q1. Run 有哪些状态？怎么防止非法迁移？**
+**在 YokeAgent 里**：把这 7 道题的答案写进 `docs/interview.md`，每个答案里的数字都要能在 README 或 Trace 截图里找到出处。明天 M26 上线后，把 X、Y、Z 换成真实数据。
 
-30 秒答：pending、running、waiting_approval、succeeded、failed、cancelled。所有状态变更走**一个函数**，查允许迁移表，不合法直接报错；数据库层用条件更新 `update runs set status=? where id=? and status=?`，影响 0 行说明被别人改过了，相当于乐观锁，防止两个 Worker 同时推进同一个 Run。今天代码最后 succeeded → running 被拒。
-
-**Q2. 进程崩溃了怎么恢复？**
-
-30 秒答：每一步做完，**Step 结果和游标在同一个事务里提交**，所以库里的游标永远指向"下一步要做什么"。Worker 持有租约并定期心跳；恢复程序扫描心跳超时的 running Run，拉回可恢复状态重新入队，新的 Worker 读游标接着做。今天代码在退款执行后、落库前崩溃，库里游标还是 1，重启后从第 1 步继续。
-
-**Q3. 崩溃恢复会不会重复退款？**
-
-30 秒答：会重跑那一步，所以靠**幂等**兜底：调用有副作用的工具时带上 `run_id:step_idx` 作为幂等键，下游按键去重，第二次直接返回第一次的结果。严格的 exactly-once 做不到，我们做的是"至少一次 + 幂等 = 效果上只执行一次"。今天代码重跑了退款这一步，真实退款次数仍是 1。
-
-追问链：下游不支持幂等键呢？→ 在我们这侧先写"意图记录"再调用，恢复时先查下游状态（按订单号查退款单）再决定要不要调。
-
-**Q4. 人工审批怎么实现？**
-
-30 秒答：遇到 danger 级工具，写审批单（含参数快照），Run 置为 waiting_approval 后**直接返回，不占线程**。审批接口校验状态和审批人权限，通过后把 Run 重新入队，按快照参数执行。审批单有过期时间，过期自动取消；重复点击靠状态机拒绝。
-
-**Q5. 预算和限制怎么做？**
-
-30 秒答：单 Run 级别有 max_steps、token、成本、总超时；租户级有并发数和每日 token 配额，在调度层排队。每步执行前检查，超了置 failed 并写 stop_reason，用户能看到"因为预算不足停止"。今天代码 r2 预算 200，第一步就不够，直接 failed。
-
-**Q6. 线上出问题怎么排查？**
-
-30 秒答：三样东西：Step 表能**按顺序回放**每一步的输入输出；Trace 用 OpenTelemetry，一个 Run 是根 span，每次模型调用和工具调用是子 span，带 token 和耗时；指标看成功率、P95 时长、各 stop_reason 占比。用户反馈"答错了"，拿 run_id 就能回放到哪一步检索错了。
-
-**Q7. 为什么外层自研、内层用 LangGraph？**
-
-30 秒答：M25 用同一组 10 个任务对比过：LangGraph 的 Checkpoint 和 interrupt 现成，成功率最高；但租户、配额、审计、计费是业务，框架不管，所以平台层自研。中间用自己的 AgentEngine 接口隔离，以后换引擎只改一层。
-
-**Q8. 这半年最难的一个问题是什么？**（用 STAR 讲）
-
-参考：**情境**：压测时杀掉 Worker，发现恢复后同一个订单退了两次款。**任务**：保证崩溃恢复不产生重复副作用。**行动**：把 Step 写入和游标更新放进同一个事务；给副作用工具加 run_id:step_idx 幂等键；写了一个"在第 N 步后崩溃"的故障注入测试。**结果**：故障注入测试 100 次，重复副作用 0 次。（数字换成你自己的实测）
-
-**今天的代码演示什么**：80 行把 Runtime 骨架跑一遍：允许迁移表、SQLite 里的 runs / steps 表、危险工具暂停、退款后模拟崩溃、从游标恢复、幂等键保证只退一次、预算不够直接 failed、非法迁移被拒。
-
-**面试这样答：**我的 Runtime 负责把一次任务可靠地跑完。Run 有状态机，所有迁移走一个函数并用条件更新防并发；每一步的 Step 结果和游标在同一事务提交，Worker 挂了由恢复程序按游标续跑；有副作用的工具带 run_id 加步骤号的幂等键，所以恢复重跑也只执行一次；危险工具写审批单后挂起不占进程。外层平台自研，内层执行用 LangGraph，这是 M25 用数据对比后定的。
+**面试这样答：**（题 2 的 30 秒版）一个问题进来先过 Nginx 和鉴权限流，然后读会话历史做裁剪和摘要，查询改写后 BM25 和向量并行检索，RRF 融合再重排取 Top 5，拼成带标签的上下文交给模型网关，网关负责重试、Fallback 和用量，结果以 SSE 流式返回并带引用，最后在 finally 里落库。首 token 前最大的开销是模型 prefill 和查询改写，所以我对简单问题跳过改写、控制检索资料长度，并让稳定前缀命中缓存。
 
 ## 代码：一行一行敲
 
@@ -87,7 +93,7 @@
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day180_runtime.py` | **你的练习文件**，从空行开始自己敲 |
+| `day110_request_trace.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,234 +104,228 @@ node study-days/day.js 180 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day180_runtime.py
+python day110_request_trace.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 17 | `def set_status()` |
-| 25 | `def run_tool()` |
-| 32 | `def advance()` |
+| 5 | `class FakeClock` |
+| 6 | `def __init__()` |
+| 9 | `def sleep()` |
+| 19 | `def span()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# 半年复盘：把 Agent Runtime 的骨架用 80 行讲清楚——Run 状态机、Step 落库、审批暂停、崩溃后恢复、副作用幂等
-import json
-import sqlite3
+# 面试串讲用：一次知识库问答请求的全链路 Trace（假时钟），看清首 token 之前时间花在哪
+from contextlib import contextmanager
 ```
 
-#### 第 2 段 · 原文件第 5～8 行
+#### 第 2 段 · 原文件第 5～7 行
 
 ```python
-ALLOWED = {"pending": {"running"}, "running": {"waiting_approval", "succeeded", "failed"},
-           "waiting_approval": {"running", "cancelled"}}
-PLAN = [("search", {"q": "退款规则"}, False), ("refund", {"order": 1024}, True), ("reply", {"text": "已退款"}, False)]
-SIDE_EFFECTS: list[str] = []  # 真实世界里已经发生的事（退款、发邮件），不能重复
+class FakeClock:
+    def __init__(self) -> None:
+        self.ms = 0
 ```
 
-#### 第 3 段 · 原文件第 10～14 行
+#### 第 3 段 · 原文件第 9～10 行
 
 ```python
-db = sqlite3.connect(":memory:")
-db.executescript("""
-create table runs(id text primary key, status text, cursor int, tokens int);
-create table steps(run_id text, idx int, tool text, output text, primary key(run_id, idx));
-""")
+    def sleep(self, ms: int) -> None:
+        self.ms += ms
 ```
 
-#### 第 4 段 · 原文件第 17～22 行
+#### 第 4 段 · 原文件第 13～15 行
 
 ```python
-def set_status(run_id: str, new: str) -> None:
-    old = db.execute("select status from runs where id=?", (run_id,)).fetchone()[0]
-    if new not in ALLOWED.get(old, set()):
-        raise ValueError(f"非法状态迁移 {old} -> {new}")
-    db.execute("update runs set status=? where id=?", (new, run_id))
-    print(f"  {run_id}: {old} -> {new}")
+clock = FakeClock()
+spans: list[dict] = []
+stack: list[int] = []
 ```
 
-#### 第 5 段 · 原文件第 25～29 行
+#### 第 5 段 · 原文件第 18～29 行
 
 ```python
-def run_tool(run_id: str, idx: int, tool: str, args: dict) -> str:
-    key = f"{run_id}:{idx}"  # 幂等键：同一个 Run 的同一步只真正执行一次
-    if tool == "refund" and key not in SIDE_EFFECTS:
-        SIDE_EFFECTS.append(key)
-    return f"{tool} ok"
+@contextmanager
+def span(name: str, cost: int = 0):
+    """简化版 OpenTelemetry span：记录开始、结束和父子关系"""
+    spans.append({"name": name, "depth": len(stack), "start": clock.ms})
+    idx = len(spans) - 1
+    stack.append(idx)
+    clock.sleep(cost)  # 自身耗时（假的，按经验值设定）
+    try:
+        yield
+    finally:
+        stack.pop()
+        spans[idx]["end"] = clock.ms
 ```
 
 #### 第 6 段 · 原文件第 32～47 行
 
 ```python
-def advance(run_id: str, approved: bool = False, crash_at: int | None = None, budget: int = 1000) -> None:
-    status, cursor, tokens = db.execute("select status, cursor, tokens from runs where id=?", (run_id,)).fetchone()
-    set_status(run_id, "running")
-    while cursor < len(PLAN):
-        tool, args, dangerous = PLAN[cursor]
-        if dangerous and not approved:
-            return set_status(run_id, "waiting_approval")
-        if tokens + 300 > budget:
-            return set_status(run_id, "failed")
-        out = run_tool(run_id, cursor, tool, args)
-        if crash_at == cursor:  # 工具已执行、结果还没落库时进程挂了
-            raise RuntimeError("进程崩溃")
-        cursor, tokens, approved = cursor + 1, tokens + 300, False
-        with db:  # Step 结果和游标在同一个事务里提交
-            db.execute("insert or replace into steps values(?,?,?,?)", (run_id, cursor - 1, tool, json.dumps(out)))
-            db.execute("update runs set cursor=?, tokens=? where id=?", (cursor, tokens, run_id))
+first_token_at = None
+with span("POST /api/chat/stream"):
+    with span("nginx -> uvicorn", 2):
+        pass
+    with span("auth: 校验 JWT + 租户", 1):
+        pass
+    with span("rate_limit: Redis 令牌桶", 2):
+        pass
+    with span("session: 读历史 + 裁剪", 6):
+        pass
+    with span("rag"):
+        with span("query_rewrite: 小模型改写", 180):
+            pass
+        with span("retrieve: BM25 + pgvector 并行", 35):
+            pass
+        with span("rerank: Top20 -> Top5", 60):
 ```
 
-#### 第 7 段 · 原文件第 48 行
+#### 第 7 段 · 原文件第 48～57 行
 
 ```python
-    set_status(run_id, "succeeded")
+            pass
+    with span("context.build: 拼 Prompt", 3):
+        pass
+    with span("gateway: 主模型 prefill", 420):
+        pass
+    first_token_at = clock.ms  # 第一个 delta 发给前端
+    with span("stream: 180 个 delta", 180 * 25):
+        pass
+    with span("persist: 消息 + 引用 + 用量", 8):
+        pass
 ```
 
-#### 第 8 段 · 原文件第 51～66 行
+#### 第 8 段 · 原文件第 59～67 行
 
 ```python
-db.execute("insert into runs values('r1','pending',0,0)")
-print("1. 启动，遇到危险工具暂停")
-advance("r1")
-print("2. 审批通过后继续，但退款后进程崩溃")
-try:
-    advance("r1", approved=True, crash_at=1)
-except RuntimeError as e:
-    print("  崩溃:", e, "| 库里的游标:", db.execute("select cursor from runs").fetchone()[0])
-db.execute("update runs set status='waiting_approval' where id='r1'")  # 恢复程序把卡在 running 的 Run 拉回可恢复状态
-print("3. 重启后从游标恢复")
-advance("r1", approved=True)
-print("  步骤:", db.execute("select idx, tool from steps order by idx").fetchall())
-print("  真实退款次数:", len(SIDE_EFFECTS), "| tokens:", db.execute("select tokens from runs").fetchone()[0])
-print("4. 预算不够的 Run")
-db.execute("insert into runs values('r2','pending',0,0)")
-advance("r2", budget=200)
-```
-
-#### 第 9 段 · 原文件第 67～70 行
-
-```python
-try:
-    set_status("r1", "running")
-except ValueError as e:
-    print("5.", e)
+for s in spans:
+    print(f"{'  ' * s['depth']}{s['name']}  {s['end'] - s['start']}ms")
+total = spans[0]["end"] - spans[0]["start"]
+print(f"TTFT = {first_token_at}ms，总耗时 = {total}ms")
+before = [s for s in spans if s["depth"] >= 1 and s["end"] <= first_token_at and s["name"] != "rag"]
+top = sorted(before, key=lambda s: s["start"] - s["end"])[:3]  # 首 token 之前最耗时的 3 段
+for s in top:
+    cost = s["end"] - s["start"]
+    print(f"  首 token 前大头：{s['name'].split(':')[0]} {cost}ms，占 TTFT {cost * 100 // first_token_at}%")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-1. 启动，遇到危险工具暂停
-  r1: pending -> running
-  r1: running -> waiting_approval
-2. 审批通过后继续，但退款后进程崩溃
-  r1: waiting_approval -> running
-  崩溃: 进程崩溃 | 库里的游标: 1
-3. 重启后从游标恢复
-  r1: waiting_approval -> running
-  r1: running -> succeeded
-  步骤: [(0, 'search'), (1, 'refund'), (2, 'reply')]
-  真实退款次数: 1 | tokens: 900
-4. 预算不够的 Run
-  r2: pending -> running
-  r2: running -> failed
-5. 非法状态迁移 succeeded -> running
+POST /api/chat/stream  5217ms
+  nginx -> uvicorn  2ms
+  auth: 校验 JWT + 租户  1ms
+  rate_limit: Redis 令牌桶  2ms
+  session: 读历史 + 裁剪  6ms
+  rag  275ms
+    query_rewrite: 小模型改写  180ms
+    retrieve: BM25 + pgvector 并行  35ms
+    rerank: Top20 -> Top5  60ms
+  context.build: 拼 Prompt  3ms
+  gateway: 主模型 prefill  420ms
+  stream: 180 个 delta  4500ms
+  persist: 消息 + 引用 + 用量  8ms
+TTFT = 709ms，总耗时 = 5217ms
+  首 token 前大头：gateway 420ms，占 TTFT 59%
+  首 token 前大头：query_rewrite 180ms，占 TTFT 25%
+  首 token 前大头：rerank 60ms，占 TTFT 8%
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-今天代码在退款执行后崩溃，重启后又执行了一次退款这一步，为什么"真实退款次数"还是 1？
+```python
+# 运行今天的代码
+print(f"TTFT = {first_token_at}ms，总耗时 = {total}ms")
+```
 
-- A. 第二次没执行
-- B. 幂等键 r1:1 已存在，副作用没有重复发生
-- C. SQLite 回滚了第一次退款
-- D. 崩溃时退款没成功
+- A. TTFT = 420ms，总耗时 = 4500ms
+- B. TTFT = 5217ms，总耗时 = 5217ms
+- C. TTFT = 709ms，总耗时 = 5217ms
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。恢复会重跑游标所在的那一步，靠 run_id:step_idx 幂等键去重，效果上只执行一次。
+**正确答案：C**。首 token 之前所有 span 加起来 709ms（含 rag 的 275ms 和 prefill 420ms），之后 180 个 delta 4500ms，再加落库 8ms。
 
 </details>
 
 ### 2. 先作答
 
-为什么崩溃后库里的游标还是 1？
+按今天的 Trace，想把 TTFT 降下来，除了模型本身，最值得先动的是？
 
-- A. 游标只在 Run 成功时更新
-- B. 游标和 Step 结果在同一事务提交，崩溃发生在提交之前
-- C. SQLite 不支持事务
-- D. 退款工具重置了游标
+- A. 查询改写（180ms，占 25%）：简单问题跳过或换更快的小模型
+- B. 落库（8ms）
+- C. JWT 校验（1ms）
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。工具执行了但事务还没提交，游标保持指向"下一步要做的"，恢复时从这里开始。
+**正确答案：A**。落库在首 token 之后，不影响 TTFT；JWT 只有 1ms。优化要找占比大的段。
 
 </details>
 
 ### 3. 先作答
 
-今天代码最后尝试把 r1 从 succeeded 改成 running，结果？
+面试官问"为什么用 SSE 不用 WebSocket"，最好的回答是？
 
-- A. 成功，Run 重新开始
-- B. 抛出"非法状态迁移 succeeded -&gt; running"
-- C. 静默忽略
-- D. 状态变成 failed
+- A. WebSocket 已经过时了
+- B. 对话是服务端单向推送，SSE 基于普通 HTTP，鉴权、代理、负载均衡都更简单；需要双向实时交互时才用 WebSocket
+- C. SSE 更快
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。ALLOWED 表里 succeeded 没有任何允许的下一个状态，集中校验函数直接拒绝。
+**正确答案：B**。回答要讲清场景和取舍，而不是绝对的好坏。
 
 </details>
 
 ### 4. 先作答
 
-两个 Worker 可能同时推进同一个 Run，数据库层最简单的防护是？
+流式输出到一半主模型挂了，网关能无缝切到备用模型继续输出吗？
 
-- A. 每次都先 select 再 update
-- B. 条件更新 where id=? and status=?，影响 0 行就放弃
-- C. 加大连接池
-- D. 让 Worker 先 sleep 一会
+- A. 能，只要两个模型是同一家的
+- B. 能，Fallback 会自动接上
+- C. 一般不能：已输出的内容和新模型接不上，只能保留部分内容并让用户重试或继续生成
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。条件更新相当于乐观锁，先查再改中间有空隙，会被并发穿透。
+**正确答案：C**。Fallback 适用于还没开始输出的阶段；流开始后的失败按第 106、108 天的方式处理。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 崩溃恢复怎么保证不丢步骤？</summary>
+<details><summary>1. 用 30 秒讲一个问题从输入框到答案的全链路</summary>
 
-Step 结果和游标在同一事务提交；Worker 心跳超时后，恢复程序把 Run 拉回可恢复状态，按游标续跑。
-
-</details>
-
-<details><summary>2. 怎么保证副作用只执行一次？</summary>
-
-做不到严格 exactly-once，用至少一次 + 幂等键（run_id:step_idx）让下游去重，效果上只执行一次。
+Nginx → 鉴权限流 → 会话裁剪和摘要 → 查询改写 → BM25 + 向量并行检索 → RRF + 重排 → Context Builder → 模型网关 → SSE 流式返回带引用 → finally 落库和用量。
 
 </details>
 
-<details><summary>3. 讲 Runtime 的顺序？</summary>
+<details><summary>2. 回答技术题的结构？</summary>
 
-一句话定位 → 分层 → 数据模型 → 主循环 → 审批 / 恢复 / 幂等三个难点 → 实测数据。
+一句话结论 → 2～3 个关键做法 → 取舍 → 一个数据或一个真实踩过的坑。
+
+</details>
+
+<details><summary>3. 项目 1 分钟介绍必须包含什么？</summary>
+
+做了什么、架构分层、一个亮点（如评测驱动优化）、一个数据（命中率、TTFT），而且数据能在 README 里找到出处。
 
 </details>
 
 ## 动手任务
 
-20 分钟：① 按 3 分钟讲稿骨架，用你自己 YokeAgent 的真实表名、真实数字写一版讲稿，放进 `yoke-agent/docs/interview/runtime-pitch.md`；② 对着手机计时讲一遍，超过 3 分 30 秒就删内容；③ 改今天的代码：把 run_tool 里的幂等判断删掉，再运行，确认"真实退款次数"变成 2，然后恢复，在讲稿里用这个实验当 Q8 的证据。
+① 运行今天的代码，把 span 的耗时改成你在自己项目里实测的值（没有就先估），重新算出"首 token 前大头"；② 在 `yoke-agent/docs/interview.md` 写下 7 道题的答案，每道不超过 150 字，结构按"结论 → 做法 → 取舍 → 数据 / 坑"；③ 用手机录一遍题 1 和题 2，控制在 1 分钟和 2 分钟以内。交付：interview.md + 两段录音的时长截图。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是 AI Agent 平台研发岗的技术负责人，面试的第一个问题是"讲讲你做的 Agent Runtime"。我讲完后，请从这些方向挑 5 个深挖，每个追问到我答不上来为止：状态机和并发推进、崩溃恢复、副作用幂等、人工审批、预算与配额、可观测与排查、为什么自研外层 + LangGraph 内层、最难的问题（STAR）。规则：一次只问一个；不要替我总结，也不要给标准答案，只在我讲得含糊时要求我"给一个具体的表结构 / 数字 / 失败案例"；最后指出讲稿里哪一段最没说服力。
+我准备投 AI 应用研发岗，做了一个 React + FastAPI + pgvector 的企业YokeAgent（流式输出、RAG 混合检索和重排、模型网关、多轮对话管理、提示注入防御、评测集）。请你扮演一面技术面试官，先让我做 1 分钟项目介绍，然后从我的介绍里挑一个点开始连环追问，每条追问链问到我答不上来为止，再换下一个点。一次只问一个问题，不要替我回答。结束后列出我答得最弱的 3 个点和对应的补强建议。
 ```
 
 ## 完成标准（今天算学会的证据）

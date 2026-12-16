@@ -1,20 +1,21 @@
-# Day 165 · Agent 间通信与共享状态
+# Day 165 · 工具调用节点与子图
 
-> 第 24 周 · Multi-Agent 模式 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-27（周四） ｜ 类型：课程日
+> 第 24 周 · LangGraph 可控工作流 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-06-03（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清多 Agent 之间的三种通信方式，会用 reducer 和命名空间设计共享状态，知道并行写冲突在 LangGraph 里和跨进程时分别怎么处理
+**今天学完你要能做到**：能用 ToolNode + tools_condition 搭出"模型 → 工具 → 模型"的工具调用循环，看懂 AIMessage.tool_calls 和 ToolMessage 的结构，正确配置工具错误处理
 
-**为什么值得学**：M24 的验收标准写着"子 Agent 之间通过共享状态传递结果"；共享状态设计不好，要么互相覆盖，要么上下文爆炸，这是多 Agent 面试的高频追问
+**为什么值得学**：工具调用节点就是 LangGraph 版的 Agent Loop 核心；面试会问"工具报错时图会怎样""怎么在工具节点里加权限检查"，M24 也要用它重写 Runtime
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 多 Agent 之间有哪些通信方式？
-2. 共享状态怎么设计才不打架？
+1. LangGraph 的工具调用循环怎么搭？
+2. ToolNode 默认怎么处理工具异常？
+3. 什么时候不用 ToolNode，自己写工具节点？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,55 +23,60 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 黑板 Blackboard | 所有 Agent 共用的一块状态，谁都可以读，按规则写 |
-| 消息传递 | Agent 之间互相发消息（邮箱 / 队列），不共享状态 |
-| Channel 通道 | LangGraph 里 State 的每个 key 就是一个通道，节点通过它读写数据 |
-| InvalidUpdateError | 同一步里多个节点写了同一个没有 reducer 的 key，LangGraph 抛的错 |
-| 命名空间 | 每个 Agent 只写属于自己的那格，比如 `artifacts["coder"]` |
-| 乐观锁 | 写之前比对版本号，版本变了说明别人改过，拒绝写入，让你重新读再合并 |
+| AIMessage.tool_calls | 模型想调用的工具列表，每项有 name、args、id |
+| ToolMessage | 工具执行结果，用 tool_call_id 对应到某次调用，status 是 success 或 error |
+| ToolNode | LangGraph 预置节点：读最后一条 AIMessage 的 tool_calls，执行对应工具，返回 ToolMessage |
+| tools_condition | 预置路由函数：最后一条消息有 tool_calls 就去 tools 节点，否则结束 |
+| @tool | langchain-core 的装饰器，从类型注解和 docstring 生成工具 Schema |
+| handle_tool_errors | ToolNode 的参数，决定哪些异常被转成错误消息回给模型 |
 
-**结论**：多 Agent 通信有三种：**共享状态（黑板）**、**消息传递**、**调用返回**（子 Agent 当工具）。同一个 LangGraph 图里最常用共享状态，规则只有一条：**可能被并行写的 key 必须有 reducer，各自的产物写进自己的命名空间**。跨进程共享（Redis / PostgreSQL）没有 reducer 帮你，要用版本号做乐观锁。
+**结论**：工具调用循环在图里只有两个节点、三条边：`model` 产出带 tool_calls 的 AIMessage → `tools_condition` 判断要不要调工具 → `ToolNode` 执行并返回 ToolMessage → 回到 `model`。这就是第 17 周手写的 Agent Loop，只是循环和消息拼接交给了框架。以 **langgraph==1.3.2 + langchain-core==1.9.4** 为准。
 
-**1. 三种通信方式**
-
-| 方式 | 怎么做 | 优点 | 缺点 |
-| --- | --- | --- | --- |
-| 共享状态（黑板） | 大家读写同一个 State | 简单，汇合节点一次读全 | 容易互相覆盖、上下文膨胀 |
-| 消息传递 | A 往 B 的邮箱发消息 | 解耦，可以跨进程、跨服务 | 要处理顺序、丢失、重复 |
-| 调用返回 | 主 Agent 调子 Agent，拿返回值 | 边界最清楚，子 Agent 上下文完全隔离 | 只能一问一答 |
-
-跨服务、跨团队的 Agent 通信会用到 A2A 这类协议（第 25 周），本质上是标准化的消息传递。
-
-**2. LangGraph 里的并行写冲突（今天代码第 1 部分）**：researcher 和 coder 在同一步并行执行，都写 `notes` 这个普通字段。LangGraph 不会悄悄选一个，而是直接抛错：
+**1. 图的结构**
 
 ```
-InvalidUpdateError - At key 'notes': Can receive only one value per step.
-Use an Annotated key to handle multiple values.
+g = StateGraph(MessagesState)              # 内置状态：messages 字段带 add_messages reducer
+g.add_node("model", fake_model)
+g.add_node("tools", ToolNode(TOOLS, handle_tool_errors=on_tool_error))
+g.add_edge(START, "model")
+g.add_conditional_edges("model", tools_condition)   # 有 tool_calls → "tools"，否则 → END
+g.add_edge("tools", "model")               # 工具结果回到模型
 ```
 
-这是好事：如果它悄悄用后写的覆盖先写的，你会得到一个"有时候丢数据"的随机 bug。前端类比：React 里两个 setState 同时基于旧值计算，后一个覆盖前一个，所以要用函数式更新 `setX(prev => ...)`，reducer 起的就是这个作用。
+今天的 `fake_model` 是确定的假模型：按已有 ToolMessage 的数量走剧本，但返回的 AIMessage 结构和真实模型一模一样。接真实模型时换成 `llm.bind_tools(TOOLS).invoke(s["messages"])`，其余代码不变。
 
-**3. 正确的 State 设计（今天代码第 2 部分）**
+**2. 消息结构**
 
-- `channel: Annotated[list[str], operator.add]`：公共频道，大家都能追加消息。
-- `artifacts: Annotated[dict[str, str], merge]`：产物按 Agent 名分格，各写各的。
-- `report: str`：只有 analyst 一个节点写，不需要 reducer。
-- 汇合：`g.add_edge(["researcher", "coder"], "analyst")`，两个都完成才执行 analyst，它一次读到整块黑板。
+| 消息 | 关键字段 | 对应 OpenAI 格式 |
+| --- | --- | --- |
+| AIMessage | content、tool_calls=[{name, args, id, type}] | assistant 消息的 tool_calls（arguments 是 JSON 字符串，这里 args 已解析成 dict） |
+| ToolMessage | content、tool_call_id、status | role=tool 的消息 |
 
-**4. 共享什么，不共享什么**：共享**结论和产物**（摘要、文件路径、结构化数据），不共享**过程**（每个子 Agent 的完整对话、工具原始输出）。子 Agent 的过程放在它自己的子图状态里（第 21 周子图可以有独立的 State），只把输出映射回父图。否则汇合节点的上下文会和单 Agent 一样大，多 Agent 的意义就没了。
+每个 tool_call 的 id 必须有对应的 ToolMessage，否则下一次调用真实模型会报错（第 18 周讲过）。ToolNode 会保证这一点，包括工具报错时也会返回一条 status=error 的 ToolMessage。
 
-**5. 跨进程的黑板（今天代码第 3 部分）**：多个 Worker 进程共享 Redis 或数据库里的一份状态时，典型 bug 是"A 和 B 都读到版本 1，各改各的，后写的覆盖先写的"。用版本号做乐观锁：
+**3. 并行工具调用**
 
-```
-UPDATE run_state SET value = :new, version = version + 1
-WHERE run_id = :id AND version = :read_version;     -- 影响行数为 0 说明被别人改过
-```
+一条 AIMessage 里有多个 tool_calls 时（第 18 周的并行工具调用），ToolNode 并发执行它们（同步工具在线程池里跑），返回结果的顺序和调用顺序一致。今天的第 1 轮同时查 A100 和 A999，输出里 c1、c2 按顺序返回。
 
-冲突后重新读取、合并、再写。另一种思路是**只追加事件**（每个 Agent 只往事件表里 INSERT），状态由事件推导出来，天然没有覆盖问题，第 27 周的事件溯源就是这个。
+**4. 错误处理：最容易踩的坑**
 
-**在 YokeAgent 里**：一次多 Agent Run 的共享状态 = 公共频道（追加）+ 按 Agent 分格的产物 + 只由 Supervisor 写的控制字段；状态通过 Checkpoint 落到 PostgreSQL；跨 Worker 的写入用版本号乐观锁。
+| handle_tool_errors | 行为 |
+| --- | --- |
+| 默认值 | **只兜住参数不合法**（模型传错参数），转成错误消息；工具**执行时**抛出的业务异常会**重新抛出**，整张图中断 |
+| True | 所有异常都转成错误消息 |
+| 字符串 | 所有异常都返回这段固定文本 |
+| 函数 `def f(e: ValueError) -> str` | 按参数的类型注解只处理这类异常，返回值作为错误消息 |
+| False | 不处理，全部抛出 |
 
-**面试这样答：**多 Agent 通信有共享状态、消息传递、调用返回三种。同一个 LangGraph 图里我用共享状态，可能被并行写的 key 都配 reducer，比如公共频道用列表追加、产物用按 Agent 名分格的字典合并，单一写入者的字段才用普通类型；LangGraph 遇到并行写同一个无 reducer 的 key 会直接抛 InvalidUpdateError。共享的只是结论和产物，子 Agent 的过程留在自己的子图里。跨进程共享时用版本号做乐观锁，或者改成只追加的事件表。
+今天的代码最初没配这个参数，A999 不存在时 `ValueError` 直接让整张图崩了；配上 `on_tool_error` 后变成 `status=error` 的 ToolMessage，模型看到后只给 A100 退款，并告诉用户核对单号。这和第 18 周"错误回传给模型，而不是让 Agent 崩溃"是同一个原则。建议：预期内的业务异常定义成专门的类型交给 handler；真正的 bug 让它抛出去，被监控发现。
+
+**5. 什么时候自己写工具节点**
+
+- ToolNode 适合"拿到就执行"的工具。YokeAgent 需要在执行前做**权限分级和人工确认**（第 18 周）、调 MCP 工具（第 130 天）、记审计日志、裁剪超长结果，这时自己写一个节点更清楚：读最后一条 AIMessage 的 tool_calls，逐个检查权限、执行、包成 ToolMessage 返回。
+- MCP 工具也可以先转换成 LangChain 工具再交给 ToolNode，社区有 langchain-mcp-adapters 这类包；但自己写节点能把 Host 侧的权限控制放在一处。
+- 以 1.3.2 为准，`langgraph.prebuilt.create_react_agent` 已标记弃用（源码提示迁移到 `langchain.agents.create_agent`）。理解今天这两个节点的结构，比记住某个封装函数更重要。
+
+**面试这样答：**LangGraph 里的工具循环是两个节点：模型节点返回带 tool_calls 的 AIMessage，tools_condition 判断有调用就去 ToolNode，ToolNode 按调用执行工具、返回带 tool_call_id 的 ToolMessage，再回到模型，直到模型不再调工具。多个 tool_calls 会并发执行，结果按调用顺序返回。要注意 ToolNode 默认只把参数错误转成消息，业务异常会抛出让图中断，所以我会给预期内的异常配 handle_tool_errors，转成 status=error 的消息让模型自己处理。需要权限确认、审计、MCP 路由时，我自己写工具节点，把这些检查集中在一处。
 
 ## 代码：一行一行敲
 
@@ -80,7 +86,7 @@ WHERE run_id = :id AND version = :read_version;     -- 影响行数为 0 说明�
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day165_shared_state.py` | **你的练习文件**，从空行开始自己敲 |
+| `day138_toolnode.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -91,147 +97,122 @@ node study-days/day.js 165 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with langgraph==1.3.2 python day165_shared_state.py
+uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langchain-core==1.9.4 python day138_toolnode.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 9 | `def build()` |
-| 22 | `# 1.` |
-| 23 | `class Bad` |
-| 34 | `# 2.` |
-| 35 | `def merge()` |
-| 39 | `class Good` |
-| 45 | `def analyst()` |
-| 62 | `# 3.` |
-| 66 | `def write()` |
+| 11 | `def get_order()` |
+| 19 | `def refund()` |
+| 27 | `def on_tool_error()` |
+| 31 | `def fake_model()` |
 
-### 分段参考（共 12 段，建议每段敲完保存一次）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～5 行
 
 ```python
-# Agent 间通信：共享状态（黑板）怎么写才不打架——LangGraph 并行写同一个 key 会直接报错，要用 reducer / 命名空间
-import operator
-from typing import Annotated, TypedDict
+# 工具调用节点：假模型节点产出 tool_calls -> ToolNode 执行 -> 结果回到模型（langgraph==1.3.2 + langchain-core==1.9.4）
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import tool
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
 ```
 
-#### 第 2 段 · 原文件第 5～6 行
+#### 第 2 段 · 原文件第 7 行
 
 ```python
-from langgraph.errors import InvalidUpdateError
-from langgraph.graph import END, START, StateGraph
+ORDERS = {"A100": "已发货", "A200": "待付款"}
 ```
 
-#### 第 3 段 · 原文件第 9～19 行
+#### 第 3 段 · 原文件第 10～15 行
 
 ```python
-def build(state_cls: type, researcher, coder, analyst=None):
-    g = StateGraph(state_cls)
-    g.add_node("researcher", researcher)
-    g.add_node("coder", coder)
-    g.add_edge(START, "researcher")
-    g.add_edge(START, "coder")            # 两个子 Agent 同一步并行
-    if analyst:
-        g.add_node("analyst", analyst)
-        g.add_edge(["researcher", "coder"], "analyst")   # 两个都完成才执行（汇合）
-        g.add_edge("analyst", END)
-    return g.compile()
+@tool
+def get_order(order_id: str) -> str:
+    """查询订单状态"""
+    if order_id not in ORDERS:
+        raise ValueError(f"订单 {order_id} 不存在")
+    return f"{order_id} {ORDERS[order_id]}"
 ```
 
-#### 第 4 段 · 原文件第 22～24 行
+#### 第 4 段 · 原文件第 18～21 行
 
 ```python
-# 1. 错误写法：共享一个普通字段，两个 Agent 同一步都写 → 后写的覆盖谁？LangGraph 直接拒绝
-class Bad(TypedDict):
-    notes: str
+@tool
+def refund(order_id: str, amount: int) -> str:
+    """发起退款，amount 单位是分"""
+    return f"{order_id} 退款 {amount / 100:.2f} 元已受理"
 ```
 
-#### 第 5 段 · 原文件第 27～31 行
+#### 第 5 段 · 原文件第 24 行
 
 ```python
-bad = build(Bad, lambda s: {"notes": "竞品支持断点续跑"}, lambda s: {"notes": "原型已跑通"})
-try:
-    bad.invoke({"notes": ""})
-except InvalidUpdateError as e:
-    print("错误写法:", type(e).__name__, "-", str(e).splitlines()[0])
+TOOLS = [get_order, refund]
 ```
 
-#### 第 6 段 · 原文件第 34～36 行
+#### 第 6 段 · 原文件第 27～28 行
 
 ```python
-# 2. 正确写法：公共频道用 reducer 追加；各自产物写进自己的命名空间
-def merge(a: dict, b: dict) -> dict:
-    return {**a, **b}
+def on_tool_error(e: ValueError) -> str:  # 默认只兜住"参数不合法"；业务异常要自己声明，否则整张图崩掉
+    return f"工具报错：{e}。请换个参数或告诉用户。"
 ```
 
-#### 第 7 段 · 原文件第 39～42 行
+#### 第 7 段 · 原文件第 31～41 行
 
 ```python
-class Good(TypedDict):
-    channel: Annotated[list[str], operator.add]    # 公共频道：大家都能追加的消息
-    artifacts: Annotated[dict[str, str], merge]    # 产物：key = Agent 名，只写自己那格
-    report: str                                    # 只有 analyst 写，不需要 reducer
+def fake_model(s: MessagesState) -> dict:
+    """假模型：看最后几条 ToolMessage 决定下一步，结构和真实模型返回的 AIMessage 一样"""
+    results = [m for m in s["messages"] if isinstance(m, ToolMessage)]
+    if not results:  # 第 1 轮：一次返回两个工具调用（并行工具调用）
+        calls = [{"name": "get_order", "args": {"order_id": "A100"}, "id": "c1"},
+                 {"name": "get_order", "args": {"order_id": "A999"}, "id": "c2"}]
+        return {"messages": [AIMessage(content="", tool_calls=calls)]}
+    if len(results) == 2:  # 第 2 轮：看到 A999 报错，只给 A100 退款
+        return {"messages": [AIMessage(content="", tool_calls=[
+            {"name": "refund", "args": {"order_id": "A100", "amount": 2990}, "id": "c3"}])]}
+    return {"messages": [AIMessage(content="A100 已退款 29.90 元；A999 查无此单，请核对单号。")]}
 ```
 
-#### 第 8 段 · 原文件第 45～47 行
+#### 第 8 段 · 原文件第 44～50 行
 
 ```python
-def analyst(s: Good) -> dict:
-    # 汇合节点读"黑板"上的全部内容，而不是去问每个 Agent
-    return {"report": f"综合 {len(s['channel'])} 条消息、{len(s['artifacts'])} 份产物 -> 建议上线"}
+g = StateGraph(MessagesState)
+g.add_node("model", fake_model)
+g.add_node("tools", ToolNode(TOOLS, handle_tool_errors=on_tool_error))  # 执行 tool_calls，结果包成 ToolMessage
+g.add_edge(START, "model")
+g.add_conditional_edges("model", tools_condition)  # 有 tool_calls 去 tools，否则结束
+g.add_edge("tools", "model")  # 工具结果回到模型：这就是 Agent Loop
+app = g.compile()
 ```
 
-#### 第 9 段 · 原文件第 50～59 行
+#### 第 9 段 · 原文件第 52～61 行
 
 ```python
-good = build(
-    Good,
-    lambda s: {"channel": ["researcher: 竞品支持断点续跑"], "artifacts": {"researcher": "调研.md"}},
-    lambda s: {"channel": ["coder: 原型已跑通"], "artifacts": {"coder": "checkpoint.py"}},
-    analyst,
-)
-out = good.invoke({"channel": [], "artifacts": {}, "report": ""})
-print("频道:", sorted(out["channel"]))
-print("产物:", dict(sorted(out["artifacts"].items())))
-print("报告:", out["report"])
-```
-
-#### 第 10 段 · 原文件第 62～63 行
-
-```python
-# 3. 跨进程的黑板（Redis / PostgreSQL）没有 reducer，用版本号做乐观锁，防止"读旧值再覆盖"
-board = {"value": "v1", "version": 1}
-```
-
-#### 第 11 段 · 原文件第 66～70 行
-
-```python
-def write(new: str, read_version: int) -> str:
-    if board["version"] != read_version:
-        return f"冲突：你读到的是版本 {read_version}，当前是 {board['version']}，请重新读取后合并"
-    board.update(value=new, version=read_version + 1)
-    return f"写入成功，版本 -> {board['version']}"
-```
-
-#### 第 12 段 · 原文件第 73～74 行
-
-```python
-print("A 写:", write("A 的结论", read_version=1))
-print("B 写:", write("B 的结论", read_version=1))   # B 也是基于版本 1 改的
+print("工具 Schema:", get_order.name, get_order.args)
+for chunk in app.stream({"messages": [HumanMessage(content="A100 和 A999 帮我退款")]}, stream_mode="updates"):
+    for node, update in chunk.items():
+        for m in update["messages"]:
+            if isinstance(m, AIMessage) and m.tool_calls:
+                print(f"[{node}] 调用", [(c["name"], c["args"]) for c in m.tool_calls])
+            elif isinstance(m, ToolMessage):
+                print(f"[{node}] {m.tool_call_id} status={m.status} -> {m.content}")
+            else:
+                print(f"[{node}] 回答: {m.content}")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-错误写法: InvalidUpdateError - At key 'notes': Can receive only one value per step. Use an Annotated key to handle multiple values.
-频道: ['coder: 原型已跑通', 'researcher: 竞品支持断点续跑']
-产物: {'coder': 'checkpoint.py', 'researcher': '调研.md'}
-报告: 综合 2 条消息、2 份产物 -> 建议上线
-A 写: 写入成功，版本 -> 2
-B 写: 冲突：你读到的是版本 1，当前是 2，请重新读取后合并
+工具 Schema: get_order {'order_id': {'title': 'Order Id', 'type': 'string'}}
+[model] 调用 [('get_order', {'order_id': 'A100'}), ('get_order', {'order_id': 'A999'})]
+[tools] c1 status=success -> A100 已发货
+[tools] c2 status=error -> 工具报错：订单 A999 不存在。请换个参数或告诉用户。
+[model] 调用 [('refund', {'order_id': 'A100', 'amount': 2990})]
+[tools] c3 status=success -> A100 退款 29.90 元已受理
+[model] 回答: A100 已退款 29.90 元；A999 查无此单，请核对单号。
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -239,95 +220,109 @@ B 写: 冲突：你读到的是版本 1，当前是 2，请重新读取后合并
 ### 1. 看代码，猜输出
 
 ```python
-# 今天代码第 1 部分：researcher 和 coder 并行写同一个普通字段 notes
-bad.invoke({"notes": ""})
+# 今天的代码：一条 AIMessage 里有 c1 查 A100、c2 查 A999
+# 配了 on_tool_error(e: ValueError)，c2 的输出是？
 ```
 
-- A. 返回后写的那个值
-- B. 返回先写的那个值
-- C. 抛 InvalidUpdateError
+- A. 整张图抛 ValueError 中断
+- B. c2 status=error -&gt; 工具报错：订单 A999 不存在。请换个参数或告诉用户。
+- C. c2 被跳过，没有 ToolMessage
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。实际输出：InvalidUpdateError - At key 'notes': Can receive only one value per step.
+**正确答案：B**。handler 按 ValueError 类型捕获，把返回值作为 status=error 的 ToolMessage 回给模型。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# 今天代码第 2 部分
-print("频道:", sorted(out["channel"]))
-```
+ToolNode(TOOLS) 不配 handle_tool_errors，工具执行时抛出 ValueError，会怎样？
 
-- A. 频道: ['researcher: 竞品支持断点续跑']
-- B. 频道: ['coder: 原型已跑通', 'researcher: 竞品支持断点续跑']
-- C. 频道: []
+- A. 自动转成错误 ToolMessage
+- B. 异常重新抛出，整张图中断
+- C. 静默忽略
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。channel 用 operator.add 合并两个分支的追加，排序后 c 在 r 前面。
+**正确答案：B**。以 1.3.2 为准，默认只处理参数不合法的调用错误，执行时的业务异常会抛出。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-# 第 3 部分：A、B 都基于版本 1 写
-print("B 写:", write("B 的结论", read_version=1))
-```
+tools_condition 在最后一条 AIMessage 没有 tool_calls 时返回？
 
-- A. B 写: 写入成功，版本 -&gt; 3
-- B. B 写: 冲突：你读到的是版本 1，当前是 2，请重新读取后合并
-- C. B 写: 写入成功，版本 -&gt; 2
+- A. "tools"
+- B. END（结束）
+- C. "model"
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。A 已经把版本改成 2，B 拿着旧版本 1 写入被拒绝，这就是乐观锁。
+**正确答案：B**。没有工具要调用就说明模型给出了最终回答，图结束。
 
 </details>
 
 ### 4. 先作答
 
-Good 里的 report 字段为什么不需要 reducer？
+模型一次返回 3 个 tool_calls，ToolNode 返回的 ToolMessage 顺序是？
 
-- A. 因为它是字符串
-- B. 只有 analyst 一个节点写它，不会在同一步被多个节点写
-- C. LangGraph 会自动处理
+- A. 按完成先后
+- B. 和 tool_calls 的顺序一致
+- C. 随机
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。是否需要 reducer 取决于会不会被并行写，和类型无关。
+**正确答案：B**。ToolNode 并发执行但按调用顺序收集结果，每条用 tool_call_id 对应。
+
+</details>
+
+### 5. 先作答
+
+YokeAgent 需要在执行危险工具前暂停等用户确认，最合适的做法是？
+
+- A. 直接用 ToolNode
+- B. 自己写工具节点，执行前按权限分级检查，危险工具先转去确认流程
+- C. 在工具函数里 input() 等用户输入
+
+<details><summary>答案与解析</summary>
+
+**正确答案：B**。权限检查属于 Host 侧逻辑，集中写在自定义工具节点里；下周会用 interrupt 实现真正的暂停。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 多 Agent 之间有哪些通信方式？</summary>
+<details><summary>1. LangGraph 的工具调用循环怎么搭？</summary>
 
-共享状态（黑板）、消息传递（邮箱 / 队列 / A2A）、调用返回（子 Agent 当工具）；同图内常用共享状态，跨服务用消息传递。
+model 节点返回带 tool_calls 的 AIMessage → tools_condition 判断 → ToolNode 执行并返回 ToolMessage → 回到 model，直到没有 tool_calls。
 
 </details>
 
-<details><summary>2. 共享状态怎么设计才不打架？</summary>
+<details><summary>2. ToolNode 默认怎么处理工具异常？</summary>
 
-可能并行写的 key 配 reducer（列表追加、按 Agent 名分格的字典合并），单一写入者才用普通字段；只共享结论和产物，过程留在子图；跨进程用版本号乐观锁或只追加事件。
+只把参数不合法转成错误消息，执行时的业务异常会抛出让图中断；预期内的异常要用 handle_tool_errors 转成 status=error 的 ToolMessage。
+
+</details>
+
+<details><summary>3. 什么时候不用 ToolNode，自己写工具节点？</summary>
+
+需要权限分级和人工确认、审计、MCP 路由、结果裁剪时，自己读 tool_calls 逐个检查执行，逻辑集中在一处。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 给 Good 加一个 `errors: Annotated[list[str], operator.add]`，让 coder 往里写一条错误，analyst 看到错误时报告改为"建议暂缓上线"；② 把 `artifacts` 的 merge 改成"同一个 key 被写两次就抛异常"，构造一个两个分支都写 `artifacts["shared"]` 的例子验证它能发现越界写；③ 第 3 部分加一个 `retry_write`：冲突时重新读取最新值，把两边结论拼起来再写。交付：代码 + 运行输出。
+把今天的 `ToolNode` 换成**自己写的工具节点** `guarded_tools`：读最后一条 AIMessage 的 tool_calls，`refund` 视为危险工具，金额超过 10000 分时不执行，返回一条 status=error 的 ToolMessage："金额过大，需要人工确认"；其他工具正常执行，异常转成错误消息。然后改假模型剧本，让它申请一笔 20000 分的退款，验证被拦截。交付：代码 + 输出 + 一句话说明自定义节点比 ToolNode 多做了什么。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了多 Agent 的通信和共享状态：LangGraph 的 reducer、InvalidUpdateError、命名空间、跨进程乐观锁。代码如下（粘贴）。请你扮演 Agent 平台研发面试官，先问我三种通信方式怎么选，再追问：共享状态会不会让上下文爆炸、两个 Worker 进程同时改一份状态怎么办、为什么 LangGraph 选择报错而不是覆盖。一次一个问题，不要直接给答案。
+我用 LangGraph 的 ToolNode 和 tools_condition 搭了工具调用循环，了解 AIMessage.tool_calls、ToolMessage、并行调用和 handle_tool_errors。请你扮演面试官，围绕"工具节点"连续追问：tool_call_id 对不上会怎样、默认错误处理有什么坑、并行工具里一个超时怎么办、权限确认放在哪、MCP 工具怎么接进来。每次只问一个问题，我答完你再点评，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 165 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

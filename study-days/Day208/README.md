@@ -1,21 +1,21 @@
-# Day 208 · 执行回放
+# Day 208 · Semaphore 并发上限与 httpx 异步请求
 
-> 第 30 周 · 可观测性 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-09（周五） ｜ 类型：课程日
+> 第 30 周 · 并发与 asyncio ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-16（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能讲清执行回放的原理：录制每次模型和工具的输入输出，回放时不调真实服务直接喂回去；能用输入哈希发现"从第几步开始走偏"，并从第 N 步分叉调试
+**今天学完你要能做到**：用 Semaphore 给并发加上限，用 httpx.AsyncClient 发异步请求并正确处理超时和错误状态码，用 MockTransport 写不依赖网络的测试
 
-**为什么值得学**：用户说"昨天那个任务结果不对"，Agent 的输出每次都不一样，不能原样重现就没法修；执行回放是 Agent 平台区别于普通后端的能力，面试讲"怎么复现和调试 Agent 的线上问题"时它是最有分量的答案
+**为什么值得学**：大模型 API 都有并发和速率限制，不加上限一次 gather 几百个请求就会收到一片 429；httpx 是 OpenAI / Anthropic Python SDK 的底层 HTTP 库，YokeAgent 的模型网关直接用它
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 执行回放的原理？
-2. 走偏检测有什么用？
-3. 回放的铁律？
+1. Semaphore 解决什么问题？和限流有什么区别？
+2. httpx.AsyncClient 的三个使用要点？
+3. 怎么测发 HTTP 请求的异步代码？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,61 +23,65 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 事件日志 Event Log | 把 Run 里每次模型调用、工具调用的输入和输出按顺序存下来，是回放的原材料 |
-| 回放 Replay | 重新跑一遍 Agent 代码，但遇到模型或工具调用时不真的调用，直接返回录制的结果 |
-| 走偏检测 Divergence | 回放时现在的输入和录制时的输入对不上，说明代码或提示词改了，执行路径从这一步开始不一样了 |
-| 分叉 Fork | 前 N 步用录制结果，第 N+1 步开始换成新逻辑真实执行，只调试出问题的那一步 |
-| 时间旅行 Time Travel | LangGraph 的说法：从某个历史 checkpoint 取出状态，修改后从那里继续跑 |
+| Semaphore 信号量 | 一个计数器形式的"许可证池"，`Semaphore(3)` 表示最多 3 个协程同时进入 |
+| Lock | 只有 1 个许可证的特殊情况，同一时刻只允许一个协程进入 |
+| httpx | 同时支持同步和异步的 HTTP 客户端，API 和 requests 很像，对照 axios |
+| AsyncClient | httpx 的异步客户端，内部有连接池，应该复用一个实例 |
+| 连接池 / keep-alive | 复用 TCP 连接，省掉每次握手的时间 |
+| 429 Too Many Requests | 上游的限流响应，意思是"你太快了" |
+| MockTransport | httpx 提供的假传输层，请求不出网，由你写的函数直接返回响应，对照 msw |
 
-**结论**：Agent 的不确定性来自模型和外部工具，代码本身是确定的。所以只要**把所有不确定的调用录下来**，回放时按顺序喂回去，整个 Run 就能原样重现，而且不花一分钱 token、不碰外部系统。录制时给每次调用的输入算一个哈希，回放时一比对就知道从哪一步开始走偏。
+**结论**：**gather 负责"一起跑"，Semaphore 负责"最多几个一起跑"**。`async with sem:` 拿到许可证才往下执行，执行完自动归还，排队的协程按先来后到拿。HTTP 请求统一用一个 `httpx.AsyncClient`，设好超时，用 `raise_for_status()` 把 4xx / 5xx 变成异常。
 
-**1. 前端类比**：Redux DevTools 的时间旅行就是这个原理，reducer 是纯函数，只要录下 action 序列就能回到任意时刻。rrweb 录制用户操作做会话回放也是"录事件、按顺序重放"。Agent 里的"action"就是模型和工具的返回值。
+**1. Semaphore 怎么用**
 
-**2. 今天代码的四个场景**
+```
+sem = asyncio.Semaphore(3)
 
-| 场景 | 做法 | 结果 |
+async def fetch(path: str) -> str:
+    async with sem:              # 拿许可证；满了就在这里排队等
+        return await client.get(path)
+                                 # 离开 with 自动归还，异常时也会归还
+results = await asyncio.gather(*(fetch(p) for p in paths))
+```
+
+- 示例里 9 个请求、上限 3，记录到的最大并发是 3；9 个 0.1 秒的任务在上限 3 时总耗时约 0.3 秒（实测 `round(耗时, 1)` 为 0.3）。
+- 前端类比：`p-limit(3)`。区别是 Python 标准库就带。
+- **Semaphore 限的是"同时进行的数量"，不是"每秒多少个"**。上游按 RPM / TPM（每分钟请求数、token 数）限流时，要用令牌桶（第 28 周）。
+- 任务量特别大（几万个）时，gather 会一次性创建几万个协程对象，更好的做法是 `asyncio.Queue` + 固定数量的 worker，M30 和第 34 周的 Worker 都是这个思路。
+
+**2. httpx.AsyncClient 的正确姿势**
+
+| 要点 | 写法 | 为什么 |
 | --- | --- | --- |
-| 线上运行 | live_after=0，全部真实调用并录制 | 5 个事件，结论"数据源被拦截" |
-| 原样回放 | 全部用录制结果 | 结论完全一样，没有调用任何模型和工具 |
-| 改提示词后回放 | 系统提示变了，第 1 步输入哈希对不上 | 报"第 1 步走偏"，告诉你从哪开始不一样 |
-| 从第 4 步分叉 | 前 3 步用录制，第 4 步起换成修好的 fetch | 得到新结论，只重新执行了 2 步 |
+| 复用一个客户端 | `async with httpx.AsyncClient(base_url=...) as client:` | 每次新建会丢掉连接池，重新握手；FastAPI 里在 lifespan 创建一个全局用 |
+| 设超时 | `timeout=httpx.Timeout(30, connect=5)` | 默认 5 秒；流式输出的大模型请求要把 read 调大 |
+| 连接池上限 | `limits=httpx.Limits(max_connections=100, max_keepalive_connections=20)` | 这就是默认值；Semaphore 再小也不会超过它 |
+| 错误状态码 | `r.raise_for_status()` | 默认 500 也不会抛异常（实测 `r.is_success` 为 False），和 fetch 一样要自己判断 |
+| 连接失败重试 | `httpx.AsyncHTTPTransport(retries=2)` | 只重试连接错误；429 / 5xx 重试要自己写（第 19 周） |
 
-**3. 录什么**
+异常层级：`httpx.TimeoutException`（连接、读、写、等连接池超时都算）和 `httpx.HTTPStatusError`（raise_for_status 抛的）是最常用的两个，前者可以重试，后者要看状态码：429 和 5xx 可以重试，400、401 重试没有意义。
 
-- 每次模型调用：完整的 messages、tools、模型名和参数、返回内容（包括 tool_calls）、usage。
-- 每次工具调用：工具名、参数、返回值或错误。
-- 其他不确定来源：当前时间、随机数、uuid。Agent 代码里取时间要通过一个可注入的 clock（第 17 周的做法），回放时也从录制里取。
-- 代码版本：git commit、提示词版本、Agent 配置版本，回放时先对版本。
+**3. MockTransport：测试不出网**
 
-YokeAgent 里第 17 周的 Step 表已经逐步落库了大部分内容，补上"输入哈希"和"完整的模型请求"就能支持回放。完整请求很大，可以存对象存储，表里只放地址和哈希。
+- 示例里 `fake_upstream` 是一个 async 函数，接收 `httpx.Request`，返回 `httpx.Response`；可以按路径返回 500、模拟延迟，还能统计并发数。
+- 代码不用改：生产传真实 transport，测试传 MockTransport。这也是依赖注入（第 200 天）。
+- MockTransport 不会触发 httpx 自己的网络超时，所以示例用 `asyncio.timeout(0.2)` 演示"慢请求被掐掉"，取消后 `running` 回到 0，说明上游处理函数的 finally 执行了。
 
-**4. 回放的铁律：写操作绝不重新执行**：回放和分叉时，send_email、创建工单、付款这些有副作用的工具一律用录制结果，或者替换成假实现。分叉到写操作那一步时，默认切换到 dry-run 模式，只打印"将要执行什么"。否则调试一次就给客户多发一封邮件。
+**4. 对照 Node**
 
-**5. 走偏检测怎么用**
+|  | Node / 前端 | Python |
+| --- | --- | --- |
+| HTTP 客户端 | fetch / axios / undici | httpx（异步）/ requests（只有同步） |
+| 并发上限 | p-limit | asyncio.Semaphore |
+| 超时 | AbortSignal.timeout | httpx.Timeout / asyncio.timeout |
+| 测试替身 | msw / nock | httpx.MockTransport / respx |
 
-- **回归测试**：把线上有代表性的 Run 录下来当测试用例，改了提示词或代码后回放，看哪些用例在第几步走偏。走偏不一定是错，但需要人看一眼。这和前端的快照测试很像。
-- **定位问题**：用户反馈结果不对，原样回放确认能重现，再逐步看每一步的输入输出，找到第一个"不合理"的地方。
-- **验证修复**：从出问题的那一步分叉，换上修好的逻辑，看后面的结果对不对。
+**在协程里绝不用 requests**：它是同步阻塞的，会卡住事件循环（第 205 天）。
 
-**6. LangGraph 的时间旅行**：如果 Agent 是用 LangGraph 写的（第 20～22 周），checkpointer 已经存了每一步的状态：
+**在 YokeAgent 里**：模型网关为每个厂商维护一个 AsyncClient 和一个 Semaphore（按厂商的并发配额设置）；Agent 并行工具调用也套一层 Semaphore，防止一次打出几十个请求；所有对外请求的单元测试都用 MockTransport。
 
-```
-history = list(graph.get_state_history(config))        # 按时间倒序的所有 checkpoint
-target = next(s for s in history if s.next == ("tools",))
-fork_cfg = graph.update_state(target.config, {"messages": [fixed_msg]})   # 修改后产生新分支
-graph.invoke(None, fork_cfg)                            # 从这个 checkpoint 继续跑
-```
-
-它和今天代码的区别是：LangGraph 回到的是"状态"，之后的模型调用会真的重新调用；今天的事件日志回放连模型输出都用录制的，完全确定。两者结合用：用 checkpoint 定位和分叉，用事件日志保证可复现。
-
-**7. 常见坑**
-
-- 代码里直接调 `datetime.now()`、`random`，回放结果每次不一样。
-- 并行工具调用的返回顺序不固定，回放时按顺序取就对不上。要按调用 id 对齐，而不是按到达顺序。
-- 录制数据里有用户隐私和密钥，回放平台给太多人看。要和 Trace 一样脱敏、控制权限、设保留期。
-- 只录了模型输出没录输入，没法做走偏检测。
-
-**面试这样答：**Agent 的不确定性来自模型和外部工具，所以我把每次模型和工具调用的输入输出连同输入哈希按顺序录进事件日志，时间和随机数也通过可注入的接口录下来。回放时代码照常跑，遇到调用就返回录制结果，不花 token 也不碰外部系统，能原样重现线上问题。改了提示词或代码后回放，比对输入哈希就知道从第几步开始走偏，可以当回归测试用；调试时前 N 步用录制、后面换新逻辑做分叉。铁律是回放和分叉时有副作用的工具绝不真实执行。LangGraph 的 checkpoint 时间旅行和事件日志可以结合使用。
+**面试这样答：**并发上限我用 asyncio.Semaphore 控制，async with 拿到许可才发请求，异常时也会自动归还，配合 gather 使用；它限制的是同时进行的数量，按每分钟请求数限流还需要令牌桶。HTTP 用 httpx.AsyncClient，整个应用复用一个实例以利用连接池，显式设置超时，用 raise_for_status 把错误状态码转成异常，再区分超时、429、5xx 这类可重试错误和 4xx 不可重试错误。测试里用 MockTransport 替换传输层，不依赖网络，还能模拟慢响应和 500。
 
 ## 代码：一行一行敲
 
@@ -87,7 +91,7 @@ graph.invoke(None, fork_cfg)                            # 从这个 checkpoint �
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day208_replay.py` | **你的练习文件**，从空行开始自己敲 |
+| `day26_semaphore_httpx.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,224 +102,203 @@ node study-days/day.js 208 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day208_replay.py
+uv run --no-project --python 3.12 --with httpx==0.29.0 python day26_semaphore_httpx.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 7 | `def digest()` |
-| 11 | `def live_llm()` |
-| 17 | `def live_tool()` |
-| 21 | `class Recorder` |
-| 22 | `def __init__()` |
-| 27 | `def call()` |
-| 41 | `def agent()` |
+| 10 | `def fake_upstream()` |
+| 25 | `def fetch()` |
+| 37 | `def main()` |
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～4 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# 执行回放：录制时把每次模型 / 工具的输入输出写进事件日志；回放时不调真实模型，按日志喂回去
-# 用途：原样重现线上问题、改代码后检测"从第几步开始走偏"、从第 N 步分叉调试
-import hashlib
-import json
+"""Semaphore 限制并发 + httpx 异步请求。用 MockTransport 模拟上游，不依赖网络。"""
+import asyncio
 ```
 
-#### 第 2 段 · 原文件第 7～8 行
+#### 第 2 段 · 原文件第 4 行
 
 ```python
-def digest(obj) -> str:
-    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:8]
+import httpx
 ```
 
-#### 第 3 段 · 原文件第 11～14 行
+#### 第 3 段 · 原文件第 6～7 行
 
 ```python
-def live_llm(messages: list[str]) -> str:     # 线上的模型（这里是假模型，输出固定）
-    if len(messages) < 3:
-        return ["call:search", "call:fetch"][len(messages) - 1]
-    return "final:数据源被拦截，结论不可信" if "403" in messages[-1] else "final:月薪 30-40K"
+running = 0  # 当前有多少请求正在"上游"处理
+peak = 0  # 观察到的最大并发数
 ```
 
-#### 第 4 段 · 原文件第 17～18 行
+#### 第 4 段 · 原文件第 10～22 行
 
 ```python
-def live_tool(name: str) -> str:
-    return {"search": "12 条岗位", "fetch": "403 被拦截"}[name]
+async def fake_upstream(request: httpx.Request) -> httpx.Response:
+    """模拟模型 API：每个请求耗时 50ms；/slow 很慢；/boom 返回 500。"""
+    global running, peak
+    running += 1
+    peak = max(peak, running)
+    try:
+        path = request.url.path
+        await asyncio.sleep(1.0 if path == "/slow" else 0.05)
+        if path == "/boom":
+            return httpx.Response(500, json={"error": "upstream down"})
+        return httpx.Response(200, json={"id": path.strip("/"), "q": request.url.params.get("q")})
+    finally:
+        running -= 1
 ```
 
-#### 第 5 段 · 原文件第 21～25 行
+#### 第 5 段 · 原文件第 25～34 行
 
 ```python
-class Recorder:
-    def __init__(self, events: list[dict] | None = None, live_after: int | None = None) -> None:
-        self.events = list(events or [])
-        self.live_after = len(self.events) if live_after is None else live_after  # 前几步用录制结果
-        self.cursor = 0
+async def fetch(client: httpx.AsyncClient, sem: asyncio.Semaphore, path: str) -> str:
+    async with sem:  # 拿到"许可证"才发请求，最多 3 个同时在路上
+        try:
+            r = await client.get(path, params={"q": "hi"})
+            r.raise_for_status()  # 4xx / 5xx 变成异常，对照 fetch 要自己判断 res.ok
+            return f"{path} -> {r.json()}"
+        except httpx.TimeoutException:
+            return f"{path} -> 超时"
+        except httpx.HTTPStatusError as e:
+            return f"{path} -> HTTP {e.response.status_code}"
 ```
 
-#### 第 6 段 · 原文件第 27～38 行
+#### 第 6 段 · 原文件第 37～48 行
 
 ```python
-    def call(self, kind: str, fn, arg):
-        key = digest([kind, arg])                 # 用输入的哈希对齐：输入变了，说明执行路径变了
-        if self.cursor < self.live_after:
-            ev = self.events[self.cursor]
-            self.cursor += 1
-            if ev["kind"] != kind or ev["in"] != key:
-                raise RuntimeError(f"第 {ev['step']} 步走偏：录制时 {ev['kind']}({ev['in']})，现在 {kind}({key})")
-            return ev["out"]                      # 不调真实模型 / 工具，直接返回录制结果
-        out = fn(arg)
-        self.events = self.events[:self.cursor] + [{"step": self.cursor + 1, "kind": kind, "in": key, "out": out}]
-        self.cursor += 1
-        return out
+async def main() -> None:
+    sem = asyncio.Semaphore(3)
+    transport = httpx.MockTransport(fake_upstream)
+    # 一个 AsyncClient 复用连接池，别在循环里每次新建（对照复用同一个 axios 实例）
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://llm.local", timeout=httpx.Timeout(0.5)
+    ) as client:
+        paths = [f"/r{i}" for i in range(8)] + ["/boom"]
+        results = await asyncio.gather(*(fetch(client, sem, p) for p in paths))
+        for line in results:
+            print(line)
+        print("最大并发:", peak)
 ```
 
-#### 第 7 段 · 原文件第 41～47 行
+#### 第 7 段 · 原文件第 50～56 行
 
 ```python
-def agent(rec: Recorder, system: str, tool=live_tool) -> str:
-    messages = [system]
-    while True:
-        reply = rec.call("llm", live_llm, messages)
-        if reply.startswith("final:"):
-            return reply.removeprefix("final:")
-        messages = messages + [rec.call("tool", tool, reply.removeprefix("call:"))]
+        # MockTransport 不会真的触发网络超时，这里用 asyncio.timeout 演示"慢请求被掐掉"
+        try:
+            async with asyncio.timeout(0.2):
+                await client.get("/slow")
+        except TimeoutError:
+            print("/slow -> 0.2 秒超时，已取消")
+        print("取消后正在处理的请求数:", running)
 ```
 
-#### 第 8 段 · 原文件第 50～53 行
+#### 第 8 段 · 原文件第 59 行
 
 ```python
-rec = Recorder(live_after=0)
-print("线上运行:", agent(rec, "你是求职助手"))
-for ev in rec.events:
-    print(f"  #{ev['step']} {ev['kind']:<4} in={ev['in']} out={ev['out']}")
-```
-
-#### 第 9 段 · 原文件第 55～60 行
-
-```python
-log = json.loads(json.dumps(rec.events))         # 模拟从数据库读出事件日志
-print("原样回放:", agent(Recorder(log), "你是求职助手"))
-try:
-    agent(Recorder(log), "你是求职助手，只用官方数据")   # 改了提示词再回放
-except RuntimeError as e:
-    print("改提示词后回放:", e)
-```
-
-#### 第 10 段 · 原文件第 62～65 行
-
-```python
-fixed_tool = lambda name: "官网 JD 8 份" if name == "fetch" else live_tool(name)
-fork = Recorder(log, live_after=3)               # 前 3 步用录制结果，第 4 步起换成修好的 fetch
-print("从第 4 步分叉:", agent(fork, "你是求职助手", tool=fixed_tool))
-print("分叉后的事件:", [f"#{e['step']} {e['out']}" for e in fork.events[3:]])
+asyncio.run(main())
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-线上运行: 数据源被拦截，结论不可信
-  #1 llm  in=a3093585 out=call:search
-  #2 tool in=7dfa76fc out=12 条岗位
-  #3 llm  in=80b1deac out=call:fetch
-  #4 tool in=65138d4b out=403 被拦截
-  #5 llm  in=5564e8a3 out=final:数据源被拦截，结论不可信
-原样回放: 数据源被拦截，结论不可信
-改提示词后回放: 第 1 步走偏：录制时 llm(a3093585)，现在 llm(4b840643)
-从第 4 步分叉: 月薪 30-40K
-分叉后的事件: ['#4 官网 JD 8 份', '#5 final:月薪 30-40K']
+/r0 -> {'id': 'r0', 'q': 'hi'}
+/r1 -> {'id': 'r1', 'q': 'hi'}
+/r2 -> {'id': 'r2', 'q': 'hi'}
+/r3 -> {'id': 'r3', 'q': 'hi'}
+/r4 -> {'id': 'r4', 'q': 'hi'}
+/r5 -> {'id': 'r5', 'q': 'hi'}
+/r6 -> {'id': 'r6', 'q': 'hi'}
+/r7 -> {'id': 'r7', 'q': 'hi'}
+/boom -> HTTP 500
+最大并发: 3
+/slow -> 0.2 秒超时，已取消
+取消后正在处理的请求数: 0
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，"原样回放"调用了几次 live_llm？
+```python
+sem = asyncio.Semaphore(3)
+# 9 个任务，每个在 async with sem 里 await asyncio.sleep(0.1)
+# 用 gather 一起跑，总耗时约？
+```
 
-- A. 0 次
-- B. 3 次
-- C. 5 次
+- A. 0.1 秒
+- B. 0.3 秒
+- C. 0.9 秒
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。Recorder(log) 的 live_after 等于事件数 5，所有调用都返回录制结果，不调用真实函数。结论和线上完全一样。
+**正确答案：B**。每批最多 3 个，9 个分 3 批，约 0.3 秒（实测 round 后为 0.3）。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 改了系统提示后回放，报的是第几步走偏？
+```python
+r = await client.get("/x")   # 上游返回 500
+print(r.status_code, r.is_success)
+```
 
-- A. 第 1 步
-- B. 第 3 步
-- C. 第 5 步
+- A. 抛出 HTTPStatusError
+- B. 500 False
+- C. 500 True
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。第 1 步的模型输入就包含系统提示，输入哈希从 a3093585 变成了 4b840643，立刻发现。
+**正确答案：B**。httpx 默认不会因为状态码抛异常，和 fetch 一样，要调用 r.raise_for_status()。
 
 </details>
 
 ### 3. 先作答
 
-# 从第 4 步分叉后，fork.events[3:] 是？
+上游限制"每分钟最多 60 次请求"，用 Semaphore(60) 够不够？
 
-- A. ['#4 403 被拦截', '#5 final:数据源被拦截，结论不可信']
-- B. ['#4 官网 JD 8 份', '#5 final:月薪 30-40K']
-- C. []
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。前 3 步用录制结果，第 4 步起真实执行修好的 fetch，后面的事件被替换成新的。
-
-</details>
-
-### 4. 先作答
-
-分叉调试时，第 5 步是 send_email，应该怎么处理？
-
-- A. 正常发送，反正是调试
-- B. 切换成 dry-run 或假实现，只记录将要发送的内容
-- C. 跳过这一步
+- A. 够
+- B. 不够，Semaphore 限的是同时进行的数量，不是速率
+- C. 设成 Semaphore(1) 就够
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。回放和分叉时有副作用的工具绝不真实执行，否则调试一次就给客户多发一封邮件。
+**正确答案：B**。请求很快时，Semaphore(60) 一分钟内可能发出几百次。按速率限流要用令牌桶 / 漏桶。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 执行回放的原理？</summary>
+<details><summary>1. Semaphore 解决什么问题？和限流有什么区别？</summary>
 
-把模型、工具、时间、随机数这些不确定来源的输入输出按顺序录下来，回放时代码照常跑，遇到调用就返回录制结果，整个 Run 原样重现。
-
-</details>
-
-<details><summary>2. 走偏检测有什么用？</summary>
-
-录制时给每次调用的输入算哈希，回放时比对，能知道改动从第几步开始改变了执行路径，可以当回归测试和定位问题用。
+限制同时进行的协程数量；它不限每秒 / 每分钟的请求数，速率限制要用令牌桶。
 
 </details>
 
-<details><summary>3. 回放的铁律？</summary>
+<details><summary>2. httpx.AsyncClient 的三个使用要点？</summary>
 
-有副作用的工具（发邮件、写库、付款）回放和分叉时绝不真实执行，用录制结果或 dry-run。
+全局复用一个实例（连接池）、显式设置超时、用 raise_for_status 把 4xx / 5xx 变成异常。
+
+</details>
+
+<details><summary>3. 怎么测发 HTTP 请求的异步代码？</summary>
+
+用 httpx.MockTransport 注入假的传输层，按路径返回响应、模拟延迟和错误，不依赖网络。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 给 `Recorder` 加一个 `clock`：Agent 在最终答案里带上"生成时间"，线上用固定的假时钟返回 "2026-12-12 10:00"，回放时从事件日志取，证明回放结果一致；② 加一个有副作用的 `send_report` 工具，回放和分叉时如果走到它，打印 "[dry-run] 将发送: ..." 而不是执行；③ 写一个 `diff_runs(a, b)`，逐步对比两次 Run 的事件，打印第一个不同的步骤。交付：代码 + 输出。
+写 `day26.py`（`uv run --with httpx==0.29.0 python day26.py`）：用 MockTransport 模拟一个"每次最多处理 2 个请求，超过就返回 429"的上游（在处理函数里统计并发）。先不加 Semaphore 发 6 个请求，统计 429 的数量；再加 `Semaphore(2)` 重跑，确认 429 为 0。交付：两次运行的输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Agent 执行回放，写了一个录制 / 回放 / 走偏检测 / 分叉的示例（粘贴代码）。请你扮演 YokeAgent 的架构评审，一次问我一个问题：并行工具调用怎么对齐、时间和随机数怎么处理、录制数据存哪里多大、回放时有副作用的工具怎么办、它和 LangGraph checkpoint 时间旅行的区别和结合方式。等我回答后点评并追问，不要直接给出实现。
+我今天学了 asyncio.Semaphore 和 httpx 异步请求。请你扮演模型网关的技术负责人，问我 4 个设计问题：并发上限设多少、AsyncClient 在哪里创建和关闭、哪些错误该重试、怎么在测试里模拟上游 429。一次问一个，根据我的回答追问细节，指出我考虑不周的地方，不要直接给方案。
 ```
 
 ## 完成标准（今天算学会的证据）

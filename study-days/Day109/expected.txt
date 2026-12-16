@@ -1,11 +1,8 @@
-== 1. 埋点：prompt 长度对首 token 的影响（输出 200 token）
-  prompt 2000: {'ttft_ms': 280, 'tpot_ms': 25.0, 'total_ms': 5255, 'tokens': 200}
-  prompt 8000: {'ttft_ms': 880, 'tpot_ms': 25.0, 'total_ms': 5855, 'tokens': 200}
-  不开流式：用户要等 total_ms 才看到第一个字；开流式只等 ttft_ms
-== 2. 8 个请求同时到达，服务端并发槽位不同（prompt 2000，输出 200）
-  槽位 1: TTFT P50=13060ms P95=30100ms TPOT=20ms 单用户 50 tok/s 总吞吐 46 tok/s
-  槽位 2: TTFT P50=5336ms P95=15448ms TPOT=24ms 单用户 41 tok/s 总吞吐 79 tok/s
-  槽位 4: TTFT P50=280ms P95=6928ms TPOT=32ms 单用户 31 tok/s 总吞吐 120 tok/s
-  槽位 8: TTFT P50=280ms P95=280ms TPOT=48ms 单用户 20 tok/s 总吞吐 162 tok/s
-== 3. 平均值会骗人
-  平均 920ms，P50 300ms，P95 4000ms，最慢 9000ms
+原问题：它为什么不生效，还有注解加在私有方法上行不行
+直接检索：[tx2]
+指代消解：Spring 事务 自调用为什么不生效，还有注解加在私有方法上行不行
+  查询「Spring 事务 自调用为什么不生效」→ [tx1]
+  查询「Spring 事务 自调用为什么失效」→ [tx1]
+  查询「注解加在私有方法上行不行」→ []
+  查询「@Transactional加在私有方法上行不行」→ [tx2]
+融合结果：[tx1, tx2]

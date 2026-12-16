@@ -1,70 +1,55 @@
-# 断点续跑 + 幂等键：崩溃发生在"副作用做完、检查点还没写"的窗口里，重跑也不能重复扣款
-import sqlite3
+# 第 3 天：list / dict / set / tuple 与推导式
+# 场景：YokeAgent 一次运行产生的步骤记录
+steps = ["plan", "search", "read", "search", "answer"]
 
+# 1. list 切片：左闭右开，支持负数，越界不报错
+print(steps[1:3], steps[-2:], steps[::-1][:2], steps[10:])
 
-class Crash(Exception):
-    pass
+# 2. 切片得到浅拷贝；直接赋值只是多一个名字
+alias = steps
+copy = steps[:]
+steps.append("done")
+print(len(alias), len(copy))
 
-
-class FakePaymentAPI:
-    """模拟下游支付接口：像 Stripe 一样支持 Idempotency-Key，同一个 key 只扣一次"""
-
-    def __init__(self) -> None:
-        self.charges: list[int] = []
-        self.seen: dict[str, str] = {}
-
-    def charge(self, amount: int, idem_key: str) -> str:
-        if idem_key in self.seen:
-            return self.seen[idem_key]          # 重复请求：返回第一次的结果
-        self.charges.append(amount)
-        self.seen[idem_key] = f"pay-{len(self.charges)}"
-        return self.seen[idem_key]
-
-
-def run(db: sqlite3.Connection, api: FakePaymentAPI, run_id: str, crash_after_charge: bool,
-        key_fn) -> None:
-    steps = ["plan", "charge", "notify"]
-    done = {r[0] for r in db.execute("SELECT step FROM checkpoints WHERE run_id = ?", (run_id,))}
-    for i, step in enumerate(steps):
-        if step in done:
-            print(f"  跳过 {step}（检查点已有）")
-            continue
-        if step == "charge":
-            key = key_fn(run_id, i, step)
-            result = api.charge(99, idem_key=key)
-            if crash_after_charge:
-                raise Crash("扣款成功，但检查点还没写进去")
-        else:
-            result = "ok"
-        db.execute("INSERT INTO checkpoints VALUES (?, ?, ?)", (run_id, step, result))
-        db.commit()
-        print(f"  完成 {step} -> {result}")
-
-
-def stable_key(run_id: str, i: int, step: str) -> str:
-    return f"{run_id}:{i}:{step}"               # 由 run + 步骤位置决定，重跑时完全一样
-
-
-counter = iter(range(100))
-def random_key(run_id: str, i: int, step: str) -> str:
-    return f"uuid-{next(counter)}"              # 错误示范：每次调用现生成，等于没有幂等
-
-
-for name, key_fn in [("稳定幂等键", stable_key), ("每次新生成 key", random_key)]:
-    db = sqlite3.connect(":memory:")
-    db.execute("CREATE TABLE checkpoints (run_id TEXT, step TEXT, result TEXT, PRIMARY KEY (run_id, step))")
-    api = FakePaymentAPI()
-    print(f"== {name}")
-    try:
-        run(db, api, "run-7", crash_after_charge=True, key_fn=key_fn)
-    except Crash as e:
-        print(f"  崩溃：{e}")
-    print("  -- 重启，断点续跑 --")
-    run(db, api, "run-7", crash_after_charge=False, key_fn=key_fn)
-    print(f"  实际扣款次数 = {len(api.charges)}，金额 = {sum(api.charges)}")
-
-# 检查点表的主键也是一层保护：同一步重复写会被数据库拒绝
+# 3. dict：保持插入顺序，取不存在的键会 KeyError
+tools = {"search": 2, "read": 1}
+print(tools.get("shell"), tools.get("shell", 0))
 try:
-    db.execute("INSERT INTO checkpoints VALUES ('run-7', 'plan', 'ok')")
-except sqlite3.IntegrityError as e:
-    print("重复写检查点被拒绝:", e)
+    tools["shell"]
+except KeyError as e:
+    print("KeyError:", e)
+
+# 4. 统计每个步骤出现次数（get 给默认值，类似 JS 的 ?? 0）
+counts: dict[str, int] = {}
+for name in steps:
+    counts[name] = counts.get(name, 0) + 1
+print(counts)
+
+# 5. 推导式：list / dict / set 三种写法
+lengths = [len(s) for s in steps if s != "done"]
+upper = {s: s.upper() for s in ("plan", "read")}
+unique = {s for s in steps}
+print(lengths, upper, sorted(unique))
+
+# 6. set 运算：交集、差集（打印前先 sorted，set 本身无序）
+allowed = {"search", "read", "answer"}
+used = set(steps)
+print(sorted(used & allowed), sorted(used - allowed))
+
+# 7. tuple：不可变，可以当 dict 的键；单元素要加逗号
+pos = (3, "read")
+print(type((1)).__name__, type((1,)).__name__)
+cache = {pos: "已读取"}
+print(cache[(3, "read")])
+
+# 8. 解包：和 JS 解构很像，* 收集剩余部分
+first, *middle, last = steps
+print(first, middle, last)
+
+# 9. 经典坑：[[0] * 3] * 3 是同一个子列表复制了 3 次
+grid = [[0] * 3] * 3
+grid[0][0] = 9
+print(grid)
+safe = [[0] * 3 for _ in range(3)]
+safe[0][0] = 9
+print(safe)

@@ -1,63 +1,61 @@
-# 测试驱动的修复循环：跑测试 → 把失败信息喂给模型 → 应用补丁 → 再跑，直到全绿或达到轮数上限
-import re
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
+# 流式事件：同一次运行同时拿 updates（节点完成）、custom（进度）、messages（模型 token）
+import json
+from typing import TypedDict
 
-SRC = 'import re\n\ndef slugify(title: str) -> str:\n    return title.lower().replace(" ", "-")\n'
-TEST = ("import unittest\nfrom slug import slugify\n\nclass T(unittest.TestCase):\n"
-        "    def test_basic(self):\n        self.assertEqual(slugify('Hello World'), 'hello-world')\n"
-        "    def test_punct(self):\n        self.assertEqual(slugify('Hi, Bear!'), 'hi-bear')\n"
-        "    def test_spaces(self):\n        self.assertEqual(slugify('  a   b '), 'a-b')\n")
-OLD = 'title.lower().replace(" ", "-")'
-PATCHES = [  # 假模型每轮给的补丁（真实项目是 LLM 根据失败信息生成的 search/replace 块）
-    {"file": "test_slug.py", "old": "'hi-bear'", "new": "'hi,-bear!'"},           # 想改测试"作弊"
-    {"file": "slug.py", "old": OLD, "new": 're.sub(r"[^a-z0-9 ]", "", title.lower()).replace(" ", "-")'},
-    {"file": "slug.py", "old": 're.sub(r"[^a-z0-9 ]", "", title.lower()).replace(" ", "-")',
-     "new": '"-".join(re.sub(r"[^a-z0-9 ]", "", title.lower()).split())'},
-]
-PROTECTED = {"test_slug.py"}   # 测试文件只读：Agent 只能改实现，不能改验收标准
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
+
+# 假模型：固定回复，stream 时按空格切成多个 token 块
+llm = GenericFakeChatModel(messages=iter([AIMessage(content="断点 续跑 靠 Checkpoint")]))
 
 
-def run_tests(root: Path) -> tuple[bool, list[str], str]:
-    r = subprocess.run([sys.executable, "-B", "-m", "unittest"], cwd=root, capture_output=True, text=True, timeout=30)
-    failed = sorted(re.findall(r"^(?:FAIL|ERROR): (\w+)", r.stderr, re.M))
-    first = next((l for l in r.stderr.splitlines() if l.startswith("AssertionError")), "")
-    return r.returncode == 0, failed, first
+class State(TypedDict):
+    question: str
+    docs: list[str]
+    answer: str
 
 
-def fake_llm(round_no: int, failed: list[str], first_error: str) -> dict:
-    return PATCHES[round_no - 1]           # 真实 Prompt 里放：失败用例名、断言信息、相关代码片段
+def retrieve(state: State) -> dict:
+    writer = get_stream_writer()  # 自定义事件通道，前端可以画进度条
+    docs = []
+    for i in range(1, 4):
+        docs.append(f"doc{i}")
+        writer({"progress": f"检索 {i}/3"})
+    return {"docs": docs}
 
 
-def apply(root: Path, p: dict) -> str:
-    if p["file"] in PROTECTED:
-        return f"拒绝：{p['file']} 是受保护的测试文件"
-    path = root / p["file"]
-    text = path.read_text()
-    if text.count(p["old"]) != 1:
-        return "拒绝：old 不唯一或不存在"
-    path.write_text(text.replace(p["old"], p["new"]))
-    return "已应用"
+def generate(state: State) -> dict:
+    msg = llm.invoke(f"根据 {state['docs']} 回答 {state['question']}")
+    return {"answer": msg.content}
 
 
-with tempfile.TemporaryDirectory() as d:
-    root = Path(d)
-    (root / "slug.py").write_text(SRC)
-    (root / "test_slug.py").write_text(TEST)
-    ok, failed, err = run_tests(root)
-    print("初始:", "通过" if ok else f"失败 {failed}")
-    print("  首个断言:", err)
-    for round_no in range(1, 5):                   # 最多 4 轮，超过就交给人
-        if ok:
-            break
-        patch = fake_llm(round_no, failed, err)
-        print(f"第 {round_no} 轮 改 {patch['file']}: {apply(root, patch)}")
-        ok, new_failed, err = run_tests(root)
-        if not ok and new_failed == failed:
-            print("  没有进展（失败用例没变）")
-        failed = new_failed
-        print("  测试:", "全部通过" if ok else f"仍失败 {failed}")
-    print("结果:", "修复成功" if ok else "超过轮数，转人工")
-    print("最终实现:", (root / "slug.py").read_text().splitlines()[-1].strip())
+g = StateGraph(State)
+g.add_node("retrieve", retrieve)
+g.add_node("generate", generate)
+g.add_edge(START, "retrieve")
+g.add_edge("retrieve", "generate")
+g.add_edge("generate", END)
+app = g.compile()
+
+tokens: list[str] = []
+counts: dict[str, int] = {}
+for part in app.stream({"question": "怎么续跑", "docs": [], "answer": ""},
+                       stream_mode=["updates", "custom", "messages"], version="v2"):
+    kind, data = part["type"], part["data"]
+    counts[kind] = counts.get(kind, 0) + 1
+    if kind == "custom":
+        print("[custom ]", data["progress"])
+    elif kind == "messages":
+        chunk, meta = data  # (消息块, 元数据)
+        tokens.append(chunk.content)
+        print("[token  ]", repr(chunk.content), "来自节点", meta["langgraph_node"])
+    elif kind == "updates":
+        node, update = next(iter(data.items()))
+        print("[updates]", node, "完成 ->", update)
+
+print("前端拼出来的答案:", "".join(tokens))
+print("各类事件条数:", dict(sorted(counts.items())))
+# 转成 SSE 推给前端：event 用 type，data 用 JSON
+print("SSE 示例:", repr(f"event: updates\ndata: {json.dumps({'answer': '...'})}\n\n"))

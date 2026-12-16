@@ -1,21 +1,21 @@
-# Day 037 · SQL：Join、聚合与窗口函数
+# Day 037 · Controller / Service / Manager / Mapper 分层
 
-> 第 6 周 · PostgreSQL 与 ORM ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-19（周二） ｜ 类型：课程日
+> 第 6 周 · Spring Boot 分层与接口规范 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-26（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会写 JOIN、GROUP BY + HAVING，能用窗口函数做"每组取最新一条"和累计统计
+**今天学完你要能做到**：能按 Controller / Service / Mapper 三层组织代码，分清 Entity、DTO、VO，用全局异常处理统一返回格式
 
-**为什么值得学**：Agent 平台的用量看板、成功率统计、"每个 Agent 最近一次运行"全靠这几种 SQL；窗口函数是社招 SQL 面试题的高频考点
+**为什么值得学**：面试官看项目代码第一眼就看分层；"为什么要分层""DTO 和 VO 的区别"是一面常见问题
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. GROUP BY 和窗口函数的区别？
-2. 怎么取每个 Agent 最近一次运行？
-3. WHERE 和 HAVING 的区别？
+1. 为什么要分层？
+2. Entity、DTO、VO 的区别？
+3. 为什么推荐构造器注入？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,67 +23,61 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| JOIN | 把两张表按条件拼成一张，像按 id 把两个数组合并 |
-| LEFT JOIN | 左表全保留，右表没匹配上的填 NULL |
-| GROUP BY | 按某列分组，再对每组做 count / sum / avg，相当于 lodash 的 groupBy + reduce |
-| HAVING | 对分组后的结果再过滤 |
-| 窗口函数 | 在不合并行的前提下，给每一行算一个"组内排名 / 累计值" |
-| PARTITION BY | 窗口函数里的分组，相当于"每组各算各的" |
+| Lombok | 见第 31 天：编译期生成 getter、构造器等样板代码 |
+| 事务 / @Transactional | 一组 SQL 要么全成功要么全撤销，注解加在 Service 方法上，第 54 天详讲 |
+| record | 见第 8 天：只装数据的不可变类，类似 TS 的 readonly 类型 |
+| Supplier | 无参数、返回一个值的函数接口，类似 () => T |
+| 循环依赖 | A 依赖 B、B 又依赖 A，容器不知道先建谁 |
 
-**先说结论**：GROUP BY 会把多行**压成一行**；窗口函数**保留每一行**，只是多算一列。要"每组一个汇总数"用 GROUP BY，要"每组里排第几、累计多少"用窗口函数。
+#### 核心讲解
 
-#### SQL 的执行顺序（和书写顺序不同）
+先说结论：**每一层只做一件事，上层只依赖下层的接口**。前端类比：页面组件只管展示，hooks / store 管业务逻辑，api 文件夹只管发请求。
 
-| 顺序 | 子句 | JS 类比 |
-| --- | --- | --- |
-| 1 | FROM / JOIN | 拿到数组，按 id 合并 |
-| 2 | WHERE | .filter()：分组前过滤行 |
-| 3 | GROUP BY | groupBy() |
-| 4 | HAVING | 对每组结果 .filter() |
-| 5 | SELECT（含窗口函数） | .map() |
-| 6 | ORDER BY / LIMIT | .sort().slice() |
+| 层 | 只做什么 | 不能做什么 | 前端类比 |
+| --- | --- | --- | --- |
+| **Controller** | 接参数、校验格式、调 Service、包装返回值 | 写业务判断、直接写 SQL | 页面组件 |
+| **Service** | 业务规则、事务、组合多个 Mapper | 依赖 HttpServletRequest | hooks / store |
+| **Mapper / DAO** | 一个方法对应一条 SQL | 业务判断、调用 Service | api 请求函数 |
 
-所以 WHERE 里不能用聚合函数（还没分组），也不能用 SELECT 里起的别名（还没算出来）。PG 的 HAVING 同样不认 SELECT 别名，要把表达式再写一遍；SQLite 和 MySQL 放宽了这条，别被它们带偏。
+**三种对象别混用**：
 
-#### JOIN 的两个坑
+- **Entity**（也叫 DO）：和表字段一一对应，含密码哈希、逻辑删除标记等内部字段。
+- **DTO**：接口入参，比如 `UserCreateReq`，只放前端允许传的字段，防止前端偷偷传 `role=admin`。
+- **VO**：返回给前端的视图，手机号脱敏、不含密码。直接把 Entity 返回给前端，是最常见的数据泄露方式。
 
-- **INNER JOIN 会丢行**：没有任何 run 的 reviewer 直接消失。做"每个 Agent 的统计"时要用 LEFT JOIN，否则看板上少一个 Agent 都没人发现。
-- **LEFT JOIN 后 count(*) 不等于 0**：reviewer 没有 run，但 LEFT JOIN 给它补了一行 NULL，`count(*)` 数行数得 1；`count(r.id)` 只数非 NULL 的值，得 0。`sum` 全是 NULL 时结果也是 NULL，要用 `coalesce(sum(...), 0)`。
-
-#### 窗口函数四件套
-
-| 函数 | 作用 | 并列时（5000, 5000, 1200） |
-| --- | --- | --- |
-| row_number() | 组内编号 1, 2, 3 | 1, 2, 3（并列也强行分先后） |
-| rank() | 排名，并列后跳号 | 1, 1, 3 |
-| dense_rank() | 排名，并列后不跳号 | 1, 1, 2 |
-| sum() OVER (ORDER BY ...) | 累计值 | 逐行累加 |
-
-**"每组取最新一条"**的标准写法：子查询里 `row_number() OVER (PARTITION BY agent_id ORDER BY id DESC)`，外层取 `rn = 1`。窗口函数不能直接写在 WHERE 里（执行顺序在 SELECT），所以必须套一层。
-
-#### PG 的两个好用写法
+**统一返回 + 全局异常**：所有接口返回 `{code, msg, data}`。Service 发现业务错误就抛 `BizException`，由 `@RestControllerAdvice` 统一翻译，Controller 里不用写 try-catch。未知异常只返回"系统繁忙"，堆栈记日志，不给前端看。
 
 ```
--- FILTER：一条 SQL 同时算总数和失败数
-SELECT agent_id, count(*) AS total,
-       count(*) FILTER (WHERE status = 'failed') AS failed
-FROM runs GROUP BY agent_id;
+@RestController
+@RequestMapping("/users")
+@RequiredArgsConstructor                 // Lombok 生成构造器，实现构造器注入
+public class UserController {
+    private final UserService userService;
 
--- DISTINCT ON：PG 独有的"每组取第一条"
-SELECT DISTINCT ON (agent_id) agent_id, id, status
-FROM runs ORDER BY agent_id, id DESC;
+    @GetMapping("/{id}")
+    public Result<UserVO> get(@PathVariable Long id) {
+        return Result.ok(userService.getUser(id));
+    }
+}
 
--- LAG：和上一行比较，算两次运行之间的 token 变化
-SELECT id, tokens, tokens - lag(tokens) OVER (ORDER BY id) AS diff FROM runs;
+@Service
+@RequiredArgsConstructor
+public class UserServiceImpl implements UserService {
+    private final UserMapper userMapper;
+    @Transactional(rollbackFor = Exception.class)   // 事务放在 Service 层
+    public void register(UserCreateReq req) { ... }
+}
+
+@RestControllerAdvice
+public class GlobalExceptionHandler {
+    @ExceptionHandler(BizException.class)
+    public Result<Void> biz(BizException e) { return Result.fail(e.getCode(), e.getMessage()); }
+}
 ```
 
-今天的代码用 SQLite 演示，窗口函数语法和 PG 一致。注意成功率我用的是 `avg(CASE WHEN ... THEN 1.0 ELSE 0 END)`，这种写法在 PG、MySQL、SQLite 都能跑。
+**为什么推荐构造器注入**：字段可以是 final，依赖不可变；单元测试时直接 new 并传入假实现，不用启动 Spring；循环依赖在启动时就暴露出来。
 
-#### 在 YokeAgent 里
-
-第 11 周的用量统计、第 31 周的 token 成本看板，都是"按租户 / Agent / 天 GROUP BY"加"窗口函数算环比"。
-
-**面试这样答：**SQL 的执行顺序是 FROM/JOIN、WHERE、GROUP BY、HAVING、SELECT、ORDER BY、LIMIT，所以 WHERE 不能用聚合，过滤分组结果要用 HAVING。统计每个实体时用 LEFT JOIN 防止丢行，并且用 count(列) 而不是 count(*)。窗口函数不合并行，用 PARTITION BY 分组、ORDER BY 排序，每组取最新一条就是 row_number 等于 1；rank 并列跳号，dense_rank 不跳号。
+**面试这样答：**我按 Controller、Service、Mapper 三层组织代码。Controller 只做参数接收和校验，Service 写业务规则和事务，Mapper 只管 SQL，上层依赖下层接口，用构造器注入。入参用 DTO、出参用 VO，Entity 不直接返回，避免泄露密码等字段。业务异常统一抛 BizException，由 @RestControllerAdvice 转成统一的 code、msg、data 结构。这样每层职责单一，好测试，换实现也不影响上层。
 
 ## 代码：一行一行敲
 
@@ -92,8 +86,8 @@ SELECT id, tokens, tokens - lag(tokens) OVER (ORDER BY id) AS diff FROM runs;
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day37_join_window.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Layered.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -104,214 +98,217 @@ node study-days/day.js 37 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day37_join_window.py
+java Layered.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 18 | `def show()` |
-
-### 分段参考（共 8 段，建议每段敲完保存一次）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```python
-"""Join、聚合与窗口函数：统计每个 Agent 的运行情况"""
-import sqlite3
+```java
+import java.util.*;
+import java.util.function.Supplier;
 ```
 
-#### 第 2 段 · 原文件第 4～15 行
+#### 第 2 段 · 原文件第 4～6 行
 
-```python
-conn = sqlite3.connect(":memory:")
-conn.executescript("""
-CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-CREATE TABLE runs (
-    id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL,
-    status TEXT NOT NULL, tokens INTEGER NOT NULL
-);
-INSERT INTO agents VALUES (1, 'planner'), (2, 'coder'), (3, 'reviewer');
-INSERT INTO runs VALUES
-    (1, 1, 'succeeded', 1200), (2, 1, 'failed', 300), (3, 2, 'succeeded', 5000),
-    (4, 1, 'succeeded', 800), (5, 2, 'succeeded', 5000), (6, 2, 'succeeded', 100);
-""")
+```java
+public class Layered {
+    record UserEntity(Long id, String name, String phone, String pwdHash) {} // 数据库里的一行
+    record UserVO(Long id, String name, String phone) {}                     // 返回给前端的视图对象
 ```
 
-#### 第 3 段 · 原文件第 18～21 行
+#### 第 3 段 · 原文件第 8～12 行
 
-```python
-def show(title: str, sql: str) -> None:
-    print(f"-- {title}")
-    for row in conn.execute(sql):
-        print("  ", row)
+```java
+    // 统一返回体：前端只认 code / msg / data
+    record Result<T>(int code, String msg, T data) {
+        static <T> Result<T> ok(T d) { return new Result<>(0, "ok", d); }
+        static <T> Result<T> fail(int c, String m) { return new Result<>(c, m, null); }
+    }
 ```
 
-#### 第 4 段 · 原文件第 24～26 行
+#### 第 4 段 · 原文件第 14～17 行
 
-```python
-show("INNER JOIN：没有 run 的 reviewer 消失了", """
-SELECT a.name, count(*) FROM agents a JOIN runs r ON r.agent_id = a.id
-GROUP BY a.id ORDER BY a.id""")
+```java
+    static class BizException extends RuntimeException {
+        final int code;
+        BizException(int code, String msg) { super(msg); this.code = code; }
+    }
 ```
 
-#### 第 5 段 · 原文件第 28～31 行
+#### 第 5 段 · 原文件第 19～20 行
 
-```python
-show("LEFT JOIN：count(*) 和 count(r.id) 的区别", """
-SELECT a.name, count(*) AS all_rows, count(r.id) AS runs, coalesce(sum(r.tokens), 0) AS tokens
-FROM agents a LEFT JOIN runs r ON r.agent_id = a.id
-GROUP BY a.id ORDER BY a.id""")
+```java
+    // Mapper 层：只管和数据库打交道，没有业务判断
+    interface UserMapper { UserEntity selectById(Long id); }
 ```
 
-#### 第 6 段 · 原文件第 33～36 行
+#### 第 6 段 · 原文件第 22～29 行
 
-```python
-show("HAVING：成功率低于 70% 的 Agent", """
-SELECT a.name, round(avg(CASE WHEN r.status = 'succeeded' THEN 1.0 ELSE 0 END), 2)
-FROM agents a JOIN runs r ON r.agent_id = a.id
-GROUP BY a.id HAVING avg(CASE WHEN r.status = 'succeeded' THEN 1.0 ELSE 0 END) < 0.7""")
+```java
+    static class FakeUserMapper implements UserMapper {
+        private final Map<Long, UserEntity> table = Map.of(
+                1L, new UserEntity(1L, "Bear", "13812345678", "$2a$10$abc"));
+        public UserEntity selectById(Long id) {
+            System.out.println("    [Mapper] SELECT * FROM user WHERE id = " + id);
+            return table.get(id);
+        }
+    }
 ```
 
-#### 第 7 段 · 原文件第 38～43 行
+#### 第 7 段 · 原文件第 31～42 行
 
-```python
-show("ROW_NUMBER：每个 Agent 最近一次 run", """
-SELECT name, run_id, status FROM (
-    SELECT a.name, r.id AS run_id, r.status,
-           row_number() OVER (PARTITION BY r.agent_id ORDER BY r.id DESC) AS rn
-    FROM runs r JOIN agents a ON a.id = r.agent_id
-) WHERE rn = 1 ORDER BY run_id""")
+```java
+    // Service 层：业务规则都在这里，依赖的是 Mapper 接口
+    static class UserService {
+        private final UserMapper mapper;
+        UserService(UserMapper mapper) { this.mapper = mapper; } // 构造器注入
+        UserVO getUser(long id) {
+            System.out.println("  [Service] 查询用户并脱敏");
+            UserEntity e = mapper.selectById(id);
+            if (e == null) throw new BizException(404, "用户不存在");
+            String masked = e.phone().substring(0, 3) + "****" + e.phone().substring(7);
+            return new UserVO(e.id(), e.name(), masked); // Entity → VO，密码哈希不出 Service
+        }
+    }
 ```
 
-#### 第 8 段 · 原文件第 45～50 行
+#### 第 8 段 · 原文件第 44～53 行
 
-```python
-show("RANK / DENSE_RANK / 累计 token", """
-SELECT id, tokens,
-       rank()       OVER (ORDER BY tokens DESC) AS rnk,
-       dense_rank() OVER (ORDER BY tokens DESC) AS dense,
-       sum(tokens)  OVER (ORDER BY id) AS running_total
-FROM runs ORDER BY id""")
+```java
+    // Controller 层：只做参数解析和调用，不写业务
+    static class UserController {
+        private final UserService service;
+        UserController(UserService service) { this.service = service; }
+        Result<UserVO> get(String idParam) {
+            System.out.println("[Controller] GET /users/" + idParam);
+            if (!idParam.matches("\\d+")) throw new BizException(400, "id 必须是数字");
+            return Result.ok(service.getUser(Long.parseLong(idParam)));
+        }
+    }
+```
+
+#### 第 9 段 · 原文件第 55～64 行
+
+```java
+    // 模拟 @RestControllerAdvice：异常统一翻译成 Result，Controller 不用写 try-catch
+    static Result<?> advice(Supplier<Result<?>> call) {
+        try {
+            return call.get();
+        } catch (BizException e) {
+            return Result.fail(e.code, e.getMessage());
+        } catch (RuntimeException e) {
+            return Result.fail(500, "系统繁忙"); // 未知异常不把堆栈暴露给前端
+        }
+    }
+```
+
+#### 第 10 段 · 原文件第 66～73 行
+
+```java
+    public static void main(String[] args) {
+        // 手动组装依赖，Spring 容器替你做的就是这件事
+        UserController c = new UserController(new UserService(new FakeUserMapper()));
+        System.out.println(advice(() -> c.get("1")));
+        System.out.println(advice(() -> c.get("2")));
+        System.out.println(advice(() -> c.get("abc")));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
--- INNER JOIN：没有 run 的 reviewer 消失了
-   ('planner', 3)
-   ('coder', 3)
--- LEFT JOIN：count(*) 和 count(r.id) 的区别
-   ('planner', 3, 3, 2300)
-   ('coder', 3, 3, 10100)
-   ('reviewer', 1, 0, 0)
--- HAVING：成功率低于 70% 的 Agent
-   ('planner', 0.67)
--- ROW_NUMBER：每个 Agent 最近一次 run
-   ('planner', 4, 'succeeded')
-   ('coder', 6, 'succeeded')
--- RANK / DENSE_RANK / 累计 token
-   (1, 1200, 3, 2, 1200)
-   (2, 300, 5, 4, 1500)
-   (3, 5000, 1, 1, 6500)
-   (4, 800, 4, 3, 7300)
-   (5, 5000, 1, 1, 12300)
-   (6, 100, 6, 5, 12400)
+[Controller] GET /users/1
+  [Service] 查询用户并脱敏
+    [Mapper] SELECT * FROM user WHERE id = 1
+Result[code=0, msg=ok, data=UserVO[id=1, name=Bear, phone=138****5678]]
+[Controller] GET /users/2
+  [Service] 查询用户并脱敏
+    [Mapper] SELECT * FROM user WHERE id = 2
+Result[code=404, msg=用户不存在, data=null]
+[Controller] GET /users/abc
+Result[code=400, msg=id 必须是数字, data=null]
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-agents LEFT JOIN runs，reviewer 没有任何 run。
-reviewer 那一组的 count(*) 和 count(r.id) 分别是？
-```
+"用户余额不足时不允许下单"这条规则应该写在哪一层？
 
-- A. 0 和 0
-- B. 1 和 0
-- C. 1 和 1
+- A. Controller
+- B. Service
+- C. Mapper
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。LEFT JOIN 补了一行 NULL：count(*) 数行得 1，count(r.id) 跳过 NULL 得 0。今天的输出是 ('reviewer', 1, 0, 0)。
+**正确答案：B**。业务规则放在 Service。Controller 只校验参数格式，Mapper 只执行 SQL。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-tokens 依次为 1200, 300, 5000, 800, 5000, 100
-rank() OVER (ORDER BY tokens DESC) 里 1200 排第几？
+@GetMapping("/{id}")
+public UserEntity get(...) { return mapper.selectById(id); }
+// 这样写最大的问题是？
 ```
 
-- A. 2
-- B. 3
+- A. 性能差
+- B. 把密码哈希等内部字段直接返回给前端
+- C. 编译不通过
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。两个 5000 并列第 1，rank 跳号，1200 是第 3；dense_rank 不跳号，是第 2。
+**正确答案：B**。Entity 和表字段一一对应，含敏感字段。应该转成 VO 再返回。
 
 </details>
 
 ### 3. 先作答
 
-想筛出"成功率低于 70% 的 Agent"，条件写在哪？
+项目里已经用 @RestControllerAdvice 配好了全局异常处理。Service 抛出 BizException(404, "用户不存在")，Controller 没写 try-catch，前端收到什么？
 
-- A. WHERE
-- B. HAVING
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。成功率是分组后的聚合结果，只能在 HAVING 里过滤。
-
-</details>
-
-### 4. 看代码，猜输出
-
-```python
-SELECT ..., row_number() OVER (...) AS rn FROM runs WHERE rn = 1
-这样写能取每组第一条吗？
-```
-
-- A. 能
-- B. 不能，WHERE 执行时 rn 还没算出来
+- A. 500 和一大段堆栈
+- B. {code:404, msg:"用户不存在"}
+- C. 空响应
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。窗口函数在 SELECT 阶段计算，晚于 WHERE，要套一层子查询再过滤 rn = 1。
+**正确答案：B**。@RestControllerAdvice 会拦截异常并转成统一结构，这是它存在的意义。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. GROUP BY 和窗口函数的区别？</summary>
+<details><summary>1. 为什么要分层？</summary>
 
-GROUP BY 把一组压成一行；窗口函数保留每一行，只是多算一列组内排名或累计值。
-
-</details>
-
-<details><summary>2. 怎么取每个 Agent 最近一次运行？</summary>
-
-子查询里 row_number() OVER (PARTITION BY agent_id ORDER BY id DESC)，外层取 rn = 1；PG 也可以用 DISTINCT ON。
+职责单一、方便测试和复用，换数据库或换接口形式时只改一层，上层依赖下层接口。
 
 </details>
 
-<details><summary>3. WHERE 和 HAVING 的区别？</summary>
+<details><summary>2. Entity、DTO、VO 的区别？</summary>
 
-WHERE 在分组前过滤行，不能用聚合函数；HAVING 在分组后过滤组。
+Entity 对应表结构；DTO 是接口入参，只收允许的字段；VO 是返回给前端的视图，脱敏、去掉内部字段。
+
+</details>
+
+<details><summary>3. 为什么推荐构造器注入？</summary>
+
+依赖可以是 final；测试时直接 new 传假实现；循环依赖启动时就暴露。
 
 </details>
 
 ## 动手任务
 
-在今天的数据上再写 3 条 SQL 并贴出结果：① 每个 Agent 的总 token、失败次数（用 CASE WHEN 或 PG 的 FILTER）；② 每个 Agent token 最多的那次 run（用窗口函数）；③ 按 id 顺序，每次 run 比上一次多用了多少 token（用 lag）。交付：一个 `sql/day37.sql` 和运行结果。
+在示例基础上给 `UserService` 加一个 `register(String name, String phone)`：手机号不是 11 位数字抛 `BizException(400, ...)`，手机号已存在抛 `BizException(409, ...)`，成功返回 VO。Mapper 改成用 `HashMap` 存数据并加 `insert` 方法。在 main 里用 `advice` 包住，测试成功、格式错、重复三种情况。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在练 SQL 的 JOIN、聚合和窗口函数。请你给我出 3 道 Agent 平台场景的 SQL 题（表结构：agents、runs(agent_id, status, tokens, created_at)），难度递增，最后一道要用到窗口函数。一次给一道，我写完 SQL 你再点评：结果对不对、有没有丢行、写法在 PostgreSQL 里能不能跑，只给提示不直接给答案。
+我按三层架构写了一段 Java 代码（粘贴在下面）。请按大厂 Code Review 的标准，只指出分层是否越界、对象是否混用、异常处理是否合理，每个问题说明原因，不要直接给出改好的代码：
+（粘贴代码）
 ```
 
 ## 完成标准（今天算学会的证据）

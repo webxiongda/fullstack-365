@@ -1,9 +1,8 @@
-学到的合并规则: ['st', 'est', 'ow', 'low', 'west', 'ne']
-newest  -> ['ne', 'west']  共 2 个 token
-lowest  -> ['low', 'est']  共 2 个 token
-slow    -> ['s', 'low']  共 2 个 token
-zoo     -> ['z', 'o', 'o']  共 3 个 token
-agent: 5 个字符, 5 个 UTF-8 字节
-智能体: 3 个字符, 9 个 UTF-8 字节
-裁剪前 4 条，估算 52 token
-裁剪后 2 条: ['你是 Yok', '接入 Red']
+header  = eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+payload = eyJzdWIiOiIxMDAxIiwiZXhwIjoxNzAwMDAwOTAwfQ
+payload 解码 = {"sub":"1001","exp":1700000900}
+① 正常校验：通过 {"sub":"1001","exp":1700000900}
+② 篡改 payload：签名无效，可能被篡改
+③ 16 分钟后：已过期
+④ 乱传：格式错误
+⑤ alg:none：算法不被接受（只认 HS256）：{"alg":"none","typ":"JWT"}

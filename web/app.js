@@ -124,15 +124,15 @@
   }
 
   // ---------- 状态 ----------
-  // 2026-12-12 路线从 Java 改为 Python + Agent：旧的课程、项目进度归档到 state.archive，不串到新课程；算法、求职、面试记录保留
-  const ROUTE = 'agent-v2';
+  // 2026-12-17 路线改为 Java 全栈 + AI 应用：旧的课程、项目进度归档到 state.archive，不串到新课程；算法、求职、面试记录保留
+  const ROUTE = 'fullstack-java-ai-v3';
   function migrate(s) {
     if (s.route === ROUTE) return s;
     const wrongIds = new Set(Object.values(s.wrongCards || {}));
     const old = Object.keys(s.done).length || Object.keys(s.quiz).length || Object.keys(s.proj).length || Object.keys(s.cards).length;
     if (old) {
       const custom = Object.fromEntries(Object.entries(s.custom).filter(([id]) => wrongIds.has(id)));
-      s.archive = { route: 'java-v1', at: today(), done: s.done, quiz: s.quiz, quizOk: s.quizOk, notes: s.notes, proj: s.proj, wrongCards: s.wrongCards, custom };
+      s.archive = { route: s.route || 'legacy', at: today(), done: s.done, quiz: s.quiz, quizOk: s.quizOk, notes: s.notes, proj: s.proj, wrongCards: s.wrongCards, custom };
     }
     s.done = {}; s.quiz = {}; s.quizOk = {}; s.notes = {}; s.proj = {}; s.wrongCards = {};
     for (const id of Object.keys(s.cards)) if (/^\d+-\d+$/.test(id) || wrongIds.has(id.slice(2))) delete s.cards[id];
@@ -385,20 +385,20 @@
 
   // ---------- 提示词 ----------
   const P = {
-    coach: (n, title) => `你是 AI 学习教练。学员是 7 年以上的高级前端 / 全栈（React / TypeScript），正在用 Python 补后端并深挖 Agent，目标是武汉 AI Agent 开发 / 平台研发岗。今天是第 ${n} 天，主题「${title}」。
+    coach: (n, title) => `你是 AI 学习教练。学员是 8 年以上的高级前端 / 全栈（React / TypeScript / Taro），在 140 万用户 C 端业务做多端合一和 JSBridge，正在补 Java 全栈与 AI 应用，目标是腾讯等大厂的资深全栈 / AI 应用研发岗。今天是第 ${n} 天，主题「${title}」。
 规则：用中文，回答简短；学员提问时先给提示，引导他自己想出来，不要直接给完整答案；需要讲解时按"一句话结论 → 生活比喻 → 和 JS/TS 对比"的顺序；可以主动出题检验他的理解。`,
-    teach: (n, d) => `你是 AI 学习教练，现在给学员讲第 ${n} 天的课：「${d.title}」（所在单元：${d.theme}）。学员是 7 年以上的高级前端 / 全栈，正在用 Python 补后端并深挖 Agent，目标武汉 AI Agent 开发 / 平台研发岗。
+    teach: (n, d) => `你是 AI 学习教练，现在给学员讲第 ${n} 天的课：「${d.title}」（所在单元：${d.theme}）。学员是 8 年以上的高级前端 / 全栈（React / TypeScript / Taro），在 140 万用户 C 端业务做多端合一和 JSBridge，正在补 Java 全栈与 AI 应用，目标是腾讯等大厂的资深全栈 / AI 应用研发岗。
 请按这个结构讲，整体控制在 900 字以内：
 1. 一句话说清（加粗关键词）
 2. 一个生活比喻
 3. 和 JS / TS 的对比（表格）
-4. 最小可运行示例（Python 3.12，优先只用标准库，不超过 30 行）和它的输出；不确定的 API 或输出要明确说明"请运行确认"
+4. 最小可运行示例（按当天主题用 Java 21 / Python 3.12 / Node，优先只用标准库，不超过 30 行）和它的输出；不确定的 API 或输出要明确说明"请运行确认"
 5. 面试常问的 2 个问题（只列问题）
 6. 3 道检验题（猜输出或概念题），只出题不给答案
 讲完后等学员作答，再逐题判断对错并解释。之后学员的提问，先给提示再给答案。`,
-    algo: p => `你是算法教练。题目：LeetCode ${p.id}. ${p.name}（https://leetcode.cn/problems/${p.slug}/），题型：${p.group}。学员用 Python 做题。
+    algo: p => `你是算法教练。题目：LeetCode ${p.id}. ${p.name}（https://leetcode.cn/problems/${p.slug}/），题型：${p.group}。学员用 Java 做题。
 规则：绝不直接给完整代码。分三级提示：第 1 级只点出题型和思路方向；学员说"再给提示"才给第 2 级（关键数据结构和步骤）；第 3 级给伪代码。学员贴代码时，只指出 bug 的位置和原因，并问他打算怎么改。做完后让他说出时间和空间复杂度。`,
-    review: (w, m) => `你是资深 AI Agent 平台工程师，正在做 Code Review。这是主线项目「YokeAgent / YokeDev」的里程碑 M${w}「${m.t}」（${m.s}）。
+    review: (w, m) => `你是资深全栈 / AI 应用面试官，正在做 Code Review。这是主线项目「YokeAgent + 140 万用户业务」的里程碑 M${w}「${m.t}」（${m.s}）。
 交付物：${m.g}
 验收标准：${m.a.map((x, i) => `${i + 1}. ${x}`).join('；')}
 学员会贴出代码、diff 或实现说明。请按顺序输出：① 是否满足每条验收标准 ② 问题清单（按严重程度，写出位置和原因）③ 面试官可能追问的 3 个问题。不要直接给出改好的完整代码。`,
@@ -453,7 +453,7 @@
           <span class="sub" style="margin-left:8px">完成课程或记录算法时自动打卡</span>
           <div class="cal">${Array.from({ length: 28 }, (_, i) => { const day = addDays(today(), i - 27); return `<span class="${state.checkins.includes(day) ? 'on' : ''}" title="${day}"></span>`; }).join('')}</div></div>
         <div class="card"><h3>下一个里程碑 · 第 ${next.day} 天</h3><p style="margin:0 0 10px">${esc(next.text)}</p>
-          <div class="sub">求职：${state.jobs.length ? `${state.jobs.filter(j => !['offer', 'fail', 'prep'].includes(j.stage)).length} 个进行中，${state.jobs.filter(j => j.stage === 'offer').length} 个 Offer` : (d.week >= 40 ? '正式投递阶段，去"求职"页记录' : d.week >= 26 ? '可以先投 2～3 家非首选公司拿反馈，去"求职"页记录' : '第 26 周先投 2～3 家拿反馈，第 40 周正式投递；之前先在"面试"页练习')}</div></div>
+          <div class="sub">求职：${state.jobs.length ? `${state.jobs.filter(j => !['offer', 'fail', 'prep'].includes(j.stage)).length} 个进行中，${state.jobs.filter(j => j.stage === 'offer').length} 个 Offer` : (d.week >= 48 ? '正式投递阶段，去"求职"页记录' : d.week >= 40 ? '可以投 2～3 家非首选大厂拿反馈，去"求职"页记录' : '先在第 40 周试投、第 48 周正式投递；之前先在"面试"页练习')}</div></div>
       </div>`;
     },
     bind() { const ck = $('#checkin'); if (ck) ck.onclick = () => { checkin(); save(); route(true); toast('已打卡'); }; },
@@ -578,7 +578,7 @@
         const code = L.code ? `<div class="card"><h3>④ 代码 Demo · ${esc(L.code.file)}（先看懂，再去 VS Code 自己敲）</h3>
           ${L.hideCode ? `<div class="out hide" id="codeBox" data-keep="code"><pre><code>${esc(L.code.src)}</code></pre><div class="reveal"><button id="revealCode">先自己写 20 分钟，写不出来再看参考代码</button></div></div>` : `<pre><code>${esc(L.code.src)}</code></pre>`}
           <div class="sub">运行：</div><pre>${esc(L.code.run)}</pre>
-          ${L.code.verified === false ? `<div class="vwarn">⚠️ 这段代码需要：${esc(L.code.env || '额外环境')}。下面是<b>预期输出</b>，请自己运行确认。</div>` : '<div class="vok">✅ 已在 Python 3.12 / Node 实际运行，下面是真实输出</div>'}
+          ${L.code.verified === false ? `<div class="vwarn">⚠️ 这段代码需要：${esc(L.code.env || '额外环境')}。下面是<b>预期输出</b>，请自己运行确认。</div>` : '<div class="vok">✅ 已在 JDK 21 / Python 3.12 / Node 实际运行，下面是真实输出</div>'}
           <div class="vsc"><b>💻 在 VS Code / 终端里敲一遍</b>（在仓库根目录运行）
             <div class="row"><code>node study-days/day.js ${n}</code><span class="sub">打开 Day${pad} 文件夹 + 练习文件</span><button data-copy="node study-days/day.js ${n}">复制</button></div>
             <div class="row"><code>node study-days/day.js ${n} check</code><span class="sub">运行你的代码，和 expected.txt 逐行比对</span><button data-copy="node study-days/day.js ${n} check">复制</button></div>
@@ -728,7 +728,7 @@ node study-days/day.js status       # 总进度 + 各阶段进度
       ${at.p ? `<div class="card today-algo"><h3>${at.redo ? '🔁 今天先重做这道' : '🆕 今天这道'}</h3>
         <h2><a href="https://leetcode.cn/problems/${at.p.slug}/" target="_blank" rel="noopener">${at.p.id}. ${esc(at.p.name)} ↗</a> <span class="lv lv-${at.p.lv}">${{ E: '简单', M: '中等', H: '困难' }[at.p.lv]}</span></h2>
         <div class="sub">${esc(at.p.group)}：${esc(at.p.tip)}</div>
-        <ol class="sub"><li>先自己想 15 分钟，写不出来再要提示</li><li>用 Python 提交通过后，回来记录结果</li><li>能说出时间和空间复杂度才算做完</li></ol>
+        <ol class="sub"><li>先自己想 15 分钟，写不出来再要提示</li><li>用 Java 提交通过后，回来记录结果</li><li>能说出时间和空间复杂度才算做完</li></ol>
         <div class="row">${btns(at.p)}</div>
         <div style="margin-top:14px">${AI.ready() ? `<div id="algoChat"><button id="algoHint">问 AI 要提示（不给答案）</button></div>` : Chat.fallback(P.algo(at.p))}</div></div>`
         : '<div class="card"><h2>🎉 100 道都做过了，按重做队列继续巩固</h2></div>'}
@@ -762,11 +762,11 @@ node study-days/day.js status       # 总进度 + 各阶段进度
         const ws = PROJ.M.slice(s.weeks[0] - 1, s.weeks[1]), done = ws.filter((_, i) => projOf(s.weeks[0] + i).status === 'done').length;
         return `<div class="stg" style="--c:${s.color}"><b>${esc(s.name)}</b><i>第 ${s.weeks[0]}～${s.weeks[1]} 周 · ${done} / ${ws.length}</i><div class="bar"><i style="width:${done / ws.length * 100}%;background:${s.color}"></i></div><span class="sub">${esc(s.desc)}</span></div>`;
       }).join('');
-      return `<div class="card"><h1>主线项目：YokeAgent + YokeDev</h1>
+      return `<div class="card"><h1>主线项目：YokeAgent + 140 万用户业务</h1>
         <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">每个项目日完成 <b>1 个里程碑</b>，52 个里程碑 = 一个能写进简历、能现场演示的<b>真项目</b></div></div></div>
         <div class="stgs">${stages}</div>
         <h3 style="margin-top:16px">一句话项目简介（模拟面试"项目深挖"会用到）</h3>
-        <textarea id="projDesc" aria-label="一句话项目简介" placeholder="例如：YokeAgent 企业级多 Agent 执行平台，React + FastAPI + LangGraph + PostgreSQL/pgvector + MCP，支持断点续跑、人工审批、全链路 Trace，评测成功率从 62% 提升到 85%">${esc(state.projDesc)}</textarea></div>
+        <textarea id="projDesc" aria-label="一句话项目简介" placeholder="例如：YokeAgent 生产级 AI 应用平台，React/Taro + Spring Boot + Spring AI + Python FastAPI Sidecar + PostgreSQL/pgvector + LangGraph + MCP；支持流式多端、工具权限、断点续跑、人工审批、全链路 Trace，评测成功率从 62% 提升到 85%">${esc(state.projDesc)}</textarea></div>
       ${PROJ.STAGES.map(s => `<div class="phase-head"><h2 style="color:${s.color}">${esc(s.name)}</h2><span class="sub">${esc(s.desc)}</span></div><div class="card">
         ${PROJ.M.slice(s.weeks[0] - 1, s.weeks[1]).map((m, i) => {
           const w = s.weeks[0] + i, ps = projOf(w), link = safeUrl(ps.link);
@@ -812,7 +812,7 @@ node study-days/day.js status       # 总进度 + 各阶段进度
   };
 
   // ===== 模拟面试 =====
-  let ivSetup = { type: 'project', round: 'r1', company: '小米' };
+  let ivSetup = { type: 'project', round: 'r1', company: '腾讯' };
   views.interview = {
     html(arg) {
       if (arg && IV.TYPES.some(t => t.id === arg)) ivSetup.type = arg;
@@ -898,11 +898,11 @@ node study-days/day.js status       # 总进度 + 各阶段进度
         <div class="vis"><div class="tldr"><div class="tag">一句话说清</div><div class="say">每次投递和面试都<b>记下来</b>，被问倒的题<b>一键变成复习卡</b></div></div></div>
         <div class="funnel">${S.map(s => `<div style="--c:${s.color}"><b>${count(s.id)}</b><span>${s.name}</span></div>`).join('')}</div>
         <h3 style="margin-top:16px">新增投递</h3>
-        <div class="jform"><input type="text" id="jCo" aria-label="公司" placeholder="公司（必填）"><input type="text" id="jPos" aria-label="岗位" placeholder="岗位，例如 AI Agent 开发 / AI 应用全栈">
+        <div class="jform"><input type="text" id="jCo" aria-label="公司" placeholder="公司（必填）"><input type="text" id="jPos" aria-label="岗位" placeholder="岗位，例如 资深全栈 / AI 应用研发">
           <select id="jCh" aria-label="投递渠道">${IV.CHANNELS.map(c => `<option>${c}</option>`).join('')}</select>
           <select id="jSt" aria-label="投递阶段">${S.map(s => `<option value="${s.id}" ${s.id === 'applied' ? 'selected' : ''}>${s.name}</option>`).join('')}</select>
           <button class="primary" id="jAdd">添加</button></div>
-        ${curWeek() < 26 ? '<p class="sub">计划第 26 周先投 2～3 家拿反馈，第 40 周正式投递。现在可以先把小米、金山办公、金山云等目标公司记成"准备中"，每周研究几个岗位要求。</p>' : ''}</div>
+        ${curWeek() < 40 ? '<p class="sub">计划第 40 周试投 2～3 家非首选大厂拿反馈，第 48 周正式投递。现在可以先把腾讯、阿里、字节等目标公司记成"准备中"，每周研究几个岗位要求。</p>' : ''}</div>
       ${S.filter(s => count(s.id)).map(s => `<div class="phase-head"><h2 style="color:${s.color}">${s.name} · ${count(s.id)}</h2></div><div class="card">
         ${state.jobs.filter(j => j.stage === s.id).map(j => `<details class="job" data-keep="job-${esc(j.id)}"><summary><b>${esc(j.company)}</b><span>${esc(j.pos || '')}</span><span class="sub">${esc(j.channel)} · ${j.date}</span></summary>
           <div class="row" style="margin:8px 0"><label>阶段 <select class="jStage" aria-label="投递阶段" data-id="${j.id}">${S.map(x => `<option value="${x.id}" ${x.id === j.stage ? 'selected' : ''}>${x.name}</option>`).join('')}</select></label>
@@ -1042,8 +1042,8 @@ node study-days/day.js status       # 总进度 + 各阶段进度
           <tr><th>第 1～5 天 · 课程日</th><td>1 小时课（动画 / 大图 + 讲解 + 猜输出 + 动手 + 闭卷总结）+ 可选 1 道 Hot 100 算法（约 20 分钟，每周至少 3 道）</td></tr>
           <tr><th>第 6 天 · 项目日</th><td>3 小时，完成一个项目里程碑，提交 GitHub 并让 AI review</td></tr>
           <tr><th>第 7 天 · 复盘日</th><td>2 小时，闭卷周测 + 复习卡 + 一轮 AI 模拟面试，薄弱点进复习卡</td></tr></table>
-          <h2 style="margin-top:16px">为什么先打 AI 全栈基本盘，再深挖 Agent</h2>
-          <p>你有 7 年以上前端经验，缺的是后端和 AI 工程能力。前 16 周用 Python 补后端，做出能上线的 RAG 知识库和模型网关，这时已经是能投 AI 应用全栈岗的保底状态；之后 36 周在同一个项目上深挖 Agent Runtime、MCP、LangGraph、多 Agent 和工程化，冲 AI Agent 开发 / 平台研发岗。从武汉的招聘样本看，Agent 岗位的薪资上限高于普通 AI 应用岗，但它要求的后端和工程化能力必须先有。主语言选 Python，是因为目标岗位的招聘要求普遍写的是 Python。</p></div>`;
+          <h2 style="margin-top:16px">为什么先 Java 站稳，再补 Python 双栈</h2>
+          <p>你有 8 年以上前端经验，又在 140 万用户 C 端核心业务，缺的不是页面能力，而是后端生产力和 AI 工程化。Q1 先用公司真实业务把 Java、Spring Boot、MySQL、Redis、事务、并发、MQ 和线上排障练到能独立交付；Q2 用 Spring AI + RAG + 可控 Agent 做出一个真实上线的 AI 项目；Q3 再补 Python FastAPI + LangGraph Sidecar，形成 Java 扛业务、Python 扛 AI 编排的双栈架构；Q4 集中算法、系统设计和面试，冲腾讯等大厂资深全栈 / AI 应用研发岗。</p></div>`;
     },
   };
 

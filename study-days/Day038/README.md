@@ -1,21 +1,21 @@
-# Day 038 · 索引、EXPLAIN 与慢查询
+# Day 038 · 拦截器、过滤器与 CORS
 
-> 第 6 周 · PostgreSQL 与 ORM ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-20（周三） ｜ 类型：课程日
+> 第 6 周 · Spring Boot 分层与接口规范 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-27（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会建联合索引，能读懂执行计划，说出索引失效的常见原因和慢查询排查步骤
+**今天学完你要能做到**：分清过滤器和拦截器的执行顺序和用途，看懂 CORS 预检，能解释"为什么接口报跨域错误"
 
-**为什么值得学**：Step 表是 YokeAgent 增长最快的表，回放、分页都靠索引；"索引为什么没生效"是数据库面试必问题
+**为什么值得学**："过滤器和拦截器的区别"是 Spring 必考题；前后端联调时 80% 的跨域问题出在预检请求被拦了
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 联合索引的最左前缀是什么意思？
-2. 索引失效的常见原因？
-3. 慢查询怎么排查？
+1. 过滤器和拦截器的区别？
+2. 什么时候触发 CORS 预检？
+3. 接口报 CORS error 但后端配了跨域，常见原因？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,65 +23,71 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 索引 | 按某些列排好序的"目录"，查找时不用翻全表 |
-| B-Tree | 最常用的索引结构，适合等值、范围和排序查询 |
-| 联合索引 | 多列一起建的索引，先按第一列排，第一列相同再按第二列排 |
-| 最左前缀 | 联合索引只有从最左边的列开始用才有效 |
-| 覆盖索引 | 要查的列都在索引里，不用回表读整行 |
-| 执行计划 | 数据库打算怎么执行这条 SQL：全表扫描还是走索引、要不要额外排序 |
+| Servlet | Java 处理 HTTP 请求的标准接口，Tomcat 按它调用你的代码 |
+| Tomcat | 见第 31 天：Spring Boot 内嵌的 Web 服务器 |
+| DispatcherServlet | Spring MVC 的总入口 Servlet，把请求分发给 Controller |
+| handler | 这次请求要执行的那个 Controller 方法 |
+| AOP | 面向切面：不改原方法，在它前后插入通用逻辑，类似包一层高阶函数 |
 
-**先说结论**：索引就是一本书的目录。`(run_id, seq)` 联合索引相当于"先按章、再按节"排好的目录：查"第 42 章的所有节，按节排序"直接翻到位；只查"所有章的第 3 节"，目录帮不上忙。判断索引有没有用，不靠猜，看执行计划。
+#### 核心讲解
 
-#### 今天输出的执行计划怎么读
-
-| SQLite 输出 | 意思 | PG 里对应 |
-| --- | --- | --- |
-| SCAN steps | 全表扫描，2 万行都看一遍 | Seq Scan |
-| USE TEMP B-TREE FOR ORDER BY | 查完再额外排一次序 | Sort |
-| SEARCH ... USING INDEX | 走索引直接定位 | Index Scan |
-| USING COVERING INDEX | 只读索引就够了，不回表 | Index Only Scan |
-
-加了 `(run_id, seq)` 之后，① 的全表扫描和额外排序都消失了，因为索引里同一个 run_id 下的 seq 本来就是排好序的。
-
-#### PG 的 EXPLAIN ANALYZE（示例）
+先说结论：**请求先过 Filter，再进 DispatcherServlet，再过 Interceptor，最后才到 Controller**。前端类比：Koa 的洋葱模型中间件，进来时依次执行，出去时倒序执行。
 
 ```
-EXPLAIN ANALYZE SELECT seq, action FROM steps WHERE run_id = 42 ORDER BY seq;
-
--- 加索引前（示例，数字随机器和数据量变化）
-Sort  (cost=377.03..377.08 rows=20 width=12) (actual time=2.1..2.1 rows=20 loops=1)
-  Sort Key: seq
-  ->  Seq Scan on steps  (cost=0.00..376.60 rows=20 width=12) (actual time=0.02..2.0 rows=20 loops=1)
-        Filter: (run_id = 42)
-        Rows Removed by Filter: 19980
--- 加索引后
-Index Scan using idx_steps_run_seq on steps  (cost=0.29..8.64 rows=20 width=12) (actual time=0.01..0.02 rows=20 loops=1)
-  Index Cond: (run_id = 42)
+请求 → Filter1 → Filter2 → DispatcherServlet → Interceptor.preHandle → Controller
+响应 ← Filter1 ← Filter2 ← afterCompletion（倒序）     ← postHandle      ←
 ```
 
-- `EXPLAIN` 只给估算；`EXPLAIN ANALYZE` 会**真的执行**，给出实际耗时和行数。对 UPDATE / DELETE 用 ANALYZE 要包在 `BEGIN; ... ROLLBACK;` 里。
-- 重点看三样：有没有 Seq Scan 扫大表、`Rows Removed by Filter` 是不是很大、估算 rows 和实际 rows 差得多不多（差很多就跑一次 `ANALYZE steps` 更新统计信息）。
-
-#### 索引失效的常见原因
-
-| 写法 | 为什么用不上 | 改法 |
+|  | Filter 过滤器 | Interceptor 拦截器 |
 | --- | --- | --- |
-| WHERE seq = 3（索引是 run_id, seq） | 跳过了最左列 | 单独给 seq 建索引，或调整列顺序 |
-| WHERE run_id + 0 = 42、WHERE lower(name) = 'x' | 对索引列做了运算，目录里没有运算后的值 | 把运算挪到等号右边，或建表达式索引 |
-| WHERE name LIKE '%bot' | 前面是通配符，没法按目录顺序找 | 前缀匹配 'bot%'，或用全文检索 / pg_trgm |
-| 列是 text，条件传了数字 | 隐式类型转换 | 参数类型和列类型一致 |
-| WHERE status = 'succeeded'，九成都是这个值 | 区分度太低，优化器认为全表扫更快 | 不一定是坏事；可以用部分索引 WHERE status = 'failed' |
+| 属于谁 | Servlet 规范，Tomcat 调用 | Spring MVC，DispatcherServlet 调用 |
+| 拦截范围 | 所有请求，包括静态资源 | 只拦进入 Spring MVC 的请求 |
+| 能拿到什么 | request / response | 还能拿到要执行的 Controller 方法（handler） |
+| 典型用途 | CORS、字符编码、请求日志、XSS 过滤 | 登录校验、权限判断、接口限流 |
 
-#### 慢查询怎么排查
+拦截器有三个钩子：`preHandle` 进 Controller 前，返回 false 就中断；`postHandle` 在 Controller 正常返回后、写响应前；`afterCompletion` 整个请求结束时收尾，出异常也会执行。多个拦截器时 preHandle 按注册顺序，postHandle 和 afterCompletion 倒序。**某个拦截器的 preHandle 返回 false**：它自己和后面的拦截器都不再执行，Controller 和所有 postHandle 都跳过，只有**前面已经返回 true 的拦截器**会倒序执行 afterCompletion。
 
-1. 打开慢日志：`log_min_duration_statement = 200`（毫秒），或者装 `pg_stat_statements` 看总耗时排名。
-2. 拿到 SQL，`EXPLAIN (ANALYZE, BUFFERS)` 看计划。
-3. 对症处理：缺索引就加；深分页 `OFFSET 100000` 改成游标分页 `WHERE id < 上一页最后一个 id`；ORM 的 N+1 改成预加载（明天讲）。
-4. 线上大表建索引用 `CREATE INDEX CONCURRENTLY`，不锁写入。
+如果要拿到方法参数的值、对方法做增强，用 AOP 切面，那是更靠里的一层。
 
-索引不是越多越好：每次写入都要更新所有索引，Step 表这种写多的表只建真正用得上的。
+**CORS 跨域**：浏览器的同源策略要求协议、域名、端口都一样。前端 `localhost:5173` 调后端 `localhost:8080` 就是跨域。
 
-**面试这样答：**索引是按列排好序的 B-Tree，联合索引遵循最左前缀，先按第一列排、再按第二列排，所以 (run_id, seq) 能同时满足按 run_id 过滤和按 seq 排序。判断索引是否生效看 EXPLAIN，PG 里用 EXPLAIN ANALYZE 看实际行数和耗时。常见失效原因有：跳过最左列、对索引列做运算或函数、前导通配符 LIKE、隐式类型转换、区分度太低。排查慢查询我会先用 pg_stat_statements 找出最耗时的 SQL，再看执行计划，对症加索引、改游标分页或消除 N+1。
+- **简单请求**（GET / POST + 普通 Content-Type + 没有自定义头）：直接发，浏览器看响应头里有没有 `Access-Control-Allow-Origin`。
+- **预检请求**：带了 `Authorization` 头、`Content-Type: application/json`、用 PUT / DELETE 时，浏览器先发一个 **OPTIONS** 问服务器"允许吗"，服务器回 204 和允许的源、方法、头，才发正式请求。`Max-Age` 让浏览器缓存预检结果。
+- **带 Cookie** 时 `Allow-Credentials: true`，而且 Allow-Origin 不能写 `*`，必须写具体域名。浏览器规范禁止这种组合；Spring 也会提前拦住：`allowCredentials(true)` 配 `allowedOrigins("*")` 时，处理跨域请求的那一刻抛 `IllegalArgumentException`（请求返回 500），需要多个域名时改用 `allowedOriginPatterns`。
+- **最常见的坑**：登录拦截器把 OPTIONS 请求当成未登录返回 401，预检失败，前端控制台只显示"CORS error"。解决：CORS 放在最前面的 Filter 处理，或拦截器里放行 OPTIONS。
+
+```
+@Configuration
+public class WebConfig implements WebMvcConfigurer {
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(new AuthInterceptor())
+                .addPathPatterns("/api/**").excludePathPatterns("/api/login");
+    }
+    @Override
+    public void addCorsMappings(CorsRegistry registry) {
+        registry.addMapping("/api/**")
+                .allowedOrigins("https://app.bear.com")
+                .allowedMethods("GET", "POST", "PUT", "DELETE")
+                .allowCredentials(true).maxAge(3600);
+    }
+}
+
+public class AuthInterceptor implements HandlerInterceptor {
+    @Override
+    public boolean preHandle(HttpServletRequest req, HttpServletResponse resp, Object handler) {
+        if ("OPTIONS".equals(req.getMethod())) return true;   // 预检请求放行
+        if (req.getHeader("Authorization") == null) { resp.setStatus(401); return false; }
+        return true;
+    }
+}
+```
+
+下面的代码模拟了这条链路：拦截器 preHandle 放行后依次执行 Controller、postHandle、afterCompletion；preHandle 返回 false 时这三步都不执行。
+
+开发期也可以用 Vite 的 `server.proxy` 把请求转发到后端，浏览器看到的是同源，就没有跨域问题；生产环境常在 Nginx 或网关统一处理。
+
+**面试这样答：**过滤器是 Servlet 规范的，在 DispatcherServlet 之前执行，拦所有请求，适合做 CORS、编码、日志；拦截器是 Spring MVC 的，在 DispatcherServlet 之后、Controller 之前执行，能拿到要执行的方法，适合做登录和权限校验。执行顺序是 Filter、preHandle、Controller、postHandle、afterCompletion，多个拦截器的 afterCompletion 倒序。跨域时浏览器会对带 Authorization 或 JSON 的请求先发 OPTIONS 预检，我会把 CORS 放在最前面处理，拦截器放行 OPTIONS，避免预检被拦成 401。
 
 ## 代码：一行一行敲
 
@@ -90,8 +96,8 @@ Index Scan using idx_steps_run_seq on steps  (cost=0.29..8.64 rows=20 width=12) 
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day38_index_explain.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `WebChain.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -102,180 +108,213 @@ node study-days/day.js 38 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day38_index_explain.py
+java WebChain.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 15 | `def plan()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-"""索引与 EXPLAIN：同一条查询，加索引前后执行计划的变化"""
-import sqlite3
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 4～12 行
+#### 第 2 段 · 原文件第 3～4 行
 
-```python
-conn = sqlite3.connect(":memory:")
-conn.execute("""CREATE TABLE steps (
-    id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, seq INTEGER NOT NULL,
-    action TEXT NOT NULL)""")
-# 造 1000 个 run，每个 20 步，共 2 万行
-conn.executemany(
-    "INSERT INTO steps (run_id, seq, action) VALUES (?, ?, ?)",
-    [(r, s, "tool" if s % 2 else "llm") for r in range(1, 1001) for s in range(1, 21)],
-)
+```java
+public class WebChain {
+    record Req(String method, String path, Map<String, String> headers) {}
 ```
 
-#### 第 3 段 · 原文件第 15～17 行
+#### 第 3 段 · 原文件第 6～8 行
 
-```python
-def plan(title: str, sql: str) -> None:
-    rows = conn.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
-    print(f"{title}\n  " + "\n  ".join(r[3] for r in rows))
+```java
+    interface Chain { void next(Req r, List<String> log); }
+    interface Filter { void doFilter(Req r, List<String> log, Chain chain); }
+    interface Interceptor { boolean preHandle(Req r, List<String> log); void postHandle(List<String> log); void afterCompletion(List<String> log); }
 ```
 
-#### 第 4 段 · 原文件第 20～21 行
+#### 第 4 段 · 原文件第 10 行
 
-```python
-REPLAY = "SELECT seq, action FROM steps WHERE run_id = 42 ORDER BY seq"
-plan("① 回放某个 run（无索引）", REPLAY)
+```java
+    static final Set<String> ALLOWED = Set.of("http://localhost:5173", "https://app.bear.com");
 ```
 
-#### 第 5 段 · 原文件第 23～28 行
+#### 第 5 段 · 原文件第 12～27 行
 
-```python
-conn.execute("CREATE INDEX idx_steps_run_seq ON steps (run_id, seq)")
-plan("② 加联合索引 (run_id, seq) 后", REPLAY)
-plan("③ 只查索引里有的列：覆盖索引", "SELECT seq FROM steps WHERE run_id = 42")
-plan("④ 跳过最左列，只按 seq 查", "SELECT * FROM steps WHERE seq = 3")
-plan("⑤ 对索引列做运算", "SELECT * FROM steps WHERE run_id + 0 = 42")
-plan("⑥ 范围查询", "SELECT * FROM steps WHERE run_id BETWEEN 10 AND 12")
+```java
+    // CORS 过滤器：必须排在最前面，预检请求在这里直接返回，不往后走
+    static Filter cors = (r, log, chain) -> {
+        String origin = r.headers().get("Origin");
+        if (origin != null && !ALLOWED.contains(origin)) { log.add("CorsFilter: 403 不在白名单 " + origin); return; }
+        boolean preflight = r.method().equals("OPTIONS") && r.headers().containsKey("Access-Control-Request-Method");
+        if (preflight) { log.add("CorsFilter: 预检 204，Allow-Origin=" + origin + "，Max-Age=3600"); return; }
+        if (origin != null) log.add("CorsFilter: 加响应头 Allow-Origin=" + origin);
+        chain.next(r, log);
+    };
+    // 日志过滤器：前后包住后面的所有逻辑，像洋葱
+    static Filter logging = (r, log, chain) -> {
+        log.add("LogFilter: 进入 " + r.method() + " " + r.path());
+        chain.next(r, log);
+        log.add("LogFilter: 离开");
+    };
+    // 登录拦截器：在 Spring MVC 里，能拿到要调用的 Controller 方法
 ```
 
-#### 第 6 段 · 原文件第 30～31 行
+#### 第 6 段 · 原文件第 28～36 行
 
-```python
-print("回放结果前 3 步:", conn.execute(REPLAY).fetchall()[:3])
-print("总行数:", conn.execute("SELECT count(*) FROM steps").fetchone()[0])
+```java
+    static Interceptor auth = new Interceptor() {
+        public boolean preHandle(Req r, List<String> log) {
+            boolean ok = r.headers().containsKey("Authorization");
+            log.add("AuthInterceptor.preHandle: " + (ok ? "放行" : "401 未登录"));
+            return ok;
+        }
+        public void postHandle(List<String> log) { log.add("AuthInterceptor.postHandle: Controller 正常返回后"); }
+        public void afterCompletion(List<String> log) { log.add("AuthInterceptor.afterCompletion: 收尾，出异常也会执行"); }
+    };
+```
+
+#### 第 7 段 · 原文件第 38～44 行
+
+```java
+    // 模拟 DispatcherServlet：preHandle → Controller → postHandle → afterCompletion
+    static void dispatch(Req r, List<String> log) {
+        if (!auth.preHandle(r, log)) return; // preHandle 返回 false：Controller、postHandle 都不执行
+        log.add("OrderController.list() 执行业务");
+        auth.postHandle(log);
+        auth.afterCompletion(log);
+    }
+```
+
+#### 第 8 段 · 原文件第 46～57 行
+
+```java
+    // 过滤器链：用下标递归，最后一个过滤器之后进入 DispatcherServlet
+    static void run(List<Filter> filters, Req r) {
+        List<String> log = new ArrayList<>();
+        Chain[] chain = new Chain[1];
+        int[] i = {0};
+        chain[0] = (req, l) -> {
+            if (i[0] < filters.size()) filters.get(i[0]++).doFilter(req, l, chain[0]);
+            else dispatch(req, l);
+        };
+        chain[0].next(r, log);
+        log.forEach(s -> System.out.println("  " + s));
+    }
+```
+
+#### 第 9 段 · 原文件第 59～71 行
+
+```java
+    public static void main(String[] args) {
+        List<Filter> filters = List.of(cors, logging);
+        String web = "http://localhost:5173";
+        System.out.println("① 浏览器预检 OPTIONS");
+        run(filters, new Req("OPTIONS", "/api/orders", Map.of("Origin", web, "Access-Control-Request-Method", "POST")));
+        System.out.println("② 带 token 的正式请求");
+        run(filters, new Req("GET", "/api/orders", Map.of("Origin", web, "Authorization", "Bearer t1")));
+        System.out.println("③ 没带 token");
+        run(filters, new Req("GET", "/api/orders", Map.of("Origin", web)));
+        System.out.println("④ 陌生域名");
+        run(filters, new Req("GET", "/api/orders", Map.of("Origin", "https://evil.com")));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-① 回放某个 run（无索引）
-  SCAN steps
-  USE TEMP B-TREE FOR ORDER BY
-② 加联合索引 (run_id, seq) 后
-  SEARCH steps USING INDEX idx_steps_run_seq (run_id=?)
-③ 只查索引里有的列：覆盖索引
-  SEARCH steps USING COVERING INDEX idx_steps_run_seq (run_id=?)
-④ 跳过最左列，只按 seq 查
-  SCAN steps
-⑤ 对索引列做运算
-  SCAN steps
-⑥ 范围查询
-  SEARCH steps USING INDEX idx_steps_run_seq (run_id>? AND run_id<?)
-回放结果前 3 步: [(1, 'tool'), (2, 'llm'), (3, 'tool')]
-总行数: 20000
+① 浏览器预检 OPTIONS
+  CorsFilter: 预检 204，Allow-Origin=http://localhost:5173，Max-Age=3600
+② 带 token 的正式请求
+  CorsFilter: 加响应头 Allow-Origin=http://localhost:5173
+  LogFilter: 进入 GET /api/orders
+  AuthInterceptor.preHandle: 放行
+  OrderController.list() 执行业务
+  AuthInterceptor.postHandle: Controller 正常返回后
+  AuthInterceptor.afterCompletion: 收尾，出异常也会执行
+  LogFilter: 离开
+③ 没带 token
+  CorsFilter: 加响应头 Allow-Origin=http://localhost:5173
+  LogFilter: 进入 GET /api/orders
+  AuthInterceptor.preHandle: 401 未登录
+  LogFilter: 离开
+④ 陌生域名
+  CorsFilter: 403 不在白名单 https://evil.com
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-只有联合索引 (run_id, seq)
-SELECT * FROM steps WHERE seq = 3
-执行计划是？
-```
+前端 fetch 带了 Authorization 头请求跨域接口，浏览器会先发什么？
 
-- A. SEARCH ... USING INDEX
-- B. SCAN steps（全表扫描）
+- A. 直接发 GET
+- B. 先发 OPTIONS 预检
+- C. 先发 HEAD
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。跳过了最左列 run_id，违反最左前缀。今天的输出 ④ 是 SCAN steps。
+**正确答案：B**。自定义请求头会触发预检，服务器同意后浏览器才发正式请求。
 
 </details>
 
 ### 2. 先作答
 
-WHERE run_id + 0 = 42 能用上 run_id 的索引吗？
+拦截器 A、B 依次注册，afterCompletion 的执行顺序是？
 
-- A. 能
-- B. 不能
+- A. A → B
+- B. B → A
+- C. 不确定
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。对索引列做运算后，目录里没有运算结果，只能全表扫描。今天的输出 ⑤ 是 SCAN steps。
+**正确答案：B**。preHandle 按注册顺序，afterCompletion 倒序，和洋葱模型一样。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-SELECT seq FROM steps WHERE run_id = 42
-为什么计划里出现 COVERING INDEX？
-```
+allowCredentials(true) 同时 allowedOrigins("*")，会怎样？
 
-- A. 因为数据量小
-- B. 要查的 seq 和条件 run_id 都在索引里，不用回表
+- A. 所有域名都能带 Cookie 访问
+- B. Spring 处理跨域请求时抛 IllegalArgumentException，必须写具体域名或改用 allowedOriginPatterns
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。覆盖索引只读索引就能返回结果，PG 里叫 Index Only Scan。
-
-</details>
-
-### 4. 先作答
-
-对一条 DELETE 语句直接执行 EXPLAIN ANALYZE 会怎样？
-
-- A. 只显示计划，不删除
-- B. 真的会删除数据
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。EXPLAIN ANALYZE 会实际执行语句。要在 BEGIN; ... ROLLBACK; 里执行。
+**正确答案：B**。规范禁止带凭证时用通配符。Spring 在处理跨域请求、校验 CORS 配置时直接抛 IllegalArgumentException，请求返回 500，轮不到浏览器拒绝。需要多个域名时用 allowedOriginPatterns。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 联合索引的最左前缀是什么意思？</summary>
+<details><summary>1. 过滤器和拦截器的区别？</summary>
 
-索引先按第一列排、再按第二列排，所以必须从最左列开始用；只用第二列时索引无效。
-
-</details>
-
-<details><summary>2. 索引失效的常见原因？</summary>
-
-跳过最左列、对索引列做运算或函数、前导通配符 LIKE、隐式类型转换、区分度太低。
+过滤器属于 Servlet，在 DispatcherServlet 之前，拦所有请求；拦截器属于 Spring MVC，在 Controller 之前，能拿到 handler 方法。
 
 </details>
 
-<details><summary>3. 慢查询怎么排查？</summary>
+<details><summary>2. 什么时候触发 CORS 预检？</summary>
 
-pg_stat_statements 或慢日志找 SQL，EXPLAIN ANALYZE 看计划，对症加索引、改游标分页、消除 N+1。
+非简单请求：PUT / DELETE、自定义头（如 Authorization）、Content-Type 为 application/json。
+
+</details>
+
+<details><summary>3. 接口报 CORS error 但后端配了跨域，常见原因？</summary>
+
+预检 OPTIONS 被登录拦截器拦成 401；或带 Cookie 时 Allow-Origin 用了 *。
 
 </details>
 
 ## 动手任务
 
-在今天的脚本里加一个 `created_at` 列和两条查询：① "某个 run 最近 5 步"（ORDER BY seq DESC LIMIT 5）；② "某天所有失败的 step"。先看无索引的执行计划，再设计索引让两条都变成 SEARCH，写下你选择的列顺序和理由。交付：脚本 + 前后执行计划对比。
+在示例基础上加一个 `RateLimitInterceptor`：同一个 token 在一次运行内最多访问 3 次，第 4 次返回"429 请求太频繁"。把它注册在 `AuthInterceptor` 之后，连续发 4 次带 token 的请求，打印日志，确认 afterCompletion 是倒序执行的。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在学数据库索引和执行计划。请你扮演面试官，给我 3 条有问题的 SQL 和表上已有的索引（Agent 平台的 steps 表），让我判断每条能不能走索引、为什么、怎么改。一次一条，等我回答后追问一个相关原理（比如 B-Tree 结构或回表），最后再点评，不要直接给答案。
+我是前端，联调时经常遇到 CORS 报错。请你出 3 个跨域报错的场景（给出请求头和响应头），让我判断原因和修复方法。一次给一个场景，我回答后你再点评，不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

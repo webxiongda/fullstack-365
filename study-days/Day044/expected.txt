@@ -1,8 +1,13 @@
-alice 列表: 200 ['客服助手', '周报助手']
-eve 列表: 200 ['合同审查']
-alice 看 a2: 200 周报助手
-alice 删 a2: 403 member 没有 agent:delete
-eve 看 a1（跨租户）: 404 找不到 a1
-eve 删 a1（跨租户）: 404 找不到 a1
-boss 删 a2: 204 已删除
-alice 再列表: 200 ['客服助手']
+age > 30                   → [2, 4]
+age BETWEEN 19 AND 35      → [1, 2, 5]
+city IN ('北京','深圳')     → [1, 4, 5]
+name LIKE '熊%'            → [1, 2, 4]
+name LIKE '%熊'            → [3, 5]
+age = NULL                 → []
+age IS NULL                → [3]
+age != 28（NULL 行会丢）   → [2, 4, 5]
+北京 OR 上海 AND age>30     → [1, 2, 5]
+(北京 OR 上海) AND age>30   → [2]
+北京 AND deleted = 0       → [1]
+UPDATE ... WHERE id = 3    → 影响 1 行
+UPDATE 忘写 WHERE          → 影响 5 行

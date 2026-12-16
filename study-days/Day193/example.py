@@ -1,71 +1,72 @@
-# 优先级队列 + 取消传播 + 截止时间传播：取消 Run 时正在跑的工具也要收到，子调用只能用剩余时间
-import asyncio
-import selectors
+# 第 11 天：闭包与装饰器
+import functools
+from collections.abc import Callable
+from typing import Any
+
+# 1. 闭包的经典坑：循环里的 lambda 记住的是变量，不是当时的值
+late = [lambda: i for i in range(3)]
+bound = [lambda i=i: i for i in range(3)]  # 用默认参数把当时的值"拍个快照"
+print([f() for f in late], [f() for f in bound])
+
+# 2. 装饰器 = 接收函数、返回新函数的高阶函数；@tool 等价于 fn = tool(fn)
+TOOLS: dict[str, Callable[..., Any]] = {}
 
 
-class FakeTimeLoop(asyncio.SelectorEventLoop):
-    """假时钟：没事可做时直接把时间拨到下一个定时器，顺序完全确定"""
-    def __init__(self) -> None:
-        self.now, sel = 0.0, selectors.DefaultSelector()
-        real = sel.select
-        def select(timeout=None):
-            self.now += timeout or 0
-            return real(0)
-        sel.select = select
-        super().__init__(sel)
-    def time(self) -> float: return self.now
+def tool(fn: Callable[..., Any]) -> Callable[..., Any]:
+    TOOLS[fn.__name__] = fn  # 注册后原样返回，不包装
+    return fn
 
 
-def t() -> str:
-    return f"t={asyncio.get_running_loop().time():.1f}"
+# 3. 带参数的装饰器 = 三层：参数 -> 装饰器 -> 包装函数
+def retry(times: int) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)  # 保留原函数的 __name__ / __doc__
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            for attempt in range(1, times + 1):
+                try:
+                    return fn(*args, **kwargs)
+                except ConnectionError as e:
+                    print(f"  第 {attempt} 次失败：{e}")
+            raise RuntimeError(f"{fn.__name__} 重试 {times} 次仍失败")
+
+        return wrapper
+
+    return decorator
 
 
-async def tool(name: str, cost: float, swallow: bool = False) -> str:
-    try:
-        await asyncio.sleep(cost)
-        return f"{name} ok"
-    except asyncio.CancelledError:
-        print(f"  {t()} {name} 收到取消，删除临时文件、关闭子进程")
-        if swallow:
-            return f"{name} 假装没事"          # 错误示范：吞掉取消，上层以为任务还在正常跑
-        raise                                   # 正确：清理完继续往上抛
+def log_call(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        print(f"→ 调用 {fn.__name__}，参数 {args}")
+        return fn(*args, **kwargs)
+
+    return wrapper
 
 
-async def agent_run(deadline: float, swallow: bool = False) -> str:
-    async with asyncio.timeout_at(deadline):    # 整个 Run 的截止时间，里面的每一步共享
-        await tool("search", 2)
-        left = deadline - asyncio.get_running_loop().time()
-        print(f"  {t()} 进入 run_code，剩余预算 {left:.1f}s（传给下游当超时）")
-        return await tool("run_code", 4, swallow)
+calls = {"n": 0}  # 用来模拟"前两次网络失败，第三次成功"
 
 
-async def main() -> None:
-    # 1. 优先级：数字越小越先出队；同优先级按提交顺序（seq）
-    q: asyncio.PriorityQueue[tuple[int, int, str]] = asyncio.PriorityQueue()
-    for seq, (prio, name) in enumerate([(5, "批量摘要-1"), (5, "批量摘要-2"), (1, "用户在线对话"), (3, "定时报表")]):
-        q.put_nowait((prio, seq, name))
-    print("出队顺序:", [q.get_nowait()[2] for _ in range(q.qsize())])
-
-    loop = asyncio.get_running_loop()
-    print("2. 用户点了停止（t=3 取消）：")
-    run = asyncio.create_task(agent_run(deadline=100))
-    loop.call_at(3, run.cancel)
-    try:
-        await run
-    except asyncio.CancelledError:
-        print(f"  {t()} Run 状态 -> cancelled")
-
-    print("3. 截止时间 t=8（Run 从 t=3 开始，只给 5 秒）：")
-    try:
-        await agent_run(deadline=loop.time() + 5)
-    except TimeoutError:
-        print(f"  {t()} 超时，Run 状态 -> failed(timeout)，没有等到 run_code 的 4 秒跑完")
-
-    print("4. 工具吞掉取消：")
-    run = asyncio.create_task(agent_run(deadline=100, swallow=True))
-    loop.call_at(loop.time() + 3, run.cancel)
-    result = await run
-    print(f"  {t()} 本该被取消的 Run 正常返回了：{result!r}")
+@tool  # 最外层：最后装饰，拿到的是已经包了 retry 和 log 的函数
+@log_call
+@retry(times=3)  # 最里层：最先装饰
+def web_search(query: str) -> str:
+    """搜索网页"""
+    calls["n"] += 1
+    if calls["n"] < 3:
+        raise ConnectionError("网络抖动")
+    return f"关于 {query} 的 5 条结果"
 
 
-asyncio.run(main(), loop_factory=FakeTimeLoop)
+print(web_search("uv 是什么"))
+print(list(TOOLS), web_search.__name__, web_search.__doc__)
+
+
+@retry(times=2)
+def always_fail() -> None:
+    raise ConnectionError("服务挂了")
+
+
+try:
+    always_fail()
+except RuntimeError as e:
+    print("RuntimeError:", e)

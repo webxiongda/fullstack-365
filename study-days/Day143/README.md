@@ -1,21 +1,20 @@
-# Day 143 · 子图与模块化
+# Day 143 · 元数据过滤与多租户知识库
 
-> 第 21 周 · LangGraph（下） ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-05（周三） ｜ 类型：课程日
+> 第 21 周 · RAG 工程 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-12（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能把检索、审查等流程做成子图挂进父图，分清"共享 key 直接挂"和"状态不同在函数里转换"两种方式，并避开 reducer 重复合并的坑
+**今天学完你要能做到**：能用元数据过滤做多租户知识库隔离，说清先过滤再检索和先检索再过滤的区别，以及 pgvector 里怎么做
 
-**为什么值得学**：图一大就需要拆模块和分工，子图是 LangGraph 的"组件化"；后面多 Agent（第 24 周）每个 Agent 就是一个子图
+**为什么值得学**：企业知识库最怕串数据：A 公司的员工问出 B 公司的制度就是事故；YokeAgent 是多租户平台，检索层必须和第 226 天的 API 层一样做隔离
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. LangGraph 子图有哪两种接法？
-2. 子图和 reducer 有什么坑？
-3. 子图里的持久化和中断怎么处理？
+1. 多租户知识库为什么要先过滤再检索？
+2. pgvector HNSW 加过滤条件有什么坑，怎么解决？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,63 +22,67 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 子图 subgraph | 一张编译好的图，被当成另一张图的一个节点来用 |
-| 共享 key | 父图和子图的 State 有同名字段，子图可以直接读写，不用转换 |
-| 状态转换 | 子图 State 和父图完全不同时，在父图节点函数里手动"父 → 子"传参、"子 → 父"取结果 |
-| 命名空间 ns | 流式事件里标明这个事件来自哪一层子图，形如 `("retrieve:任务id",)` |
-| Command.PARENT | 子图节点里返回 `Command(graph=Command.PARENT, goto=...)`，直接跳到父图的某个节点 |
-| input / output schema | `StateGraph(State, input_schema=..., output_schema=...)`，限定一张图对外收什么、吐什么 |
+| 元数据 metadata | 切片附带的标签：租户、知识库、部门、文档类型、更新时间、可见角色 |
+| pre-filter 前置过滤 | 先按条件圈出候选，再在候选里算相似度 |
+| post-filter 后置过滤 | 先在全库取 top k，再把不满足条件的扔掉 |
+| ACL 访问控制列表 | 每份文档记录"哪些角色 / 部门能看" |
+| 分区 / 独立索引 | 大租户单独一张表或一个 collection，物理隔离 |
 
-**结论**：子图就是"图里套图"。和父图**共享字段**时，把编译好的子图直接 `add_node("retrieve", retrieve_graph)`；**字段不同**时，写一个普通节点函数，在里面 `sub.invoke(转换后的输入)` 再把结果映射回父状态。前者省事，后者边界清楚。以 langgraph==1.3.2 为准。
+**结论**：多租户检索要**先过滤再算相似度**，并且租户条件**只能来自 token，不能来自请求参数**。后置过滤有两个问题：一是结果条数不够（top 3 被别家占了 2 个位置，过滤后只剩 1 条），二是一旦忘了过滤就直接串数据。
 
-**1. 两种挂法对比**
+**1. 看今天代码的输出**
 
-|  | 直接挂编译好的子图 | 节点函数里调用子图 |
+- 全库相似度 top 3 是 `a1、g3、a2`：g3 是 globex 的，a2 是 admin 才能看的。
+- post-filter 过滤后只剩 `['a1']`，用户本来能看到的 a3 根本没进 top 3。
+- pre-filter 先圈出 acme + member 可见的 a1、a3，再排序，结果是 `['a1', 'a3']`。
+- 没有租户上下文直接抛错。**宁可报错，也不能默认查全库**。
+
+**2. 过滤条件分两类**
+
+| 类型 | 例子 | 谁来决定 |
 | --- | --- | --- |
-| 写法 | `pg.add_node("retrieve", retrieve_graph)` | `def review(s): out = review_graph.invoke({...}); return {...}` |
-| 状态要求 | 子图 State 和父图至少有公共 key | 完全不要求，自己转换 |
-| 流式里能看到子图节点吗 | 能（`subgraphs=True`） | 能，同样会冒泡上来 |
-| 适合 | 团队内部拆分、同一份状态的流程 | 复用别人写的图、隔离内部细节 |
+| 安全过滤（必加） | tenant_id、可见角色、部门 ACL | 服务端从 JWT 取，用户改不了 |
+| 业务过滤（可选） | 知识库 id、文档类型、更新时间晚于某天、语言 | 前端筛选项，或者让 LLM 从问题里抽取（self-query） |
 
-今天代码的输出里，检索子图的 rewrite、search 和审查子图的 lint 都出现在流里，前缀是 `子图 retrieve` / `子图 review`，说明两种挂法的内部事件都能被父图看到。
+两类在代码里要分开：安全条件写死在检索函数内部（今天代码的 `must`），业务条件作为参数合并进去，**业务条件不能覆盖安全条件**。
 
-**2. 坑：共享的 reducer 字段会被重复合并**
-
-`docs` 在父子图里都是 `Annotated[list, operator.add]`。子图跑完会把**它的完整 docs** 作为更新交回父图，父图再用 add 合并一次。输入里 docs 是空列表时看不出问题；如果父图里已经有 `["old"]`，实际跑出来是：
+**3. pgvector 里怎么写**
 
 ```
-['old', 'old', 'doc:q#1', 'doc:q#2']    ← old 被加了两次（1.3.2 实测）
+SELECT id, content, embedding <=> :qvec AS dist
+FROM chunks
+WHERE tenant_id = :tid                       -- 来自 JWT
+  AND kb_id = ANY(:kb_ids)
+  AND allow_roles @> ARRAY[:role]::text[]    -- 数组包含
+ORDER BY embedding <=> :qvec
+LIMIT 5;
+
+CREATE INDEX ON chunks (tenant_id, kb_id);   -- 先用 B-tree 缩小范围
+SET hnsw.iterative_scan = relaxed_order;      -- pgvector 0.8+：过滤后不够数会继续往下扫
 ```
 
-解决办法：① 子图用自己的字段名（比如 `new_docs`），父图节点再合并；② 给子图设 `output_schema`，只往外吐需要的字段；③ 改成第二种挂法，在函数里只返回增量。
+这里有个坑：HNSW 索引扫描先按向量取出 `ef_search`（默认 40）个候选，再应用 WHERE。过滤条件很严格时（比如某个小租户只有 50 条数据），候选里可能一条都不满足，**结果变少甚至为空**，本质上就是后置过滤的问题。解决办法：pgvector 0.8 起打开 `iterative_scan`；或者调大 `hnsw.ef_search`；或者给大租户建**分区表 / 部分索引**；小租户数据少，直接走精确扫描也很快。
 
-**3. 持久化和中断**
+**4. 多租户隔离的三种粒度**
 
-- checkpointer 只需要传给**父图**的 compile，子图自动沿用，子图内部的每一步也会被记下来。
-- 子图里也能调 `interrupt()`，暂停会冒泡到最外层，恢复时同样用父图的 thread_id 和 `Command(resume=...)`。
-- 查看子图内部状态：`app.get_state(cfg, subgraphs=True)`，在 `tasks` 里能拿到子图的快照。
+| 方案 | 隔离强度 | 成本 | 适合 |
+| --- | --- | --- | --- |
+| 共享表 + tenant_id 过滤 | 逻辑隔离 | 最低 | 中小租户，YokeAgent 默认 |
+| 按租户分区 / 独立 collection | 中 | 中 | 数据量大的租户，检索性能更稳 |
+| 独立数据库 / 独立部署 | 物理隔离 | 最高 | 金融、政府客户合同要求 |
 
-**4. 子图跳回父图**
+共享表方案再加一层 PostgreSQL **RLS（行级安全）**兜底（第 226 天讲过）：即使代码漏写了 tenant_id 条件，数据库也只返回当前租户的数据。
 
-```
-def router(state) -> Command:
-    # 子图里的节点：决定把任务交给父图的 coder 节点（多 Agent handoff 的基础）
-    return Command(graph=Command.PARENT, goto="coder", update={"handoff": "需要写代码"})
-```
+**5. 容易漏的地方**
 
-这就是第 24 周 Handoff 的底层机制，先有个印象。
+- **缓存**：语义缓存的 key 必须带 tenant_id，否则 A 公司问过的答案会被 B 公司命中（第 19 周的语义缓存）。
+- **BM25 / 全文检索**那一路也要加同样的过滤，不要只记得向量那一路。
+- **删除和权限变更**：文档删了或可见范围改了，切片的元数据要同步更新，不然还能被检索到。
+- **Rerank 和日志**：日志里会打印检索到的片段，日志平台的权限也要控制。
 
-**5. 什么时候该拆子图**
+**在 YokeAgent 里**：`KnowledgeRepo` 和第 230 天的 `AgentRepo` 一样，依赖注入时绑定 token 里的 tenant_id 和 role，检索函数内部强制加安全过滤，路由层拿不到"查全库"的入口。
 
-- 一张图超过 10 个节点，或者有一段流程会在多个地方复用（检索、审查、总结）。
-- 不同的人负责不同的部分，各自写单测：子图可以单独 `invoke`，不用拉起整张图。
-- 不要为了拆而拆：只有 3 个节点的流程拆成子图，只会多一层状态映射和调试成本。
-
-**前端类比**：共享 key 直接挂像子组件直接用父组件的 Context；节点函数里调用像通过 props 传进去、通过回调拿结果，边界更清楚。ns 命名空间像 React DevTools 里的组件路径。
-
-**在 YokeAgent 里**：检索（改写 + 多路召回 + rerank）做成 retrieve 子图，被问答 Agent 和研发 Agent 共用；审查子图负责检查引用来源和敏感词；第 24 周的多 Agent 里，每个 Agent 都是一个子图。
-
-**面试这样答：**LangGraph 的子图就是把编译好的图当成节点。父子图有共享字段时直接 add_node 挂上去，子图能直接读写这些字段；状态不同时在节点函数里调用子图，自己做输入输出转换，边界更清楚。checkpointer 只给父图配，子图自动沿用，子图里的 interrupt 也会冒泡到外层。我踩过一个坑：共享的列表字段带了 add reducer，子图会把完整列表交回父图再合并一次，导致重复，所以子图要么用独立字段、要么限定 output_schema。
+**面试这样答：**多租户 RAG 我在检索层做强制隔离：tenant_id 和角色只从 JWT 取，检索函数内部写死安全过滤，业务筛选作为额外条件合并且不能覆盖它。用先过滤再算相似度，避免后置过滤导致结果不足或串数据。pgvector 的 HNSW 是先取候选再过滤，过滤严格时结果会变少，我会打开 0.8 版本的 iterative_scan 或调大 ef_search，大租户单独分区。另外语义缓存 key、BM25 那一路、日志都要带租户，数据库再用 RLS 兜底。
 
 ## 代码：一行一行敲
 
@@ -89,7 +92,7 @@ def router(state) -> Command:
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day143_subgraph.py` | **你的练习文件**，从空行开始自己敲 |
+| `day87_metadata_filter.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -100,155 +103,123 @@ node study-days/day.js 143 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langgraph-checkpoint-sqlite==3.2.0 python day143_subgraph.py
+python day87_metadata_filter.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 8 | `class Parent` |
-| 15 | `def rewrite()` |
-| 19 | `def search()` |
-| 32 | `class Review` |
-| 37 | `def lint()` |
-| 48 | `def answer()` |
-| 52 | `def review()` |
+| 5 | `def embed()` |
+| 13 | `def cos()` |
+| 17 | `class Chunk` |
+| 32 | `def match()` |
+| 40 | `def search()` |
 
-### 分段参考（共 14 段，建议每段敲完保存一次）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 子图：检索子图共享父图的 key，直接当节点挂上去；审查子图状态不同，在节点函数里做输入输出转换
-import operator
-from typing import Annotated, TypedDict
+# 元数据过滤与多租户知识库：先过滤再算相似度（pre-filter），对比先检索再过滤（post-filter）
+import hashlib, math
+from dataclasses import dataclass, field
 ```
 
-#### 第 2 段 · 原文件第 5 行
+#### 第 2 段 · 原文件第 5～11 行
 
 ```python
-from langgraph.graph import END, START, StateGraph
+def embed(text: str, dim: int = 32) -> list[float]:
+    # 假 Embedding：字符二元组哈希到固定维度再归一化，结果确定，不调模型
+    v = [0.0] * dim
+    for a, b in zip(text, text[1:]):
+        v[int(hashlib.md5((a + b).encode()).hexdigest(), 16) % dim] += 1
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
 ```
 
-#### 第 3 段 · 原文件第 8～11 行
+#### 第 3 段 · 原文件第 13～14 行
 
 ```python
-class Parent(TypedDict):
-    question: str
-    docs: Annotated[list[str], operator.add]
-    answer: str
+def cos(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
 ```
 
-#### 第 4 段 · 原文件第 14～16 行
+#### 第 4 段 · 原文件第 16～20 行
 
 ```python
-# ---- 子图 1：检索（和父图共享 question / docs）----
-def rewrite(s: Parent) -> dict:
-    return {"question": s["question"].replace("咋", "如何")}  # 假模型：查询改写
+@dataclass
+class Chunk:
+    id: str
+    text: str
+    meta: dict = field(default_factory=dict)   # tenant_id / kb_id / dept / allow_roles / updated
 ```
 
-#### 第 5 段 · 原文件第 19～20 行
+#### 第 5 段 · 原文件第 22～30 行
 
 ```python
-def search(s: Parent) -> dict:
-    return {"docs": [f"doc:{s['question']}#1", f"doc:{s['question']}#2"]}
+DB = [
+    Chunk("g1", "globex 报销规则：住宿每晚上限 800 元", {"tenant_id": "globex", "dept": "财务", "allow_roles": ["member", "admin"]}),
+    Chunk("g2", "globex 报销规则：机票必须经济舱", {"tenant_id": "globex", "dept": "财务", "allow_roles": ["member", "admin"]}),
+    Chunk("g3", "globex 报销规则：餐补每天 100 元", {"tenant_id": "globex", "dept": "财务", "allow_roles": ["member", "admin"]}),
+    Chunk("a1", "acme 报销规则：住宿每晚上限 500 元", {"tenant_id": "acme", "dept": "财务", "allow_roles": ["member", "admin"]}),
+    Chunk("a2", "acme 高管薪酬与报销规则", {"tenant_id": "acme", "dept": "人事", "allow_roles": ["admin"]}),
+    Chunk("a3", "acme 请假流程：提前一天在系统提交", {"tenant_id": "acme", "dept": "人事", "allow_roles": ["member", "admin"]}),
+]
+VECS = {c.id: embed(c.text) for c in DB}
 ```
 
-#### 第 6 段 · 原文件第 23～28 行
+#### 第 6 段 · 原文件第 32～38 行
 
 ```python
-rg = StateGraph(Parent)
-rg.add_node("rewrite", rewrite)
-rg.add_node("search", search)
-rg.add_edge(START, "rewrite")
-rg.add_edge("rewrite", "search")
-retrieve_graph = rg.compile()
+def match(meta: dict, where: dict) -> bool:
+    for k, v in where.items():
+        val = meta.get(k)
+        ok = v in val if isinstance(val, list) else val == v   # 列表字段按"包含"判断，类似 Postgres 的 @>
+        if not ok:
+            return False
+    return True
 ```
 
-#### 第 7 段 · 原文件第 31～34 行
+#### 第 7 段 · 原文件第 40～49 行
 
 ```python
-# ---- 子图 2：审查（自己的状态，和父图没有公共 key）----
-class Review(TypedDict):
-    draft: str
-    issues: list[str]
+def search(query: str, user: dict, k: int = 3, where: dict | None = None, pre: bool = True) -> list[str]:
+    if not user.get("tid"):
+        raise PermissionError("没有租户上下文，拒绝检索")      # 宁可报错也不能查全库
+    must = {"tenant_id": user["tid"], "allow_roles": user["role"], **(where or {})}
+    q = embed(query)
+    if pre:   # 先过滤再排序：结果一定是 k 条（只要候选够）
+        pool = [c for c in DB if match(c.meta, must)]
+        return [c.id for c in sorted(pool, key=lambda c: -cos(q, VECS[c.id]))[:k]]
+    top = sorted(DB, key=lambda c: -cos(q, VECS[c.id]))[:k]    # 先取全库 top k 再过滤：被别家占了位置
+    return [c.id for c in top if match(c.meta, must)]
 ```
 
-#### 第 8 段 · 原文件第 37～38 行
+#### 第 8 段 · 原文件第 51～60 行
 
 ```python
-def lint(s: Review) -> dict:
-    return {"issues": [] if "来源" in s["draft"] else ["缺少引用来源"]}
-```
-
-#### 第 9 段 · 原文件第 41～44 行
-
-```python
-vg = StateGraph(Review)
-vg.add_node("lint", lint)
-vg.add_edge(START, "lint")
-review_graph = vg.compile()
-```
-
-#### 第 10 段 · 原文件第 47～49 行
-
-```python
-# ---- 父图 ----
-def answer(s: Parent) -> dict:
-    return {"answer": f"{s['question']}：见 {len(s['docs'])} 篇文档"}
-```
-
-#### 第 11 段 · 原文件第 52～55 行
-
-```python
-def review(s: Parent) -> dict:
-    out = review_graph.invoke({"draft": s["answer"], "issues": []})  # 父状态 → 子状态
-    fixed = s["answer"] + "（来源：" + "、".join(s["docs"]) + "）" if out["issues"] else s["answer"]
-    return {"answer": fixed}  # 子状态 → 父状态
-```
-
-#### 第 12 段 · 原文件第 58～66 行
-
-```python
-pg = StateGraph(Parent)
-pg.add_node("retrieve", retrieve_graph)  # 编译好的子图直接当节点
-pg.add_node("answer", answer)
-pg.add_node("review", review)
-pg.add_edge(START, "retrieve")
-pg.add_edge("retrieve", "answer")
-pg.add_edge("answer", "review")
-pg.add_edge("review", END)
-app = pg.compile()
-```
-
-#### 第 13 段 · 原文件第 68～70 行
-
-```python
-for ns, update in app.stream({"question": "咋做断点续跑", "docs": [], "answer": ""}, stream_mode="updates", subgraphs=True):
-    where = "父图" if not ns else "子图 " + ns[0].split(":")[0]  # ns 里带随机 task id，只取节点名
-    print(where, "|", list(update)[0], "->", list(update.values())[0])
-```
-
-#### 第 14 段 · 原文件第 72～74 行
-
-```python
-final = app.invoke({"question": "咋做断点续跑", "docs": [], "answer": ""})
-print("最终答案:", final["answer"])
-print("父图节点:", sorted(n for n in app.get_graph().nodes if not n.startswith("__")))
+alice = {"tid": "acme", "role": "member"}
+print("全库相似度 top3:", [c.id for c in sorted(DB, key=lambda c: -cos(embed("报销规则 住宿"), VECS[c.id]))[:3]])
+print("post-filter:", search("报销规则 住宿", alice, pre=False))
+print("pre-filter :", search("报销规则 住宿", alice))
+print("加 dept=人事:", search("报销规则", alice, where={"dept": "人事"}))
+print("admin 查人事:", search("报销规则", {"tid": "acme", "role": "admin"}, where={"dept": "人事"}))
+try:
+    search("报销规则", {"role": "member"})
+except PermissionError as e:
+    print("无租户:", e)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-子图 retrieve | rewrite -> {'question': '如何做断点续跑'}
-子图 retrieve | search -> {'docs': ['doc:如何做断点续跑#1', 'doc:如何做断点续跑#2']}
-父图 | retrieve -> {'question': '如何做断点续跑', 'docs': ['doc:如何做断点续跑#1', 'doc:如何做断点续跑#2'], 'answer': ''}
-父图 | answer -> {'answer': '如何做断点续跑：见 2 篇文档'}
-子图 review | lint -> {'issues': ['缺少引用来源']}
-父图 | review -> {'answer': '如何做断点续跑：见 2 篇文档（来源：doc:如何做断点续跑#1、doc:如何做断点续跑#2）'}
-最终答案: 如何做断点续跑：见 2 篇文档（来源：doc:如何做断点续跑#1、doc:如何做断点续跑#2）
-父图节点: ['answer', 'retrieve', 'review']
+全库相似度 top3: ['a1', 'g3', 'a2']
+post-filter: ['a1']
+pre-filter : ['a1', 'a3']
+加 dept=人事: ['a3']
+admin 查人事: ['a2', 'a3']
+无租户: 没有租户上下文，拒绝检索
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -256,95 +227,89 @@ print("父图节点:", sorted(n for n in app.get_graph().nodes if not n.startswi
 ### 1. 看代码，猜输出
 
 ```python
-# 今天代码，父图 docs 初始为 ["old"]，检索子图追加 2 篇
-app.invoke({"question": "q", "docs": ["old"], "answer": ""})["docs"]
+# 今天代码：alice 属于 acme，role=member
+print(search("报销规则 住宿", alice, pre=False))
 ```
 
-- A. ['old', 'doc:q#1', 'doc:q#2']
-- B. ['old', 'old', 'doc:q#1', 'doc:q#2']
-- C. ['doc:q#1', 'doc:q#2']
+- A. ['a1', 'a3']
+- B. ['a1']
+- C. ['a1', 'g3', 'a2']
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。子图把自己的完整 docs（含 old）交回父图，父图的 operator.add 再合并一次，old 出现两次。
+**正确答案：B**。全库 top 3 是 a1、g3、a2，过滤掉 globex 的 g3 和 admin 才能看的 a2，只剩 a1。这就是后置过滤结果不够数的问题。
 
 </details>
 
 ### 2. 先作答
 
-父图和子图的 State 没有任何公共字段，应该怎么接入？
+检索接口的 tenant_id 应该从哪里来？
 
-- A. 直接 add_node 挂编译好的子图
-- B. 在父图节点函数里调用 sub.invoke，自己做输入输出转换
-- C. 子图不能接入，只能合并成一张图
+- A. 请求体里的 tenant_id 字段
+- B. URL 查询参数
+- C. 服务端校验过的 JWT
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。没有公共 key 时，直接挂上去子图读不到任何输入，要在函数里转换。
+**正确答案：C**。请求参数用户可以随便改，只有签过名的 token 里的租户才可信。
 
 </details>
 
 ### 3. 先作答
 
-给有子图的应用加持久化，checkpointer 要传给谁？
+pgvector 用 HNSW 索引 + WHERE tenant_id = 'small'，这个租户只有 30 条数据，常见现象是？
 
-- A. 只传给父图的 compile，子图自动沿用
-- B. 父图和每个子图都要各传一个
-- C. 只传给子图
+- A. 一定返回 LIMIT 条
+- B. 可能返回很少甚至 0 条，因为先取候选再过滤
+- C. 直接报错
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。父图编译时传 checkpointer，子图执行时会沿用父图的，子图内部状态也会被记录。
+**正确答案：B**。HNSW 先按向量取 ef_search 个候选再过滤，小租户的数据可能根本不在候选里；用 iterative_scan、调大 ef_search 或分区解决。
 
 </details>
 
 ### 4. 先作答
 
-流式输出里子图事件的 ns 形如 ("retrieve:一串id",)，为什么今天代码只取冒号前面？
+语义缓存的 key 只用了问题的向量，没带 tenant_id，会出什么事？
 
-- A. 冒号后面是随机的 task id，打印出来每次都不一样
-- B. 冒号后面是密钥
-- C. 冒号后面是父图名字
+- A. 没影响，问题一样答案就一样
+- B. A 公司的答案可能被 B 公司命中，串数据
+- C. 缓存命中率下降
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。task id 每次运行都不同，打印它会让输出不确定，只取节点名即可。
+**正确答案：B**。不同租户的制度不同，同样的问题答案也不同，缓存层同样要做租户隔离。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. LangGraph 子图有哪两种接法？</summary>
+<details><summary>1. 多租户知识库为什么要先过滤再检索？</summary>
 
-有共享字段时把编译好的子图直接 add_node；状态不同时在节点函数里调用 sub.invoke，自己做父 → 子、子 → 父的转换。
-
-</details>
-
-<details><summary>2. 子图和 reducer 有什么坑？</summary>
-
-共享的 add 列表字段，子图会把完整列表交回父图再合并一次，造成重复；用独立字段、output_schema 或只返回增量解决。
+后置过滤会让 top k 被别家数据占位导致结果不足，而且一旦漏写过滤就直接串数据；前置过滤保证候选全是有权限的数据。
 
 </details>
 
-<details><summary>3. 子图里的持久化和中断怎么处理？</summary>
+<details><summary>2. pgvector HNSW 加过滤条件有什么坑，怎么解决？</summary>
 
-checkpointer 只给父图配，子图自动沿用；子图里的 interrupt 冒泡到外层，用父图的 thread_id 恢复；get_state(subgraphs=True) 看子图内部状态。
+HNSW 先取 ef_search 个候选再过滤，条件严格时结果变少；开 0.8 版本的 iterative_scan、调大 ef_search、按租户分区或部分索引。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 复现 docs 重复的问题（初始 docs 传 `["old"]`），再用"子图写 `new_docs`、父图节点合并"的方式修掉，打印修复后的 docs；② 给 review 子图加一个 `fix` 节点和条件边：有 issues 时进 fix 补来源，没有就结束，把补来源的逻辑从父图挪进子图；③ 单独 `invoke` 一次 review 子图，证明它能脱离父图单测。交付：代码 + 输出截图。
+在今天的代码上：① 给每个 Chunk 加 `updated`（如 `"2026-12-01"`），实现业务过滤 `where={"updated_after": "2026-11-01"}`；② 写一个测试：用户传 `where={"tenant_id": "globex"}` 时，结果里**仍然只有 acme 的数据**（安全条件不能被覆盖，提示：调整 `must` 的合并顺序）。交付：代码 + 输出，输出能证明第 ② 点。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 LangGraph 子图：共享 key 直接挂、状态不同在函数里转换，还发现了 reducer 字段重复合并的坑（代码在下面）。请你像架构评审一样问我：YokeAgent 里哪些流程适合拆成子图、哪些不该拆、子图之间怎么约定接口。每次只问一个问题，让我先回答，你再指出考虑不周的地方，不要直接给出设计方案。
+我今天学了多租户知识库的元数据过滤，写了 pre-filter 和 post-filter 的对比（粘贴代码）。请你扮演安全审计员，找出我这段检索代码里可能导致越权或串数据的地方，每次只指出一个问题并让我自己说怎么修，等我回答后再给下一个，不要直接给修复代码。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 143 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

@@ -1,3 +1,6 @@
-全局 FIFO: A 最后完成 4s | B 完成于 [5.0, 5.0, 5.0] 平均 5.0s
-轮转，每租户上限 99: A 最后完成 5s | B 完成于 [1.0, 2.0, 2.0] 平均 1.7s
-轮转，每租户上限 2: A 最后完成 7s | B 完成于 [1.0, 2.0, 2.0] 平均 1.7s
+200 tokens Tokens(200) [Tokens(120), Tokens(80)]
+True True [Tokens(80), Tokens(120)] 1
+TypeError: unsupported operand type(s) for +: 'Tokens' and 'int'
+2 True ['echo', 'upper'] HI
+False
+42 3 2

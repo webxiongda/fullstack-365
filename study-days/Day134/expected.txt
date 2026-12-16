@@ -1,18 +1,8 @@
-金额 300
-  手写: ['classify', 'refund', 'refund']
-  图  : ['classify', 'refund', 'refund']
-金额 5000
-  手写: ['classify', 'review', 'refund', 'refund']
-  图  : ['classify', 'review', 'refund', 'refund']
-图的结构（Mermaid 边，实线=固定边，虚线=条件边）:
-  __start__ --> classify;
-  classify -.-> refund;
-  classify -.-> review;
-  refund -.-> __end__;
-  review --> refund;
-  refund -.-> refund;
-图能逐步观察每个节点的输出（stream_mode='updates'）:
-  classify 更新了 ['trace']
-  review   更新了 ['trace']
-  refund   更新了 ['trace', 'tries']
-  refund   更新了 ['trace', 'tries']
+猫-狗: cos=0.984 dot=0.840 L2=0.173
+退款-退钱: cos=0.990 dot=1.085 L2=0.150
+猫-退款: cos=-0.151 dot=-0.150 L2=1.517
+放大后 cos=0.984 dot=8.400
+归一化后 dot=0.990 L2²=0.021 2-2cos=0.021
+查『退钱』top3: [('退钱', 1.0), ('退款', 0.99), ('到账时间', 0.564)]
+字面哈希 怎么申请退款 vs 如何申请退款: 0.676
+字面哈希 怎么申请退款 vs 钱能退回来吗: 0.169

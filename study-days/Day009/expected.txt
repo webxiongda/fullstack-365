@@ -1,6 +1,5 @@
-200 tokens Tokens(200) [Tokens(120), Tokens(80)]
-True True [Tokens(80), Tokens(120)] 1
-TypeError: unsupported operand type(s) for +: 'Tokens' and 'int'
-2 True ['echo', 'upper'] HI
-False
-42 3 2
+shape 面积 3.14
+矩形 → shape 面积 6.00
+shape circle
+true
+false

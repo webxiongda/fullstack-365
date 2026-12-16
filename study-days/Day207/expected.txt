@@ -1,6 +1,21 @@
-{"level": "ERROR", "msg": "tool failed", "run_id": "run-42", "tool": "search", "error": "429"}
-{"level": "WARNING", "msg": "llm slow", "run_id": "run-42", "latency_ms": 6100}
-工具调用: {('fetch', 'ok'): 2, ('search', 'error'): 2, ('search', 'ok'): 6}
-延迟桶: [('<=100', 1), ('<=500', 3), ('<=1000', 2), ('<=3000', 2), ('>3000', 2)] count 10
-search 错误率 25%，LLM p95 >3000ms
-错误率告警（>10% 持续 3 个窗口）: ['OK', 'PENDING', 'OK', 'PENDING', 'PENDING', 'FIRING', 'OK']
+  llm 收到取消，清理中
+  llm finally 释放资源
+1. 超时 → TimeoutError
+  tool 收到取消，清理中
+  tool finally 释放资源
+2. wait_for 超时
+  job 收到取消，清理中
+  job finally 释放资源
+3. 任务已取消: True
+  A 收到取消，清理中
+  A finally 释放资源
+  B finally 释放资源
+  C 收到取消，清理中
+  C finally 释放资源
+4. TaskGroup 失败: ['B 参数错误']
+  X finally 释放资源
+  Y finally 释放资源
+5. 全部完成: X:ok Y:ok
+6. 外层超时，save 还在跑: True
+  save finally 释放资源
+   save 结果: save:ok

@@ -1,21 +1,21 @@
-# Day 060 · Chat Completions API 与多轮消息
+# Day 060 · 缓存穿透、击穿、雪崩
 
-> 第 9 周 · LLM 基础原理 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-02-11（周四） ｜ 类型：课程日
+> 第 9 周 · 鉴权、安全与 Redis ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-18（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会用 openai SDK 调 Chat Completions，能管理多轮对话历史，看懂响应里的 finish_reason 和 usage
+**今天学完你要能做到**：分清缓存穿透、击穿、雪崩，能写出空值缓存、布隆过滤器、互斥锁重建、随机过期这四种解法
 
-**为什么值得学**：国内外大多数模型都兼容 OpenAI 的 Chat Completions 协议，它是 YokeAgent 模型网关的"通用语"；"多轮对话怎么实现""模型为什么记不住上一轮"是基础必问
+**为什么值得学**：这是 Redis 面试出现频率最高的一组题，回答时要能讲清"现象 → 原因 → 解法 → 各自代价"
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 模型为什么能"记住"上一轮？
-2. finish_reason 常见值和含义？
-3. 怎么换一家 OpenAI 兼容的模型？
+1. 穿透、击穿、雪崩的区别？
+2. 布隆过滤器的特点？
+3. 击穿的两种解法和代价？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,72 +23,59 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Chat Completions | POST /v1/chat/completions，传一组消息，返回模型的下一条回复 |
-| messages | 消息数组，每条有 role（system / user / assistant / tool）和 content |
-| 无状态 | 服务端不记得你上次说了什么，历史要每次自己带上 |
-| finish_reason | 这次为什么停：stop 正常结束、length 被截断、tool_calls 要调工具、content_filter 被拦截 |
-| usage | 本次消耗的 token：prompt_tokens（输入）、completion_tokens（输出）、total_tokens |
-| OpenAI 兼容 | 别的厂商实现同样的接口格式，换 base_url 和 api_key 就能用同一个 SDK |
+| synchronized | Java 关键字，同一时刻只让一个线程进入这段代码 |
+| CountDownLatch | 倒数计数器，减到 0 时等待的线程一起放行 |
+| SET NX 锁 | key 不存在才写入成功，谁写成功谁拿到锁，见第 82 天 |
+| Redisson | Redis 的 Java 客户端，封装了分布式锁、布隆过滤器等 |
+| 哨兵 / Cluster | 哨兵：主节点挂了自动选新主；Cluster：数据分片存到多台 |
+| 熔断降级 | 下游错误太多就暂停调用，直接返回兜底结果 |
+| 逻辑过期 | 过期了先返回旧值，另起线程后台重建缓存，像 SWR |
+| 哈希函数 | 把任意输入算成固定范围的数字，同样输入永远同样结果 |
 
-**结论**：Chat Completions 是**无状态**的，模型"记得"上一轮，是因为你把完整历史又发了一遍。多轮对话 = 客户端（或你的后端）维护一个 messages 数组，每轮把用户新消息和模型回复都 append 进去，下一轮整组发出去。今天代码里"新开会话"问名字，模型就不知道了。
+**结论**：三个问题的共同点是**大量请求绕过缓存，直接打到数据库**。区别在于"绕过"的原因不同。
 
-**1. 请求和响应长什么样**
+|  | 现象 | 原因 | 主要解法 |
+| --- | --- | --- | --- |
+| **穿透** | 查的数据**根本不存在** | 缓存和库里都没有，每次都查库；常见于恶意刷 id=-1 | 空值缓存、布隆过滤器、参数校验 |
+| **击穿** | **一个热点 key** 过期 | 过期瞬间成千上万请求同时未命中，一起去重建 | 互斥锁、逻辑过期、热点永不过期 |
+| **雪崩** | **大批 key** 同时失效或 Redis 挂了 | 同一时间批量写入且 TTL 相同，或缓存节点宕机 | 随机 TTL、高可用集群、多级缓存、限流降级 |
+
+**1. 穿透的解法**
+
+- **空值缓存**：库里没有也缓存一个占位值，TTL 设短（如 60 秒）。代价是攻击者换着 id 刷时会存大量垃圾 key。
+- **布隆过滤器**：一个位数组 + k 个哈希函数。添加时把 k 个位置置 1；查询时只要有一位是 0 就**一定不存在**，全是 1 则**可能存在**（有误判）。100 万元素、1% 误判率只要约 1.2MB。缺点是不支持删除，数据变化后要定期重建。Redisson 提供 `RBloomFilter`。
+- 最前面先做**参数校验**：id <= 0 直接拒绝，成本最低。
+
+**2. 击穿的解法**
+
+- **互斥锁**：未命中时先抢锁，抢到的去查库重建，没抢到的稍等再读缓存。拿到锁后要**再查一次缓存**（双重检查），否则排队的线程还会一个个去查库。单机用 synchronized，多实例用 Redis 分布式锁。代价是等待期间接口变慢。
+- **逻辑过期**：key 不设 TTL，value 里放一个 expireAt 字段。发现逻辑过期时返回旧值，同时开一个线程异步重建。可用性高，但会短暂返回旧数据。
+- Spring 里 `@Cacheable(sync = true)` 能在单个实例内做到同一个 key 只有一个线程加载。
+
+**3. 雪崩的解法**
+
+- **TTL 加随机值**：基础 1 小时 + 0～10 分钟随机，代码里同一秒最多过期的 key 从 1000 降到个位数。
+- Redis 本身要高可用：主从 + 哨兵或 Cluster。
+- 多级缓存：本地 Caffeine + Redis，Redis 挂了本地还能顶一会儿。
+- 最后一道防线：接口限流、熔断降级，保护数据库不被打死。
 
 ```
-POST {base_url}/chat/completions
-Authorization: Bearer sk-...
-{
-  "model": "xxx",
-  "messages": [
-    {"role": "system", "content": "你是助手"},
-    {"role": "user", "content": "我叫polarBear"},
-    {"role": "assistant", "content": "你好，记住了。"},
-    {"role": "user", "content": "我叫什么？"}
-  ],
-  "temperature": 0,
-  "max_tokens": 512
+// 穿透 + 击穿的组合写法（伪代码）
+String v = redis.get(key);
+if (v != null) return "NULL".equals(v) ? null : v;
+if (!bloom.mightContain(id)) return null;
+if (lock.tryLock(key)) {
+    try {
+        v = redis.get(key);                      // 双重检查
+        if (v == null) {
+            v = db.find(id);
+            redis.setEx(key, v == null ? "NULL" : v, v == null ? 60 : 3600 + random(600));
+        }
+    } finally { lock.unlock(key); }
 }
-→ {"id": "...", "choices": [{"index": 0, "finish_reason": "stop",
-     "message": {"role": "assistant", "content": "你叫polarBear。"}}],
-   "usage": {"prompt_tokens": 27, "completion_tokens": 12, "total_tokens": 39}}
 ```
 
-**2. Python SDK 用法（以 openai 3.66.0 为准）**
-
-```
-from openai import OpenAI, AsyncOpenAI
-client = OpenAI(api_key=os.environ["LLM_API_KEY"], base_url="https://厂商地址/v1",
-                timeout=30, max_retries=2)          # 默认 max_retries=2，默认读超时很长，务必自己设
-resp = client.chat.completions.create(model="...", messages=messages, temperature=0)
-text = resp.choices[0].message.content
-# FastAPI 里用 AsyncOpenAI，await client.chat.completions.create(...)
-# 错误类型：openai.APITimeoutError、RateLimitError(429)、APIStatusError(带 status_code)
-```
-
-- 今天代码用 `httpx.MockTransport` 把 SDK 的网络层换成一个本地函数，**不联网也能跑通真实 SDK**，测试里同样这么做。前端类比：MSW 拦截 fetch。
-- 换厂商只改 `base_url`、`api_key`、`model`，国内主流厂商大多提供 OpenAI 兼容地址，但细节（参数是否支持、错误格式）不完全一样，第 11 周的模型网关就是把这些差异收拢。
-- OpenAI 自家还有更新的 Responses API，能在服务端存会话；但兼容最广的仍是 Chat Completions，YokeAgent 网关以它为基准协议。
-
-**3. 多轮历史的管理要点**
-
-| 要点 | 做法 | 不做的后果 |
-| --- | --- | --- |
-| assistant 回复也要存 | 每轮把 message.content append 回历史 | 模型不知道自己说过什么，前后矛盾 |
-| 历史会越来越长 | 按 token 预算裁剪或摘要（第 57 天的 fit） | 成本线性增长，最后超窗口报错 |
-| 历史存哪 | 后端按 conversation_id 存数据库，前端只传新消息 | 前端传全量历史可被篡改，伪造 assistant 消息 |
-| system 每次都要带 | 放在数组第一条，不进裁剪 | 裁剪后模型"失忆"，规则失效 |
-
-**4. finish_reason 一定要检查**
-
-- `length`：输出被 max_tokens 截断。今天代码 max_tokens=4 时回答只剩"你叫po"。生成 JSON 时遇到 length，结果一定不完整，要报错或调大重试。
-- `tool_calls`：模型想调工具，content 通常为空（下周的重点）。
-- `content_filter`：被厂商安全策略拦截，要给用户友好提示。
-
-**5. usage 是计费依据**：每次调用都把 usage 和模型名、用户、租户一起落库，后面第 10 周的成本计算、第 11 周的配额限流都靠它。注意 prompt_tokens 包含整段历史，多轮对话越往后每轮越贵。
-
-**在 YokeAgent 里**：会话表存 messages（JSONB），每次请求从库里取历史、裁剪、拼上 system 再调模型；Agent 的每一步 Step 都记录 usage。
-
-**面试这样答：**Chat Completions 是无状态接口，传 messages 数组，返回下一条 assistant 消息、finish_reason 和 usage。多轮对话是我在后端按会话 id 存历史，每轮把用户消息和模型回复都追加进去，下一轮连同 system 整组发送，超过 token 预算就裁剪或摘要；历史放后端，不让前端传全量，防止伪造 assistant 消息。每次调用检查 finish_reason，length 说明被截断，tool_calls 说明要执行工具；usage 落库做计费和限额。不同厂商用 OpenAI 兼容协议接入，只换 base_url 和 key，差异在网关层处理。
+**面试这样答：**穿透是查不存在的数据，缓存永远不命中，用参数校验、空值缓存和布隆过滤器挡掉；击穿是单个热点 key 过期瞬间大量并发查库，用互斥锁加双重检查只让一个请求重建，或者用逻辑过期异步重建；雪崩是大量 key 同时过期或 Redis 宕机，用随机 TTL 打散过期时间，再配合 Redis 高可用、多级缓存和限流降级兜底。
 
 ## 代码：一行一行敲
 
@@ -97,8 +84,8 @@ text = resp.choices[0].message.content
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day60_chat_multiturn.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `CacheProblems.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -109,207 +96,216 @@ node study-days/day.js 60 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with openai==3.66.0 --with httpx==0.29.0 python day60_chat_multiturn.py
+java CacheProblems.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 9 | `def fake_llm()` |
-| 34 | `def chat()` |
 
 ### 分段参考（共 9 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
-```python
-# Chat Completions 多轮对话：接口无状态，历史要自己每次带上（openai SDK + 本地假模型）
-import json
-import re
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 ```
 
-#### 第 2 段 · 原文件第 5～6 行
+#### 第 2 段 · 原文件第 5～10 行
 
-```python
-import httpx
-from openai import OpenAI
+```java
+// 用 ConcurrentHashMap 模拟 Redis，演示穿透 / 击穿 / 雪崩三种问题和对应解法
+public class CacheProblems {
+    static final String NULL = "<null>";                       // 空值占位符
+    static Map<String, String> cache = new ConcurrentHashMap<>();
+    static Set<Long> dbIds = Set.of(1L, 2L, 3L);
+    static AtomicInteger dbHits = new AtomicInteger();
 ```
 
-#### 第 3 段 · 原文件第 9～24 行
+#### 第 3 段 · 原文件第 12～16 行
 
-```python
-def fake_llm(req: httpx.Request) -> httpx.Response:
-    # 假模型：只看本次请求里的 messages，从历史里找"我叫 X"
-    body = json.loads(req.content)
-    msgs = body["messages"]
-    names = [m.group(1) for x in msgs if x["role"] == "user" and (m := re.search(r"我叫(?!什么)(\w+)", x["content"]))]
-    last = msgs[-1]["content"]
-    if "我叫什么" in last:
-        text = f"你叫{names[-1]}。" if names else "我不知道你叫什么，你还没告诉我。"
-    else:
-        text = "你好，记住了。"
-    finish = "stop"
-    if body.get("max_tokens") and len(text) > body["max_tokens"]:
-        text, finish = text[: body["max_tokens"]], "length"  # 输出被 max_tokens 截断
-    prompt_tokens = sum(len(x["content"]) for x in msgs)  # 假的计数：按字符数
-    return httpx.Response(200, json={
-        "id": f"chatcmpl-{len(msgs)}", "object": "chat.completion", "created": 0, "model": body["model"],
+```java
+    // 简易布隆过滤器：3 个哈希函数映射到 1024 位，说"没有"就一定没有
+    static BitSet bloom = new BitSet(1024);
+    static int[] idx(long id) { return new int[]{(int) Math.floorMod(id * 31, 1024), (int) Math.floorMod(id * 131, 1024), (int) Math.floorMod(id * 1313, 1024)}; }
+    static void bloomAdd(long id) { for (int i : idx(id)) bloom.set(i); }
+    static boolean mightHave(long id) { for (int i : idx(id)) if (!bloom.get(i)) return false; return true; }
 ```
 
-#### 第 4 段 · 原文件第 25～27 行
+#### 第 4 段 · 原文件第 18 行
 
-```python
-        "choices": [{"index": 0, "finish_reason": finish, "message": {"role": "assistant", "content": text}}],
-        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": len(text),
-                  "total_tokens": prompt_tokens + len(text)}})
+```java
+    static String queryDb(long id) { dbHits.incrementAndGet(); return dbIds.contains(id) ? "商品" + id : null; }
 ```
 
-#### 第 5 段 · 原文件第 30～31 行
+#### 第 5 段 · 原文件第 20～28 行
 
-```python
-client = OpenAI(api_key="sk-fake", base_url="http://fake.local/v1", max_retries=0,
-                http_client=httpx.Client(transport=httpx.MockTransport(fake_llm)))
+```java
+    // 穿透：查不存在的 id。布隆过滤器挡一层，漏网的再缓存空值
+    static String getWithNullCache(long id, boolean useBloom) {
+        if (useBloom && !mightHave(id)) return null;
+        String v = cache.get("p:" + id);
+        if (v != null) return NULL.equals(v) ? null : v;
+        String db = queryDb(id);
+        cache.put("p:" + id, db == null ? NULL : db);           // 真实场景空值 TTL 设短一些，如 60s
+        return db;
+    }
 ```
 
-#### 第 6 段 · 原文件第 34～42 行
+#### 第 6 段 · 原文件第 30～40 行
 
-```python
-def chat(history: list[dict], user_text: str, **kw) -> str:
-    history.append({"role": "user", "content": user_text})
-    resp = client.chat.completions.create(model="fake-mini", messages=history, temperature=0, **kw)
-    choice = resp.choices[0]
-    history.append({"role": "assistant", "content": choice.message.content})  # 回答也要存进历史
-    u = resp.usage
-    print(f"[{len(history) - 1} 条入参] {choice.message.content} | finish={choice.finish_reason} "
-          f"| tokens {u.prompt_tokens}+{u.completion_tokens}={u.total_tokens}")
-    return choice.message.content
+```java
+    // 击穿：热点 key 过期瞬间并发涌入。互斥锁 + 双重检查，只放一个线程查库
+    static final Object lock = new Object();
+    static String getHot(long id) {
+        String v = cache.get("hot:" + id);
+        if (v != null) return v;
+        synchronized (lock) {                                   // 分布式场景换成 SET NX 锁
+            v = cache.get("hot:" + id);                         // 拿到锁后再查一次，别人可能已经重建好了
+            if (v == null) { v = queryDb(id); cache.put("hot:" + id, v); }
+        }
+        return v;
+    }
 ```
 
-#### 第 7 段 · 原文件第 45～48 行
+#### 第 7 段 · 原文件第 42～50 行
 
-```python
-history = [{"role": "system", "content": "你是助手"}]
-chat(history, "我叫polarBear")
-chat(history, "我叫什么？")
-print("历史角色:", [m["role"] for m in history])
+```java
+    public static void main(String[] args) throws Exception {
+        dbIds.forEach(CacheProblems::bloomAdd);
+        for (int i = 0; i < 100; i++) getWithNullCache(-1, false);   // 不存在的 id 刷 100 次
+        System.out.println("穿透：只用空值缓存，100 次请求查库 " + dbHits.get() + " 次");
+        dbHits.set(0);
+        for (int i = 0; i < 100; i++) getWithNullCache(-7, true);
+        System.out.println("穿透：布隆过滤器拦截，100 次请求查库 " + dbHits.get() + " 次");
+        getWithNullCache(1, true); getWithNullCache(1, true);
+        System.out.println("正常 id 查两次，查库 " + dbHits.get() + " 次（第二次命中缓存）");
 ```
 
-#### 第 8 段 · 原文件第 50～51 行
+#### 第 8 段 · 原文件第 52～60 行
 
-```python
-print("--- 新开一个会话（不带历史）")
-chat([{"role": "system", "content": "你是助手"}], "我叫什么？")
+```java
+        dbHits.set(0);
+        int n = 50;
+        CountDownLatch start = new CountDownLatch(1), done = new CountDownLatch(n);
+        for (int i = 0; i < n; i++) new Thread(() -> {
+            try { start.await(); getHot(2); } catch (InterruptedException ignored) {}
+            done.countDown();
+        }).start();
+        start.countDown(); done.await();                       // 50 个线程同时冲进来
+        System.out.println("击穿：50 并发请求，查库 " + dbHits.get() + " 次");
 ```
 
-#### 第 9 段 · 原文件第 53～54 行
+#### 第 9 段 · 原文件第 62～72 行
 
-```python
-print("--- max_tokens 太小")
-chat(history, "我叫什么？", max_tokens=4)
+```java
+        // 雪崩：1000 个 key 同一时刻写入。固定 TTL 会在同一秒集体过期，加随机抖动打散
+        Random r = new Random(42);                              // 固定种子保证输出可复现
+        Map<Integer, Integer> fixed = new HashMap<>(), jitter = new HashMap<>();
+        for (int i = 0; i < 1000; i++) {
+            fixed.merge(3600, 1, Integer::sum);
+            jitter.merge(3600 + r.nextInt(600), 1, Integer::sum);   // 基础 1 小时 + 0~10 分钟
+        }
+        System.out.println("雪崩：固定 TTL 同一秒最多过期 " + Collections.max(fixed.values()) + " 个");
+        System.out.println("雪崩：随机 TTL 同一秒最多过期 " + Collections.max(jitter.values()) + " 个");
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-[2 条入参] 你好，记住了。 | finish=stop | tokens 15+7=22
-[4 条入参] 你叫polarBear。 | finish=stop | tokens 27+12=39
-历史角色: ['system', 'user', 'assistant', 'user', 'assistant']
---- 新开一个会话（不带历史）
-[2 条入参] 我不知道你叫什么，你还没告诉我。 | finish=stop | tokens 9+16=25
---- max_tokens 太小
-[6 条入参] 你叫po | finish=length | tokens 44+4=48
+穿透：只用空值缓存，100 次请求查库 1 次
+穿透：布隆过滤器拦截，100 次请求查库 0 次
+正常 id 查两次，查库 1 次（第二次命中缓存）
+击穿：50 并发请求，查库 1 次
+雪崩：固定 TTL 同一秒最多过期 1000 个
+雪崩：随机 TTL 同一秒最多过期 7 个
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 今天代码：新开一个会话，只带 system
-chat([{"role": "system", "content": "你是助手"}], "我叫什么？")
-```
+黑产不停请求 /goods?id=-1、-2、-3……每个 id 都不存在。这是？
 
-- A. 你叫polarBear。
-- B. 我不知道你叫什么，你还没告诉我。
-- C. 抛出异常
+- A. 缓存穿透
+- B. 缓存击穿
+- C. 缓存雪崩
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。接口无状态，新的 messages 里没有"我叫polarBear"，模型无从得知。
+**正确答案：A**。数据本身不存在，缓存不可能命中。这种换 id 刷的情况空值缓存效果有限，要靠布隆过滤器和参数校验。
 
 </details>
 
 ### 2. 先作答
 
-chat(history, "我叫什么？", max_tokens=4)   # finish_reason 是？
+布隆过滤器说"id=88 存在"，那么？
 
-- A. stop
-- B. length
-- C. content_filter
+- A. 一定存在
+- B. 可能存在，有误判
+- C. 一定不存在
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。输出达到 max_tokens 被截断，finish_reason 为 length，回答只剩"你叫po"。
+**正确答案：B**。多个元素的哈希位可能重叠，所以"存在"可能误判；"不存在"是确定的。
 
 </details>
 
 ### 3. 先作答
 
-多轮对话里，模型的回复为什么也要 append 进 history？
+互斥锁重建缓存时，拿到锁后为什么还要再查一次缓存？
 
-- A. 为了计费
-- B. 下一轮模型需要知道自己说过什么，否则上下文断裂
-- C. SDK 强制要求
+- A. 多余，可以去掉
+- B. 排队等锁的线程拿到锁时，缓存可能已被前一个线程重建好
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。模型只看本次请求里的 messages，自己说过的话也得由你带回去。
+**正确答案：B**。不做双重检查，50 个排队线程会依次查库 50 次，锁就白加了。
 
 </details>
 
 ### 4. 先作答
 
-为什么不建议由前端把完整历史 messages 传给后端？
+凌晨 0 点批量预热 10 万个商品缓存，TTL 都是 24 小时。第二天 0 点会发生？
 
-- A. 前端存不下
-- B. 历史可被篡改，用户能伪造 assistant 或 system 消息
-- C. 浏览器不支持 JSON
+- A. 击穿
+- B. 雪崩
+- C. 什么都不会发生
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。历史应由后端按会话 id 存储，前端只传新消息。
+**正确答案：B**。大量 key 同一时刻过期，请求集中打到数据库。TTL 要加随机值。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 模型为什么能"记住"上一轮？</summary>
+<details><summary>1. 穿透、击穿、雪崩的区别？</summary>
 
-它记不住，接口无状态；是后端把完整历史 messages（含 assistant 回复）每轮重新发送。
-
-</details>
-
-<details><summary>2. finish_reason 常见值和含义？</summary>
-
-stop 正常结束；length 被 max_tokens 截断；tool_calls 要调工具；content_filter 被安全策略拦截。
+穿透：数据不存在；击穿：单个热点 key 过期；雪崩：大批 key 同时过期或 Redis 宕机。
 
 </details>
 
-<details><summary>3. 怎么换一家 OpenAI 兼容的模型？</summary>
+<details><summary>2. 布隆过滤器的特点？</summary>
 
-改 base_url、api_key、model 三项；参数支持和错误格式的差异放在网关层适配。
+位数组 + 多个哈希，判断"不存在"一定准，"存在"可能误判；省内存但不支持删除。
+
+</details>
+
+<details><summary>3. 击穿的两种解法和代价？</summary>
+
+互斥锁：数据一致但要等待；逻辑过期：不用等但短暂返回旧值。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 把 `history` 换成一个 `ConversationStore` 类（dict 模拟数据库，按 conversation_id 存消息）；② 调用前用第 57 天的 `fit()` 裁剪；③ 当 finish_reason 为 length 时打印告警并把 max_tokens 翻倍重试一次。交付：代码 + 运行输出，输出里能看到"截断 → 重试成功"。
+在 `CacheProblems.java` 基础上实现"逻辑过期"版本的 `getHotLogical`：value 里带 expireAt，过期时立即返回旧值，并用一个 `ExecutorService` 单线程异步重建（同样要加锁防止重复重建）。用 50 个线程并发调用，最后打印查库次数和每个线程拿到的值是否都非空。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我用 openai SDK 加 MockTransport 跑通了多轮对话（粘贴代码）。请你扮演面试官，围绕"多轮对话历史怎么存、怎么裁剪、finish_reason 怎么处理、怎么接入多家厂商"连环追问我 4 个问题，一次一个，每个问题我答完你只指出漏洞，不给标准答案。
+请你扮演面试官，就"缓存穿透 / 击穿 / 雪崩"对我连续追问：先问区别，再根据我的回答追问解法的代价、布隆过滤器误判率怎么定、互斥锁等待超时怎么办。一次只问一个问题，我答完再点评并给出下一问。
 ```
 
 ## 完成标准（今天算学会的证据）

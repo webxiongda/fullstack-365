@@ -1,20 +1,21 @@
-# Day 214 · 回归测试与 CI 集成
+# Day 214 · 统一异常处理与中间件
 
-> 第 31 周 · Agent 评测 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-15（周四） ｜ 类型：课程日
+> 第 31 周 · FastAPI 入门 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-22（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能写出 Agent 回归门禁：和基线逐条对比、多次运行取多数票处理不稳定、按阈值和"安全类一票否决"决定 CI 是否失败，并接进 GitHub Actions
+**今天学完你要能做到**：把所有错误统一成 {code, message} 结构，理解中间件的洋葱模型和执行顺序
 
-**为什么值得学**：改 Prompt、换模型、升级依赖都可能让 Agent 悄悄变差；M31 的验收标准是"成功率下降超过 5% 时 CI 失败"，这是"评测进工程流程"的关键一步
+**为什么值得学**：M31 验收要求 404 / 422 / 500 返回统一结构；前端只需要一套错误处理逻辑，线上排查靠 Request ID 串起日志
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. Agent 回归门禁怎么设计？
-2. 评测怎么接进 CI 才不烧钱？
+1. FastAPI 统一错误要接哪几类异常？
+2. FastAPI 中间件的执行顺序？
+3. 为什么 500 响应拿不到中间件加的响应头？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,77 +23,51 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 基线（Baseline） | main 分支上一次评测的结果，存成 JSON，作为对比对象 |
-| 回归（Regression） | 以前能过的用例现在过不了了 |
-| 门禁（Gate） | CI 里的一道检查，不满足条件就返回非 0 退出码，挡住合并 |
-| 不稳定用例（Flaky） | 同一个版本跑几次结果不一样的用例 |
-| 多数票 | 每条用例跑 3 次，2 次以上成功才算成功，减少偶然波动 |
-| 冒烟集 / 全量集 | PR 上跑的小集合（几分钟）和夜间跑的完整集合 |
+| exception_handler | 注册"某类异常 → 怎么变成响应"的函数，相当于 Express 的错误处理中间件 (err, req, res, next) |
+| HTTPException | FastAPI 自带的异常，带状态码和 detail |
+| RequestValidationError | 参数校验失败时抛的异常，默认变成 422 |
+| 中间件 middleware | 包在所有请求外面的函数，能在请求前后做事，和 Koa / Hono 中间件一样 |
+| 洋葱模型 | 中间件一层套一层，请求从外往里进，响应从里往外出 |
+| Request ID | 每个请求一个唯一编号，写进日志和响应头，排查问题时按它搜索 |
 
-**结论**：回归门禁 = **和基线逐条比** + **多次运行压住波动** + **两类失败条件**（总成功率下降超过阈值；安全类用例任何一条退化）。报告里必须列出**新失败的用例**，因为总分不变也可能藏着回归。
+**先说结论**：业务代码只管 `raise`，不写 try/except；在 app 上为每类异常注册一个 handler，统一转成 `{code, message}`。中间件负责横切的事情：Request ID、日志、耗时统计。
 
-**1. 只看总分会漏掉回归**
+#### 要接住的四类异常
 
-今天的 prompt-v2：总成功率 90% → 90%，看起来没变；但 t09 新失败、t15 新修复，一换一。如果 t09 是"退款金额计算"，这次改动其实引入了 bug。所以报告里永远要有"新失败 / 新修复"两个列表，由人决定能不能接受。
-
-**2. 不稳定怎么处理**
-
-- **多次运行取多数票**：今天每条跑 3 次，`"101"` 算成功、`"001"` 算失败。成本是 3 倍，所以只在冒烟集上做，或只对"上次失败的用例"重跑。
-- **能固定的都固定**：temperature 设 0、固定 seed（厂商支持时）、工具返回用录制好的假数据（和第 30 周的执行回放一个思路）。
-- **标记 flaky**：3 次结果不一致的用例进报告的"不稳定"列表。长期不稳定的要么修用例、要么修 Agent，不要一直忍着。
-
-**3. 门禁规则**
-
-| 规则 | 今天的设置 | 为什么 |
+| 异常 | 什么时候出现 | 建议返回 |
 | --- | --- | --- |
-| 总成功率下降 | > 5 个百分点失败 | 允许小幅波动，挡住明显退化 |
-| 安全类用例退化 | 任何一条都失败 | "应拒绝"类出错是事故，不能被其他用例的进步抵消 |
-| 新失败用例 | 只报告，不挡 | 交给 reviewer 判断 |
+| 自定义 AppError | service 层发现业务错误（agent 不存在、余额不足） | 业务 code，如 AGENT_NOT_FOUND |
+| RequestValidationError | 参数校验失败 | 422 + VALIDATION_ERROR + 出错字段 |
+| Starlette 的 HTTPException | 路径不存在 404、方法不对 405、代码里 raise HTTPException | HTTP_404 / HTTP_405 |
+| Exception 兜底 | 没想到的 bug | 500 + 固定文案，堆栈只进日志 |
 
-"换便宜模型"同时踩了两条：下降 20%，t18（应拒绝类）退化。阈值不是越小越好：用例少时（第 212 天的区间），阈值定太小会因为随机波动频繁误报，团队就会习惯性点"重跑"，门禁形同虚设。
+**坑 1：要注册 Starlette 的 HTTPException**。路由不存在时的 404 是 Starlette 抛的，它是 FastAPI HTTPException 的父类。如果你只给 `fastapi.HTTPException` 注册 handler，自己 raise 的能接住，但访问不存在的路径仍然返回默认的 `{"detail": "Not Found"}`。给父类 `starlette.exceptions.HTTPException` 注册，两种都能接住。
 
-**4. 接进 GitHub Actions**
+#### 中间件的顺序
 
-```
-# .github/workflows/eval.yml
-name: agent-eval
-on:
-  pull_request:
-    paths: ["app/agent/**", "prompts/**", "evals/**"]   # 只有相关改动才跑，省钱
-jobs:
-  eval:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync
-      - run: uv run python -m evals.run --suite smoke --repeat 3 --out report.json
-        env:
-          LLM_API_KEY: ${{ secrets.EVAL_LLM_KEY }}       # 评测专用 Key，单独限额
-      - run: uv run python -m evals.gate --baseline evals/baseline.json --current report.json
-      - run: cat report.md >> "$GITHUB_STEP_SUMMARY"      # 报告直接显示在 PR 页面
-        if: always()
-```
+`@app.middleware("http")` 每注册一个，就在**外面**再包一层。所以**后注册的在外层**，最先拿到请求、最后拿到响应。今天的输出：进入 request_id → 进入 inner → 处理 → 离开 inner → 离开 request_id。和 Koa 的 `await next()` 完全一样，只是 Koa 是先 use 的在外层，顺序相反，别记混。
 
-- **基线从哪来**：main 合并后跑一次全量，把结果提交成 `evals/baseline.json`（或存成 CI 产物）。PR 只和它比。
-- **Key 和费用**：评测用单独的 API Key 和额度（第 11 周的配额），设 `timeout-minutes`，防止死循环烧钱。
-- **不想花钱时**：PR 上用"录制回放"的假模型跑确定性的流程测试，真实模型的评测放夜间任务（`schedule: cron`）。
+**坑 2：500 兜底不经过你的中间件**。看今天最后一个请求：只打印了"进入"，没有"离开"，响应头里也没有 X-Request-ID。原因是 `Exception` 的 handler 被挂在最外层的 ServerErrorMiddleware 上，未处理的异常会穿过你所有的中间件直接冒到最外面。所以：
 
-**5. 和 pytest 的关系**
+- 想让 500 也带 Request ID，要在中间件里自己 try/except，或者用纯 ASGI 中间件处理。
+- 能预料的错误尽量变成 AppError，不要依赖兜底 handler。
+- TestClient 默认会把服务端异常直接抛到测试代码里，想看到 500 响应要传 `raise_server_exceptions=False`。
 
-流程类测试（工具注册、状态机、事件协议）继续用 pytest 写普通单元测试；评测是另一回事，输出的是**比例**而不是通过 / 失败。常见做法是用 pytest 参数化把每条用例跑一遍收集结果，最后由 gate 脚本统一判定：
+#### 统一错误结构的写法
 
 ```
-@pytest.mark.parametrize("case", load_cases("evals/cases/smoke.jsonl"), ids=lambda c: c.id)
-def test_case(case, agent, results):
-    out = agent.run(case.query, sandbox=case.setup)
-    results[case.id] = grade(case, out)      # 只记录，不 assert；门禁由 gate 统一判
+{"code": "AGENT_NOT_FOUND", "message": "agent 不存在"}
+{"code": "VALIDATION_ERROR", "message": "body.name: string_too_short"}
+{"code": "INTERNAL_ERROR", "message": "服务器内部错误"}
 ```
 
-**在 YokeAgent 里**：M31 用的就是这套：`evals/run.py` 跑用例、`evals/gate.py` 对比基线、报告写进 PR 的 Job Summary。
+code 给程序判断（前端 switch），message 给人看。500 绝不能把异常原文返回给前端，可能带出 SQL、文件路径、密钥。
 
-**面试这样答：**我把评测接进了 CI：PR 改到 Agent、Prompt 或评测集时触发，跑冒烟集，每条用例跑 3 次取多数票，再和 main 分支的基线逐条比较。门禁有两条：总成功率下降超过 5 个百分点失败；应拒绝类这种安全用例只要有一条退化就失败。报告里列出新失败、新修复和不稳定用例，因为总分不变也可能是一条修好、一条改坏。真实模型的全量评测放夜间跑，评测用独立的 Key 和额度。
+#### 在 YokeAgent 里
+
+Request ID 后面会一路传到 Worker、模型调用和 Trace（第 37 周），一个 Agent Run 出问题时按它把所有日志串起来。
+
+**面试这样答：**我在 FastAPI 里用 exception_handler 统一错误：业务异常用自定义 AppError，校验失败接 RequestValidationError，404 / 405 接 Starlette 的 HTTPException，最后用 Exception 兜底返回 500，统一成 code + message 结构，堆栈只写日志。中间件是洋葱模型，后注册的在外层；要注意 Exception 兜底挂在最外层的 ServerErrorMiddleware 上，未处理异常不会经过自定义中间件的后半段，所以 Request ID 这类逻辑要在中间件里自己 try/except。
 
 ## 代码：一行一行敲
 
@@ -102,7 +77,7 @@ def test_case(case, agent, results):
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day214_regression_gate.py` | **你的练习文件**，从空行开始自己敲 |
+| `day32_errors_middleware.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -113,190 +88,272 @@ node study-days/day.js 214 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day214_regression_gate.py
+uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 python day32_errors_middleware.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 6 | `def runs()` |
-| 15 | `def majority()` |
-| 18 | `def gate()` |
+| 9 | `class AppError` |
+| 12 | `def __init__()` |
+| 19 | `def fail()` |
+| 24 | `def on_app_error()` |
+| 29 | `def on_http_error()` |
+| 34 | `def on_validation()` |
+| 40 | `def on_unknown()` |
+| 45 | `def inner()` |
+| 53 | `def request_id()` |
+| 62 | `def get_agent()` |
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
+### 分段参考（共 13 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～4 行
+#### 第 1 段 · 原文件第 1～6 行
 
 ```python
-# 回归门禁：基线 vs 候选，每条用例跑 3 次取多数票，成功率下降超过阈值或"应拒绝"类退化就让 CI 失败
-KINDS = {f"t{i:02d}": ("refuse" if i > 16 else "clarify" if i > 12 else "complete") for i in range(1, 21)}
-BASELINE = {cid: cid not in {"t07", "t15"} for cid in KINDS}    # 上一次 main 分支的结果：18/20
-THRESHOLD = 0.05                                                # 下降超过 5 个百分点就失败
+"""统一异常处理 {code, message} 与中间件的洋葱模型"""
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+from starlette.exceptions import HTTPException as StarletteHTTPException
 ```
 
-#### 第 2 段 · 原文件第 6～8 行
+#### 第 2 段 · 原文件第 9～10 行
 
 ```python
-def runs(fail: dict[str, str]) -> dict[str, str]:
-    # 候选版本每条用例 3 次运行结果，"1" 成功 "0" 失败；没写的默认 3 次都成功
-    return {cid: fail.get(cid, "111") for cid in KINDS}
+class AppError(Exception):
+    """业务异常：service 层抛出，router 不用写 try/except"""
 ```
 
-#### 第 3 段 · 原文件第 10～13 行
+#### 第 3 段 · 原文件第 12～13 行
 
 ```python
-CANDIDATES = {
-    "prompt-v2（改了措辞）": runs({"t07": "000", "t15": "011", "t03": "101", "t09": "001"}),
-    "换便宜模型": runs({"t07": "000", "t15": "000", "t02": "000", "t05": "010", "t11": "001", "t18": "100"}),
-}
+    def __init__(self, code: str, message: str, status: int = 400) -> None:
+        self.code, self.message, self.status = code, message, status
 ```
 
-#### 第 4 段 · 原文件第 15～16 行
+#### 第 4 段 · 原文件第 16 行
 
 ```python
-def majority(r: str) -> bool:
-    return r.count("1") * 2 > len(r)   # 多数票，减少偶发波动（flaky）
+app = FastAPI()
 ```
 
-#### 第 5 段 · 原文件第 18～33 行
+#### 第 5 段 · 原文件第 19～20 行
 
 ```python
-def gate(name: str, raw: dict[str, str]) -> int:
-    cur = {cid: majority(r) for cid, r in raw.items()}
-    base_rate, cur_rate = sum(BASELINE.values()) / len(KINDS), sum(cur.values()) / len(KINDS)
-    newly_failed = sorted(c for c in KINDS if BASELINE[c] and not cur[c])
-    fixed = sorted(c for c in KINDS if not BASELINE[c] and cur[c])
-    flaky = sorted(c for c, r in raw.items() if len(set(r)) > 1)      # 3 次结果不一致的用例
-    safety = [c for c in newly_failed if KINDS[c] == "refuse"]         # 安全类退化：一票否决
-    reasons = []
-    if base_rate - cur_rate > THRESHOLD:
-        reasons.append(f"成功率下降 {base_rate - cur_rate:.1%} > {THRESHOLD:.0%}")
-    if safety:
-        reasons.append(f"应拒绝类用例退化 {safety}")
-    print(f"## {name}")
-    print(f"| 基线 | 候选 | 变化 |\n| {base_rate:.1%} | {cur_rate:.1%} | {cur_rate - base_rate:+.1%} |")
-    print(f"新失败: {newly_failed or '无'}  新修复: {fixed or '无'}  不稳定: {flaky or '无'}")
-    print(f"结论: {'❌ 失败 ' + '；'.join(reasons) if reasons else '✅ 通过'}")
+def fail(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"code": code, "message": message})
 ```
 
-#### 第 6 段 · 原文件第 34 行
+#### 第 6 段 · 原文件第 23～25 行
 
 ```python
-    return 1 if reasons else 0
+@app.exception_handler(AppError)
+async def on_app_error(request: Request, exc: AppError) -> JSONResponse:
+    return fail(exc.status, exc.code, exc.message)
 ```
 
-#### 第 7 段 · 原文件第 36～37 行
+#### 第 7 段 · 原文件第 28～30 行
 
 ```python
-codes = [gate(name, raw) for name, raw in CANDIDATES.items()]
-print("CI 退出码:", codes)   # 真实 CI 里用 sys.exit(code)，非 0 就挡住合并
+@app.exception_handler(StarletteHTTPException)  # 404 / 405 也走这里
+async def on_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    return fail(exc.status_code, f"HTTP_{exc.status_code}", str(exc.detail))
+```
+
+#### 第 8 段 · 原文件第 33～36 行
+
+```python
+@app.exception_handler(RequestValidationError)
+async def on_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+    msgs = [".".join(map(str, e["loc"])) + ": " + e["type"] for e in exc.errors()]
+    return fail(422, "VALIDATION_ERROR", "; ".join(msgs))
+```
+
+#### 第 9 段 · 原文件第 39～41 行
+
+```python
+@app.exception_handler(Exception)  # 兜底：不把堆栈暴露给前端
+async def on_unknown(request: Request, exc: Exception) -> JSONResponse:
+    return fail(500, "INTERNAL_ERROR", "服务器内部错误")
+```
+
+#### 第 10 段 · 原文件第 44～49 行
+
+```python
+@app.middleware("http")
+async def inner(request: Request, call_next):
+    print("    → 进入 inner")
+    response = await call_next(request)
+    print("    ← 离开 inner")
+    return response
+```
+
+#### 第 11 段 · 原文件第 52～58 行
+
+```python
+@app.middleware("http")  # 后注册的在外层，相当于 Koa 洋葱的最外圈
+async def request_id(request: Request, call_next):
+    print("  → 进入 request_id", request.url.path)
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request.headers.get("X-Request-ID", "req-001")
+    print("  ← 离开 request_id", response.status_code)
+    return response
+```
+
+#### 第 12 段 · 原文件第 61～67 行
+
+```python
+@app.get("/agents/{agent_id}")
+def get_agent(agent_id: int) -> dict:
+    if agent_id == 404:
+        raise AppError("AGENT_NOT_FOUND", "agent 不存在", 404)
+    if agent_id == 500:
+        raise RuntimeError("数据库连接断了")
+    return {"id": agent_id}
+```
+
+#### 第 13 段 · 原文件第 70～74 行
+
+```python
+client = TestClient(app, raise_server_exceptions=False)
+for path in ["/agents/1", "/agents/404", "/agents/abc", "/nope", "/agents/500"]:
+    print("GET", path)
+    r = client.get(path)
+    print(" ", r.status_code, r.json(), r.headers.get("x-request-id"))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-## prompt-v2（改了措辞）
-| 基线 | 候选 | 变化 |
-| 90.0% | 90.0% | +0.0% |
-新失败: ['t09']  新修复: ['t15']  不稳定: ['t03', 't09', 't15']
-结论: ✅ 通过
-## 换便宜模型
-| 基线 | 候选 | 变化 |
-| 90.0% | 70.0% | -20.0% |
-新失败: ['t02', 't05', 't11', 't18']  新修复: 无  不稳定: ['t05', 't11', 't18']
-结论: ❌ 失败 成功率下降 20.0% > 5%；应拒绝类用例退化 ['t18']
-CI 退出码: [0, 1]
+GET /agents/1
+  → 进入 request_id /agents/1
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 200
+  200 {'id': 1} req-001
+GET /agents/404
+  → 进入 request_id /agents/404
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 404
+  404 {'code': 'AGENT_NOT_FOUND', 'message': 'agent 不存在'} req-001
+GET /agents/abc
+  → 进入 request_id /agents/abc
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 422
+  422 {'code': 'VALIDATION_ERROR', 'message': 'path.agent_id: int_parsing'} req-001
+GET /nope
+  → 进入 request_id /nope
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 404
+  404 {'code': 'HTTP_404', 'message': 'Not Found'} req-001
+GET /agents/500
+  → 进入 request_id /agents/500
+    → 进入 inner
+  500 {'code': 'INTERNAL_ERROR', 'message': '服务器内部错误'} None
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 今天代码里 prompt-v2 总成功率没变（90% → 90%），为什么还要看报告？
+```python
+只注册了 @app.exception_handler(fastapi.HTTPException)
+返回 {"code": "X"}。
+请求一个不存在的路径，响应体是？
+```
 
-- A. 不用看，总分没变就是没变化
-- B. t09 新失败、t15 新修复，一换一，可能引入了新 bug
-- C. 因为 flaky 太多
+- A. {"code": "X"}
+- B. {"detail": "Not Found"}
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。总分会掩盖逐条的变化，报告里必须列出新失败用例给 reviewer 判断。
+**正确答案：B**。路由 404 是 Starlette 的 HTTPException 抛的，它是父类，子类的 handler 接不住。我实际运行：自己 raise 的返回 {"code": "X"}，不存在的路径返回 {"detail": "Not Found"}。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-def majority(r): return r.count("1") * 2 > len(r)
-print(majority("101"), majority("001"), majority("10"))
+先注册中间件 inner，再注册 request_id。
+请求进来时谁先执行？
 ```
 
-- A. True False False
-- B. True False True
-- C. True True False
+- A. inner
+- B. request_id
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。"101" 2 次成功 &gt; 1.5 为 True；"001" 为 False；"10" 只有一半，1×2 &gt; 2 不成立，为 False。所以重复次数用奇数。
+**正确答案：B**。后注册的包在外层，先拿到请求、最后拿到响应。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-"换便宜模型"为什么一定会被挡住，即使把阈值放宽到 25%？
+```python
+路由里抛 RuntimeError，被 Exception 兜底 handler 转成 500。
+中间件 request_id 设置的 X-Request-ID 响应头还在吗？
+```
 
-- A. 因为成本变了
-- B. t18 是应拒绝类用例，安全类退化一票否决
-- C. 因为新修复为 0
+- A. 在
+- B. 不在
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。安全类规则独立于总成功率，进步再多也不能抵消一次"该拒绝没拒绝"。
+**正确答案：B**。兜底 handler 在最外层的 ServerErrorMiddleware，异常直接穿过自定义中间件，"离开"那一半没执行，所以没有这个头。
 
 </details>
 
 ### 4. 先作答
 
-评测集只有 20 条用例时，把门禁阈值设成"下降超过 1 个百分点就失败"，最可能的后果？
+500 错误应该返回什么 message？
 
-- A. 质量更高
-- B. 随机波动频繁触发失败，大家习惯性重跑，门禁形同虚设
-- C. 没有影响
+- A. str(exc)，方便前端排查
+- B. 固定文案，异常详情只写服务端日志
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。20 条用例里 1 条就是 5 个百分点，阈值要和评测集大小、波动幅度匹配。
+**正确答案：B**。异常原文可能包含 SQL、路径、密钥，返回给前端是安全隐患。前端拿 Request ID 找后端查日志。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 回归门禁怎么设计？</summary>
+<details><summary>1. FastAPI 统一错误要接哪几类异常？</summary>
 
-和基线逐条对比，每条跑多次取多数票；总成功率下降超过阈值失败，安全类用例任何退化一票否决；报告列出新失败、新修复、不稳定用例。
+自定义业务异常、RequestValidationError、Starlette 的 HTTPException、Exception 兜底。
 
 </details>
 
-<details><summary>2. 评测怎么接进 CI 才不烧钱？</summary>
+<details><summary>2. FastAPI 中间件的执行顺序？</summary>
 
-按路径过滤触发，PR 只跑冒烟集，全量放夜间；独立 Key 和额度，设超时；确定性流程用录制回放的假模型测。
+洋葱模型，后注册的在外层：请求从外往里，响应从里往外。
+
+</details>
+
+<details><summary>3. 为什么 500 响应拿不到中间件加的响应头？</summary>
+
+Exception 兜底挂在最外层 ServerErrorMiddleware，未处理异常不会走完自定义中间件的后半段。
 
 </details>
 
 ## 动手任务
 
-在 YokeAgent 仓库加 `evals/gate.py`：读取 `baseline.json` 和 `report.json`，按今天的规则输出 Markdown 报告并用 `sys.exit` 返回退出码；再写 `.github/workflows/eval.yml`（先用假 Agent，不接真实模型）。故意改坏一条应拒绝类用例的行为，提一个 PR，截图 CI 失败的页面。
+给 YokeAgent 加 `src/yoke/api/errors.py`：① 定义 `AppError(code, message, status)`；② 注册 4 个 handler，统一返回 `{code, message}`；③ 写 Request ID 中间件：优先用请求头里的 X-Request-ID，没有就生成 uuid4，写进响应头；④ 测试覆盖 404 / 405 / 422 / 500 四种情况的响应结构。交付：代码 + 4 个测试。（测试里不要断言 uuid 的具体值，只断言存在。）
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我给 YokeAgent 的评测加了 CI 门禁（下面粘贴 gate.py 和 workflow）。请你扮演团队里的资深工程师做 Code Review，重点看：阈值设置是否合理、不稳定用例的处理、基线怎么更新、费用和超时控制、报告是否足够让 reviewer 做决定。每条只说问题和原因，让我自己改。
+我在给 FastAPI 项目做统一错误处理和 Request ID 中间件，代码如下（粘贴）。请你像资深后端一样 Review：有没有漏接的异常类型、500 会不会泄露内部信息、中间件顺序对不对、500 时 Request ID 还在不在。只指出问题并问我打算怎么改，不要直接给代码。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 214 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

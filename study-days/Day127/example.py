@@ -1,68 +1,77 @@
-# 不用 SDK 的 Client，自己当 Host：起一个 MCP Server 子进程，用 stdio 手发 JSON-RPC，看清协议长什么样
-# 以 mcp==2.3.0 为准；Server 端用 SDK 的 MCPServer（v1 叫 FastMCP）
-import json
-import subprocess
-import sys
-
-from mcp.server.mcpserver import MCPServer
-
-server = MCPServer("yoke-kb", version="0.1.0")
+# 模型网关的第一层：统一用 OpenAI Chat Completions 格式，对"非兼容厂商"写适配器
+import json, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import httpx
 
 
-@server.tool()
-def search_docs(query: str, top_k: int = 2) -> list[str]:
-    """在 YokeAgent 知识库里检索文档标题"""
-    docs = ["MCP 协议入门", "MCP 传输方式", "Agent Loop 设计"]
-    return [d for d in docs if query.lower() in d.lower()][:top_k]
+class FakeVendors(BaseHTTPRequestHandler):
+    """本地假服务：/a 是 OpenAI 兼容厂商，/b 是 Anthropic 风格厂商（字段名都不一样）"""
+    def log_message(self, *args): pass
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        last = req["messages"][-1]["content"]
+        if self.path == "/a/v1/chat/completions":
+            out = {"choices": [{"message": {"role": "assistant", "content": f"A 答：{last}"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}}
+        else:  # /b/v1/messages：system 单独一个字段、必须给 max_tokens、内容是 block 数组
+            assert "max_tokens" in req and all(m["role"] != "system" for m in req["messages"])
+            out = {"content": [{"type": "text", "text": f"B 答（system={req['system']}）：{last}"}],
+                   "stop_reason": "max_tokens", "usage": {"input_tokens": 20, "output_tokens": 8}}
+        data = json.dumps(out, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 
-def short(obj: dict) -> str:
-    # 一行 JSON，超过 110 个字符截断，方便看结构
-    text = json.dumps(obj, ensure_ascii=False)
-    return text if len(text) <= 110 else text[:110] + " ..."
+def to_vendor_b(req: dict) -> dict:
+    # 统一格式 → B 厂商格式：抽出 system，补默认 max_tokens
+    system = "\n".join(m["content"] for m in req["messages"] if m["role"] == "system")
+    msgs = [m for m in req["messages"] if m["role"] != "system"]
+    return {"model": req["model"], "system": system, "messages": msgs, "max_tokens": req.get("max_tokens", 1024)}
 
 
-def host() -> None:
-    # Host 负责拉起 Server 进程：stdin 发请求，stdout 收响应，一行一条 JSON
-    proc = subprocess.Popen(
-        [sys.executable, __file__, "serve"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
-
-    def send(msg: dict) -> dict | None:
-        print("→", short(msg))
-        proc.stdin.write(json.dumps(msg) + "\n")
-        proc.stdin.flush()
-        if "id" not in msg:  # 通知（notification）没有 id，不等回复
-            return None
-        resp = json.loads(proc.stdout.readline())
-        print("←", short(resp))
-        return resp
-
-    # 1. 握手：协商协议版本和能力
-    init = send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": "2025-11-25", "capabilities": {},
-        "clientInfo": {"name": "yoke-host", "version": "0.1"}}})
-    r = init["result"]
-    print("   协商版本:", r["protocolVersion"], "| 服务端:", r["serverInfo"]["name"], "| 能力:", sorted(r["capabilities"]))
-    send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    # 2. 发现工具
-    tools = send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    t0 = tools["result"]["tools"][0]
-    print("   工具:", t0["name"], "| 必填参数:", t0["inputSchema"]["required"])
-    # 3. 调用工具
-    call = send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                 "params": {"name": "search_docs", "arguments": {"query": "mcp"}}})
-    print("   isError:", call["result"]["isError"], "| structuredContent:", call["result"]["structuredContent"])
-    # 4. 调一个不存在的方法：协议层错误
-    send({"jsonrpc": "2.0", "id": 4, "method": "tools/run"})
-    proc.stdin.close()
-    proc.wait()
-    print("Server 退出码:", proc.returncode)
+STOP_MAP = {"end_turn": "stop", "max_tokens": "length", "tool_use": "tool_calls"}
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["serve"]:
-        server.run("stdio")  # 子进程：从 stdin 读请求，往 stdout 写响应
-    else:
-        host()
+def from_vendor_b(resp: dict) -> dict:
+    # B 厂商响应 → 统一格式：拼文本、映射结束原因、改 usage 字段名
+    text = "".join(b["text"] for b in resp["content"] if b["type"] == "text")
+    u = resp["usage"]
+    return {"content": text, "finish_reason": STOP_MAP[resp["stop_reason"]],
+            "usage": {"prompt_tokens": u["input_tokens"], "completion_tokens": u["output_tokens"],
+                      "total_tokens": u["input_tokens"] + u["output_tokens"]}}
+
+
+def from_openai(resp: dict) -> dict:
+    c = resp["choices"][0]
+    return {"content": c["message"]["content"], "finish_reason": c["finish_reason"], "usage": resp["usage"]}
+
+
+# 模型名 → (厂商前缀, 路径, 请求转换, 响应转换)
+PROVIDERS = {
+    "vendor-a/chat-small": ("/a", "/v1/chat/completions", lambda r: r, from_openai),
+    "vendor-b/chat-large": ("/b", "/v1/messages", to_vendor_b, from_vendor_b),
+}
+
+
+def chat(client: httpx.Client, req: dict) -> dict:
+    prefix, path, to_req, from_resp = PROVIDERS[req["model"]]
+    upstream = {**to_req(req), "model": req["model"].split("/")[1]}  # 去掉厂商前缀再发给上游
+    r = client.post(prefix + path, json=upstream)
+    r.raise_for_status()
+    return {"model": req["model"], **from_resp(r.json())}
+
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeVendors)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+# trust_env=False：不读系统代理环境变量，本地假服务直连
+with httpx.Client(base_url=f"http://127.0.0.1:{srv.server_port}", trust_env=False, timeout=5) as client:
+    for model in PROVIDERS:
+        req = {"model": model, "messages": [{"role": "system", "content": "你是客服"},
+                                            {"role": "user", "content": "退款多久到账"}]}
+        print(json.dumps(chat(client, req), ensure_ascii=False))
+print("B 请求体:", json.dumps(to_vendor_b({"model": "x", "messages": [{"role": "system", "content": "s"},
+                                                                    {"role": "user", "content": "u"}]}), ensure_ascii=False))
+srv.shutdown()

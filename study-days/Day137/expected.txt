@@ -1,6 +1,8 @@
-hits: ['cache:旧结果', 'kb:退款规则', 'web:消费者权益法']
-cost: {'llm': 1, 'kb': 3, 'web': 8}
-messages: [('h1', '怎么退款'), ('a1', '找到 3 条')]
-同 id 替换: ['怎么退款', '找到 3 条']
-删除 h1  : ['a1']
-InvalidUpdateError: At key 'query': Can receive only one value per step. Use an Annotated key to handle multiple values.
+原始分数加权: [('d1', 6.585), ('d7', 3.365), ('d3', 3.05), ('d8', 1.1)]
+min-max 后加权: [('d7', 0.7149), ('d1', 0.5), ('d2', 0.3333), ('d9', 0.25)]
+RRF k=60: [('d7', 0.0323), ('d1', 0.0318), ('d2', 0.0161), ('d3', 0.0161)]
+  d7 常见报错排查指南
+  d1 ERR-4031：API Key 过期的处理办法
+  d2 接口报错怎么联系客服
+d1 = 0.0318 | d7 = 0.0323
+k=1 时: [('d7', 0.75), ('d1', 0.6667), ('d2', 0.3333), ('d3', 0.3333)]

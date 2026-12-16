@@ -1,20 +1,21 @@
-# Day 019 · ruff、pre-commit 与项目规范
+# Day 019 · Iterator、fail-fast 与不可变集合
 
-> 第 3 周 · 类型系统与工程化 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-01（周五） ｜ 类型：课程日
+> 第 3 周 · 集合框架与源码 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-08（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：用 ruff 做 lint 和格式化，用 pre-commit 在提交前自动检查，把 pyproject.toml 配成团队规范
+**今天学完你要能做到**：理解 Iterator 和 fail-fast 机制，会在遍历中安全删除元素，会用 Collections 工具类
 
-**为什么值得学**：工程规范是高级岗的基本要求；YokeAgent 的 CI（第 8 周）会跑 ruff + pytest + mypy，本地先用 pre-commit 拦住，不把问题带到 CI
+**为什么值得学**："for 循环里删除元素报 ConcurrentModificationException"是新人最常见的线上 bug 之一，也是面试高频追问
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. ruff 替代了哪些工具？
-2. pre-commit 的作用和局限？
+1. 什么是 fail-fast？
+2. 遍历 ArrayList 时怎么安全删除？
+3. unmodifiableList 和 List.copyOf 的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,95 +23,62 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| lint | 检查代码里的可疑写法（未使用的变量、== None），对照 ESLint |
-| formatter | 只管排版（引号、空格、换行），不改逻辑，对照 Prettier |
-| ruff | Astral 公司用 Rust 写的 Python lint + 格式化工具，和 uv 是同一家 |
-| 规则码 | 每条规则的编号，如 F401（未使用的 import）、B006（可变默认参数），字母是规则集 |
-| safe / unsafe fix | 能自动修的问题分两种：安全的直接改；可能改变行为的要加 `--unsafe-fixes` |
-| pre-commit | 一个管理 Git 钩子的工具，`git commit` 时对暂存的文件跑检查，对照 husky + lint-staged |
-| pyproject.toml | Python 项目的统一配置文件，对照 package.json + 各种 rc 文件 |
+| 结构性修改 | 改变元素个数的操作，add / remove 算，set 只改值不算 |
+| 游标 cursor | 迭代器内部记录的"下一个要返回的下标" |
+| size | 集合当前的元素个数，即 list.size() |
+| TimSort | 归并 + 插入混合的稳定排序算法，V8 的 Array.sort 也用它 |
+| 快照 | 某一时刻数据的副本，之后的修改和它无关 |
+| synchronized | Java 关键字，同一时间只让一个线程进入；第 10 周细讲 |
+| 并发集合 | java.util.concurrent 包里多线程可安全使用的集合 |
 
-**结论**：**ruff 一个工具替代了 flake8、isort、black、pyupgrade** 等一堆工具，速度快一两个数量级。`ruff check` 管 lint，`ruff format` 管格式；pre-commit 在提交前自动跑它们；配置统一写在 pyproject.toml。
+#### 核心讲解
 
-**1. 工具对照**
+**增强 for 只是语法糖**：`for (String s : list)` 编译后就是 `Iterator` 的 `hasNext()` + `next()`。
 
-| 职责 | 前端 | Python 老方案 | 现在 |
-| --- | --- | --- | --- |
-| 包管理 / 虚拟环境 | pnpm + nvm | pip + venv + pyenv | uv |
-| lint | ESLint | flake8 + 插件 | `ruff check` |
-| import 排序 | eslint-plugin-import | isort | ruff 的 I 规则 |
-| 格式化 | Prettier | black | `ruff format` |
-| 语法升级 | - | pyupgrade | ruff 的 UP 规则 |
-| 类型检查 | tsc | mypy / pyright | mypy / pyright |
-| 提交前检查 | husky + lint-staged | pre-commit | pre-commit（或 Rust 写的 prek） |
+**fail-fast 机制**：
 
-**2. 读懂示例输出**：每行是 `文件:行:列: 规则码 [*] 说明`，带 `[*]` 的能被 `--fix` 自动修。
+- 集合内部有个计数器 `modCount`，每次结构性修改（add / remove，不包括 set）都会 +1。
+- 创建迭代器时，它把当时的值记成 `expectedModCount`。
+- 每次 `next()` 都检查两者是否相等，不等就抛 `ConcurrentModificationException`（CME）。
+- 所以在 for 循环里直接 `list.remove()`，下一次 next 就会报错。
+- 注意 remove 的重载（回忆第 4 天）：`for (Integer x : l)` 里的 x 是 Integer 对象，`l.remove(x)` 精确匹配 `remove(Object)`，**按值删**；写 `l.remove(1)` 这种 int 才是按下标删。
+- 例外：删的是**倒数第二个**元素时，删完后 `hasNext()` 发现游标等于 size，循环直接结束，不报错，但最后一个元素被跳过了。这种"不报错的 bug"更危险。
 
-- `F401` 未使用的 import、`I001` import 没排序、`UP006/UP035/UP045` 老写法 `List`、`Optional`：都是安全修复，`--fix` 直接改掉。
-- `B006` 可变默认参数（第 4 天讲的坑）、`F841` 未使用的变量、`E711` `== None`：修复可能改变行为，属于 unsafe，ruff 只提示不改，需要人判断。
-- `ruff format` 把 `cache[n]=os.getenv( n,'' )` 排成 `cache[n] = os.getenv(n, "")`，只动排版。
-
-**3. 推荐配置**（写进 pyproject.toml）
+**正确的删除方式**：
 
 ```
-[tool.ruff]
-line-length = 100
-target-version = "py312"
+// 1. 迭代器自己的 remove，会同步 expectedModCount
+Iterator<Integer> it = list.iterator();
+while (it.hasNext()) if (it.next() % 2 == 0) it.remove();
 
-[tool.ruff.lint]
-# E/F 基础错误，I import 排序，B 常见 bug，UP 新语法，SIM 简化写法
-select = ["E", "F", "I", "B", "UP", "SIM"]
-ignore = ["E501"]          # 行长交给 formatter
+// 2. Java 8+ 推荐：removeIf
+list.removeIf(n -> n % 2 == 0);
 
-[tool.ruff.lint.per-file-ignores]
-"tests/**" = ["B011"]      # 测试里允许 assert False
-
-[tool.ruff.format]
-quote-style = "double"
+// 3. 用 Stream 过滤出一个新列表
+List<Integer> odd = list.stream().filter(n -> n % 2 != 0).toList();
 ```
 
-建议显式写 `select`，不要依赖默认规则集。规则太多一次开不完时，先开 E/F/I，再逐步加。
+**fail-fast 和 fail-safe**：
 
-**4. pre-commit：提交前自动检查**
+|  | fail-fast | fail-safe（弱一致） |
+| --- | --- | --- |
+| 代表 | ArrayList、HashMap | CopyOnWriteArrayList、ConcurrentHashMap |
+| 遍历时修改 | 抛 CME | 不抛，遍历快照或当前状态 |
+| 能看到新元素吗 | - | COW 看不到（遍历的是旧数组） |
 
-```
-# .pre-commit-config.yaml
-repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7                  # 和项目里 ruff 版本保持一致
-    hooks:
-      - id: ruff-check
-        args: [--fix]             # 先 lint 并自动修
-      - id: ruff-format           # 再格式化
-  - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
-    hooks:
-      - id: trailing-whitespace
-      - id: check-added-large-files
-      - id: detect-private-key    # 防止私钥进 Git
-```
+COW 为什么看不到新元素：CopyOnWriteArrayList 每次写都复制出一个新数组，改完再把内部引用换成新数组；迭代器创建时拿的是旧数组的引用，所以遍历期间别人加的元素它看不到，也就不会冲突。
 
-```
-uv add --dev pre-commit ruff
-uv run pre-commit install          # 装到 .git/hooks/pre-commit
-uv run pre-commit run --all-files  # 第一次对全仓库跑一遍
-```
+注意：fail-fast 只是**尽力检测**，不能当并发安全手段。多线程要用并发集合。
 
-- 只检查**暂存区的文件**（和 lint-staged 一样），钩子改了文件时这次提交会失败，`git add` 后再提交一次即可。
-- **本地钩子能被 `git commit --no-verify` 跳过**，所以 CI 里必须再跑一遍 `ruff check`、`ruff format --check`、`mypy`、`pytest`，CI 才是最后防线。
-- mypy 不建议放 pre-commit（它需要项目依赖，环境对不上容易误报），放 CI 或 `uv run` 的本地脚本里。
+**Collections 工具类常用方法**：`sort`（稳定排序 TimSort）、`reverse`、`shuffle`、`max / min`、`frequency`、`emptyList`、`nCopies`。
 
-**5. 项目规范清单**（YokeAgent 照这个来）
+- `Collections.unmodifiableList(src)` 是**只读视图**：不能通过它改，但原列表改了它会跟着变。
+- `List.copyOf(src)` 是真正的不可变拷贝。对外暴露内部列表时用它。
+- `Collections.synchronizedList` 给每个方法加锁，但遍历时仍需手动 `synchronized (list)`。
 
-| 项 | 约定 |
-| --- | --- |
-| 目录 | `src/yoke/` 放代码，`tests/` 放测试，src 布局避免误导入 |
-| 依赖 | `uv add` 管理，提交 `uv.lock`，开发依赖用 `--dev` |
-| 命名 | 模块和函数 snake_case，类 PascalCase，常量 UPPER_CASE |
-| 检查 | ruff check + ruff format --check + mypy --strict + pytest，全绿才能合并 |
-| 密钥 | 只放 `.env`（加入 .gitignore），提交 `.env.example` |
+**和 JS 对比**：JS 在 `forEach` 里 splice 不会报错，只会悄悄跳过元素。Java 至少会用 CME 提醒你。
 
-**面试这样答：**我们项目用 ruff 统一做 lint 和格式化，它替代了 flake8、isort、black、pyupgrade，速度很快，配置都在 pyproject.toml 里，显式选择 E、F、I、B、UP 等规则集。能安全修复的问题用 --fix 自动改，可能改变行为的 unsafe 修复由人判断。提交前用 pre-commit 对暂存文件跑 ruff，但本地钩子可以被 --no-verify 跳过，所以 CI 里会再跑一遍 ruff、mypy 和 pytest，CI 是最后的防线。
+**面试这样答：**增强 for 底层是迭代器，集合用 modCount 记录结构修改次数，迭代器创建时记下 expectedModCount，每次 next 都比较，不一致就抛 ConcurrentModificationException，这就是 fail-fast。遍历中删除要用 Iterator.remove 或 removeIf。fail-fast 只是尽力检测，不保证并发安全，并发场景用 CopyOnWriteArrayList 或 ConcurrentHashMap，它们遍历时修改不会抛异常。
 
 ## 代码：一行一行敲
 
@@ -119,8 +87,8 @@ uv run pre-commit run --all-files  # 第一次对全仓库跑一遍
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day19_ruff.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `IterDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -131,140 +99,116 @@ node study-days/day.js 19 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with ruff==0.17.7 python day19_ruff.py
+java IterDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 7 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 22 | `def load()` |
-| 32 | `def ruff()` |
+#### 第 1 段 · 原文件第 1～2 行
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～6 行
-
-```python
-"""ruff：一个工具同时做 lint（对照 ESLint）和格式化（对照 Prettier）。
-脚本在临时目录里造一个"脏"文件，依次跑 check → check --fix → format，打印结果。"""
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
+```java
+import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
 ```
 
-#### 第 2 段 · 原文件第 8～11 行
+#### 第 2 段 · 原文件第 4～14 行
 
-```python
-PYPROJECT = """
-[tool.ruff]
-line-length = 100
-target-version = "py312"
+```java
+public class IterDemo {
+    public static void main(String[] args) {
+        // 1. 坑：增强 for 里直接 list.remove → 迭代器发现 modCount 变了，抛 CME（fail-fast）
+        List<String> list = new ArrayList<>(List.of("a", "b", "c", "d"));
+        try {
+            for (String s : list) {
+                if (s.equals("a")) list.remove(s);
+            }
+        } catch (ConcurrentModificationException e) {
+            System.out.println("CME：遍历时集合被修改");
+        }
 ```
 
-#### 第 3 段 · 原文件第 13～15 行
+#### 第 3 段 · 原文件第 16～23 行
 
-```python
-[tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP"]  # 规则集：pycodestyle、pyflakes、isort、bugbear、pyupgrade
-"""
+```java
+        // 2. 更隐蔽：删的是倒数第二个元素时不报错，但最后一个元素根本没被遍历到
+        List<String> l2 = new ArrayList<>(List.of("a", "b", "c"));
+        List<String> seen = new ArrayList<>();
+        for (String s : l2) {
+            seen.add(s);
+            if (s.equals("b")) l2.remove(s);
+        }
+        System.out.println("没报错，但只看到 " + seen + "，剩下 " + l2);
 ```
 
-#### 第 4 段 · 原文件第 17～19 行
+#### 第 4 段 · 原文件第 25～34 行
 
-```python
-BAD = '''import sys
-import os
-from typing import List, Optional
+```java
+        // 3. 正确做法一：用迭代器自己的 remove，它会同步 expectedModCount
+        List<Integer> nums = new ArrayList<>(List.of(1, 2, 3, 4, 5, 6));
+        Iterator<Integer> it = nums.iterator();
+        while (it.hasNext()) {
+            if (it.next() % 2 == 0) it.remove();
+        }
+        System.out.println("删偶数 " + nums);
+        // 正确做法二：removeIf，一行搞定
+        nums.removeIf(n -> n > 3);
+        System.out.println("删大于 3 " + nums);
 ```
 
-#### 第 5 段 · 原文件第 22～29 行
+#### 第 5 段 · 原文件第 36～43 行
 
-```python
-def load(names: List[str], cache: dict = {}) -> Optional[str]:
-    unused = 1
-    for n in names:
-        if n == None:
-            continue
-        cache[n]=os.getenv( n,'' )
-    return cache.get(names[0])
-'''
+```java
+        // 4. CopyOnWriteArrayList（fail-safe）：遍历的是快照，边遍历边加不报错，也看不到新元素
+        List<String> cow = new CopyOnWriteArrayList<>(List.of("x", "y"));
+        int loops = 0;
+        for (String s : cow) {
+            cow.add(s + "!");
+            loops++;
+        }
+        System.out.println("循环 " + loops + " 次，结果 " + cow);
 ```
 
-#### 第 6 段 · 原文件第 32～34 行
+#### 第 6 段 · 原文件第 45～50 行
 
-```python
-def ruff(*args: str, cwd: Path) -> str:
-    r = subprocess.run([sys.executable, "-m", "ruff", *args], cwd=cwd, capture_output=True, text=True)
-    return (r.stdout + r.stderr).strip()
+```java
+        // 5. Collections 工具类：排序、最值、计数、反转
+        List<Integer> scores = new ArrayList<>(List.of(70, 95, 82, 95, 60));
+        Collections.sort(scores);
+        System.out.println(scores + " max=" + Collections.max(scores) + " 95 出现 " + Collections.frequency(scores, 95) + " 次");
+        Collections.reverse(scores);
+        System.out.println("反转 " + scores);
 ```
 
-#### 第 7 段 · 原文件第 37～40 行
+#### 第 7 段 · 原文件第 52～64 行
 
-```python
-with tempfile.TemporaryDirectory() as d:
-    root = Path(d)
-    (root / "pyproject.toml").write_text(PYPROJECT)
-    (root / "bad.py").write_text(BAD)
-```
-
-#### 第 8 段 · 原文件第 42～43 行
-
-```python
-    print("== ruff check ==")
-    print(ruff("check", "--no-cache", "--output-format", "concise", "bad.py", cwd=root))
-```
-
-#### 第 9 段 · 原文件第 45～46 行
-
-```python
-    print("== ruff check --fix ==")
-    print(ruff("check", "--no-cache", "--fix", "--output-format", "concise", "bad.py", cwd=root))
-```
-
-#### 第 10 段 · 原文件第 48～51 行
-
-```python
-    print("== ruff format ==")
-    print(ruff("format", "--no-cache", "bad.py", cwd=root))
-    print("== 修复后的文件 ==")
-    print((root / "bad.py").read_text().rstrip())
+```java
+        // 6. unmodifiableList 是"只读视图"，原列表改了它也会变；List.copyOf 才是真拷贝
+        List<Integer> src = new ArrayList<>(List.of(1, 2));
+        List<Integer> view = Collections.unmodifiableList(src);
+        List<Integer> copy = List.copyOf(src);
+        src.add(3);
+        System.out.println("视图 " + view + " 拷贝 " + copy);
+        try {
+            view.add(4);
+        } catch (UnsupportedOperationException e) {
+            System.out.println("只读视图不能 add");
+        }
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-== ruff check ==
-bad.py:1:1: I001 [*] Import block is un-sorted or un-formatted
-bad.py:1:8: F401 [*] `sys` imported but unused
-bad.py:3:1: UP035 `typing.List` is deprecated, use `list` instead
-bad.py:6:17: UP006 [*] Use `list` instead of `List` for type annotation
-bad.py:6:42: B006 Do not use mutable data structures for parameter defaults
-bad.py:6:49: UP045 [*] Use `X | None` for type annotations
-bad.py:7:5: F841 Local variable `unused` is assigned to but never used
-bad.py:9:17: E711 Comparison to `None` should be `cond is None`
-Found 8 errors.
-[*] 4 fixable with `--fix` (3 unsafe fixes available with `--fix --unsafe-fixes`).
-== ruff check --fix ==
-bad.py:4:42: B006 Do not use mutable data structures for parameter defaults
-bad.py:5:5: F841 Local variable `unused` is assigned to but never used
-bad.py:7:17: E711 Comparison to `None` should be `cond is None`
-Found 8 errors (5 fixed, 3 remaining).
-3 unsafe fixes available with `--fix --unsafe-fixes`.
-== ruff format ==
-1 file reformatted
-== 修复后的文件 ==
-import os
-
-
-def load(names: list[str], cache: dict = {}) -> str | None:
-    unused = 1
-    for n in names:
-        if n == None:
-            continue
-        cache[n] = os.getenv(n, "")
-    return cache.get(names[0])
+CME：遍历时集合被修改
+没报错，但只看到 [a, b]，剩下 [a, c]
+删偶数 [1, 3, 5]
+删大于 3 [1, 3]
+循环 2 次，结果 [x, y, x!, y!]
+[60, 70, 82, 95, 95] max=95 95 出现 2 次
+反转 [95, 95, 82, 70, 60]
+视图 [1, 2, 3] 拷贝 [1, 2]
+只读视图不能 add
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -272,76 +216,102 @@ def load(names: list[str], cache: dict = {}) -> str | None:
 ### 1. 看代码，猜输出
 
 ```python
-def load(cache: dict = {}): ...
-
-# ruff check --fix 会自动修掉 B006 吗？
+List<Integer> l = new ArrayList<>(List.of(1, 2, 3));
+for (Integer x : l) if (x == 1) l.remove(x);
 ```
 
-- A. 会，直接改成 None
-- B. 不会，属于 unsafe fix，只提示不改
-- C. ruff 不检查这个
+- A. 正常结束，l = [2, 3]
+- B. ConcurrentModificationException
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。示例实际输出：--fix 后 B006 仍在 remaining 里，提示 "unsafe fixes available with --fix --unsafe-fixes"。
+**正确答案：B**。删除后 modCount 变了，下一次 next() 检查不一致，抛 CME。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-ruff check 和 ruff format 的分工是？
+```python
+List<Integer> l = new ArrayList<>(List.of(1, 2, 3));
+for (Integer x : l) if (x == 2) l.remove(x);
+System.out.println(l);
+```
 
-- A. 完全一样
-- B. check 找可疑写法（对照 ESLint），format 只管排版（对照 Prettier）
-- C. format 会删除未使用的 import
+- A. [1, 3]
+- B. ConcurrentModificationException
+- C. [1, 2, 3]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。删 import 是 check --fix 做的（F401），format 只改空格、引号、换行。
+**正确答案：A**。删的是倒数第二个，删完 size=2、游标=2，hasNext() 返回 false，循环直接结束，元素 3 根本没被遍历。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-团队配了 pre-commit，CI 里还需要跑 ruff 吗？
+```python
+List<Integer> src = new ArrayList<>(List.of(1));
+List<Integer> v = Collections.unmodifiableList(src);
+src.add(2);
+System.out.println(v);
+```
 
-- A. 不需要，本地已经拦住了
-- B. 需要，本地钩子可以被 --no-verify 跳过，也可能没安装
-- C. 只在 main 分支需要
+- A. [1]
+- B. [1, 2]
+- C. UnsupportedOperationException
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。pre-commit 是第一道关，CI 才是最后防线。
+**正确答案：B**。unmodifiableList 是视图，只禁止通过它修改，原列表的变化会反映出来。
+
+</details>
+
+### 4. 先作答
+
+fail-fast 能保证多线程并发修改时一定抛 CME 吗？
+
+- A. 能
+- B. 不能，只是尽力检测
+
+<details><summary>答案与解析</summary>
+
+**正确答案：B**。modCount 不是 volatile，检查也不是原子的，并发下可能检测不到。不能把它当并发安全机制。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. ruff 替代了哪些工具？</summary>
+<details><summary>1. 什么是 fail-fast？</summary>
 
-flake8（lint）、isort（import 排序）、black（格式化）、pyupgrade（语法升级）等，配置统一在 pyproject.toml。
+迭代器创建时记下 modCount，每次 next 检查是否被修改，不一致就抛 ConcurrentModificationException。
 
 </details>
 
-<details><summary>2. pre-commit 的作用和局限？</summary>
+<details><summary>2. 遍历 ArrayList 时怎么安全删除？</summary>
 
-git commit 时对暂存文件自动跑检查，对照 husky + lint-staged；可以被 --no-verify 跳过，所以 CI 必须再跑一遍。
+用 Iterator.remove() 或 list.removeIf(条件)，不要在增强 for 里调 list.remove。
+
+</details>
+
+<details><summary>3. unmodifiableList 和 List.copyOf 的区别？</summary>
+
+unmodifiableList 是只读视图，原列表变它也变；List.copyOf 是不可变拷贝，和原列表无关。
 
 </details>
 
 ## 动手任务
 
-在你的 YokeAgent 仓库里：① pyproject.toml 加上 ruff 配置（select E/F/I/B/UP）；② 加 `.pre-commit-config.yaml`（ruff-check --fix + ruff-format）；③ `uv run pre-commit install` 后故意写一个有 F401 和 B006 的文件提交，观察被拦下；④ 修好后提交成功。交付：被拦下时的终端输出 + 最终的两个配置文件。
+写 `Clean.java`：给一个 `List` 用户名列表（含空字符串、null、重复项），用三种方式各写一遍"删除空白和 null"：① Iterator.remove ② removeIf ③ Stream filter。最后再去重并保持原顺序（提示：LinkedHashSet）。每种方式打印结果，确认一致。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在给 Python 项目搭工程规范（uv、ruff、pre-commit、mypy、pytest）。我会贴出我的 pyproject.toml 和 .pre-commit-config.yaml，请你像技术负责人一样审查：规则选得是否合理、有没有遗漏的检查、本地和 CI 的分工对不对、有没有安全隐患（如密钥）。只指出问题和理由，问我打算怎么改，不要直接给完整配置。
+请给我出 3 道关于 ConcurrentModificationException 的"猜输出"题，包括一道"删除倒数第二个元素"的特殊情况和一道 HashMap 遍历时 remove 的情况。一次一道，我先答，你再讲 modCount 的变化过程。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 19 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

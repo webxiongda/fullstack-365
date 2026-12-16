@@ -1,20 +1,20 @@
-# Day 172 · A2A 协议概览
+# Day 172 · 全链路 Trace 与执行回放
 
-> 第 25 周 · Agent SDK 与生态 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-06-03（周四） ｜ 类型：课程日
+> 第 25 周 · Java Agent 工程化 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-06-10（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能讲清 A2A 协议解决什么问题、和 MCP 的分工，并用标准库模拟出 Agent Card 发现、message/send 委托任务、Task 状态流转和 tasks/get 查询
+**今天学完你要能做到**：用 Trace/Span 还原一次 Agent Run 的调用树，能回答“它为什么这么做、时间花在哪、花了多少 token”
 
-**为什么值得学**："Agent 之间怎么跨团队、跨公司协作"是 Agent 平台岗的高频开放题，A2A 和 MCP 的区别几乎必问；YokeAgent 以后要对接别的团队的 Agent，A2A 是现成的接口约定
+**为什么值得学**：Agent 出问题最难排查；大厂面试会问可观测性、Trace 链路、成本归因和回放
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 2 个问题：
 
-1. A2A 和 MCP 的区别？
-2. A2A 一次委托的流程？
+1. 一次 Agent Run 的 Trace 至少记录什么？
+2. Trace 为什么要脱敏？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,66 +22,38 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| A2A | Agent2Agent 协议：Google 2025 年 4 月发布、后来捐给 Linux 基金会，规定一个 Agent 怎么发现并委托另一个 Agent 干活 |
-| Agent Card | Agent 的"名片"：一个 JSON，写着名字、地址、会哪些技能（skills）、支持流式吗、怎么鉴权，放在约定的路径上 |
-| Task | 一次委托的工作单元，有 id 和状态（submitted / working / input-required / completed / failed / canceled 等） |
-| Message / Part | 双方来回传的消息，内容由多个 Part 组成：text、file、data（结构化 JSON） |
-| Artifact | 任务的产出物，比如一张发票的 JSON、一份报告文件 |
+| Trace | 一次完整请求的调用链，包含多个 Span |
+| Span | 链路里的一个操作：一次模型调用、一次工具调用 |
+| parent | 父子关系，决定调用树结构 |
+| 属性 | 模型名、token 数、工具名、耗时、错误码 |
+| 回放 | 按事件顺序重现一次 Run，排查“为什么这么做” |
 
-**结论**：MCP 解决"**Agent 怎么用工具**"，A2A 解决"**Agent 怎么找另一个 Agent 帮忙**"。工具是透明的、同步的、你知道它内部怎么做；远程 Agent 是**不透明的**，它有自己的模型、工具和记忆，可能要跑很久、中途还会反问你。所以 A2A 的核心不是"调用函数"，而是**委托一个有状态的 Task**，并支持轮询、流式和推送通知三种拿结果的方式。以下字段和方法名以 **A2A 0.3 版规范**为准，后续版本可能有调整，用之前对照官方仓库确认。
+**结论**：可观测性不是“多打日志”，而是**结构化 Trace + 指标 + 事件回放**。每个模型/工具调用都要有 Span，能按 Run ID 串起来。
 
-**1. 一次完整交互（今天代码的流程）**
-
-1. **发现**：GET `/.well-known/agent-card.json` 拿到 Agent Card，看它有没有我要的技能（今天是 `issue_invoice`）。
-2. **委托**：POST JSON-RPC 2.0 请求，方法 `message/send`，参数是一条 Message（role=user，parts 里放文字）。
-3. **拿结果**：返回一个 Task。信息不够时状态是 `input-required`（今天第 1 次委托），调用方要补一条消息；完成时是 `completed`，产出在 `artifacts` 里（今天是发票 JSON）。
-4. **查询**：长任务用 `tasks/get` 轮询状态，或用 `message/stream` 走 SSE 流式，或注册推送通知（webhook）。
-5. **错误**：沿用 JSON-RPC 错误码，例如方法不存在是 `-32601`。
-
-**2. Agent Card 长这样**
+#### 1. 一次 Run 的调用树
 
 ```
-{
-  "name": "invoice-agent",
-  "description": "开发票的远程 Agent",
-  "url": "https://finance.example.com/a2a",
-  "version": "1.0.0",
-  "capabilities": {"streaming": true, "pushNotifications": false},
-  "defaultInputModes": ["text/plain"],
-  "defaultOutputModes": ["application/json"],
-  "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
-  "skills": [{"id": "issue_invoice", "name": "开发票", "description": "根据订单号开电子发票", "tags": ["finance"]}]
-}
+run (1200ms)
+├── llm.plan (400ms, 800 tok)
+├── tool.queryOrder (120ms)
+└── llm.answer (650ms, 1200 tok)
 ```
 
-前端类比：Agent Card 像 **OpenAPI 文档 + package.json**，调用方先读它再决定怎么调；Task 像一个**带状态的异步任务**，类似你提交文件转码后拿到 jobId 去轮询。
+根 Span 记录总耗时；子 Span 记录每步输入输出摘要、token、错误。注意父子耗时不能简单相加，根 Span 是端到端时间。
 
-**3. A2A 和 MCP 对比（面试必问）**
+#### 2. 要记哪些属性
 
-|  | MCP | A2A |
-| --- | --- | --- |
-| 连接的是 | Agent ↔ 工具 / 数据 | Agent ↔ Agent |
-| 对方是否透明 | 透明，输入输出明确 | 不透明，内部用什么模型、工具你不知道 |
-| 交互单元 | 一次工具调用 | 一个有生命周期的 Task，可多轮 |
-| 耗时 | 通常秒级 | 可能几分钟到几小时，需要轮询 / 推送 |
-| 能力发现 | tools/list | Agent Card |
-| 底层 | JSON-RPC，stdio / Streamable HTTP | JSON-RPC over HTTP(S)，SSE 流式 |
+模型名、prompt 版本、输入/输出 token、工具名、参数摘要、结果状态、错误码、重试次数、租户/用户 ID（脱敏）。敏感字段不进 Trace。
 
-两者是互补的：一个 A2A 远程 Agent 内部，完全可以用 MCP 去调它自己的工具。
+#### 3. 指标和告警
 
-**4. 生产上要考虑什么**
+按模型/工具/租户聚合：QPS、错误率、P95 延迟、token 成本、缓存命中率。错误率或成本突增触发告警。
 
-- **鉴权**：Agent Card 里声明方案（Bearer / OAuth2 / API Key），调用方按要求带凭据；凭据不能放进消息内容里。
-- **信任**：远程 Agent 的回复也是不可信输入，可能被注入指令，要和工具结果一样做过滤（第 29 周）。
-- **超时与取消**：委托出去的 Task 要有超时，用户取消时调 `tasks/cancel`。
-- **幂等**：网络重试可能导致重复委托，用 messageId 或业务幂等键去重（第 8 周）。
-- **可观测**：本地 Run 记录"委托给了谁、Task id 是多少"，出问题能跨系统追踪。
+#### 4. 回放
 
-今天代码的小细节：本机设了代理环境变量，urllib 访问 127.0.0.1 也会走代理，所以用 `ProxyHandler({})` 绕开；HTTP 服务器监听随机端口，输出里不打印端口，保证结果确定。
+事件日志按 seq 回放，前端展示每一步的决策和结果；复现问题时不需要重新调模型。回放要脱敏，权限受控。
 
-**在 YokeAgent 里**：YokeAgent 对外暴露一个 A2A 端点（发布自己的 Agent Card），别的团队可以把任务委托进来；对内，Supervisor 遇到"开发票"这类别的系统负责的事，委托给财务团队的 A2A Agent，而不是自己去接财务系统的接口。
-
-**面试这样答：**MCP 解决 Agent 怎么用工具，A2A 解决 Agent 怎么委托另一个 Agent。A2A 里调用方先读对方的 Agent Card 发现技能和鉴权方式，再用 JSON-RPC 的 message/send 发消息，对方返回一个有状态的 Task，状态可能是 working、input-required、completed，结果放在 artifacts 里；长任务用 tasks/get 轮询、SSE 流式或推送通知。关键区别是远程 Agent 不透明、可能多轮、耗时长，所以要处理超时、取消、幂等和不可信输出。两者互补，远程 Agent 内部也可以用 MCP。
+**面试这样答：**我用 Trace/Span 串一次 Run 的所有模型和工具调用，记录模型、token、耗时、工具参数摘要和错误；按 Run ID 能看完整调用树。指标按模型/工具/租户聚合，成本突增能告警；事件日志支持回放，排查“它为什么这么做”。
 
 ## 代码：一行一行敲
 
@@ -90,8 +62,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day172_a2a.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Day172Trace.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -102,224 +74,123 @@ node study-days/day.js 172 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day172_a2a.py
+java Day172Trace.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 3 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 14 | `def handle_rpc()` |
-| 31 | `class Handler` |
-| 32 | `def _send()` |
-| 39 | `def do_GET()` |
-| 42 | `def do_POST()` |
-| 46 | `def log_message()` |
-| 56 | `def rpc()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～5 行
-
-```python
-# 用标准库模拟 A2A：先 GET Agent Card 发现能力，再用 JSON-RPC 的 message/send 委托任务，tasks/get 查状态
-import json
-import threading
-import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+```java
+import java.util.List;
 ```
 
-#### 第 2 段 · 原文件第 7～11 行
+#### 第 2 段 · 原文件第 3～4 行
 
-```python
-CARD = {"name": "invoice-agent", "description": "开发票的远程 Agent", "url": "", "version": "1.0.0",
-        "capabilities": {"streaming": False, "pushNotifications": False},
-        "defaultInputModes": ["text/plain"], "defaultOutputModes": ["application/json"],
-        "skills": [{"id": "issue_invoice", "name": "开发票", "description": "根据订单号开电子发票", "tags": ["finance"]}]}
-TASKS: dict[str, dict] = {}
+```java
+public class Day172Trace {
+    record Span(String id, String parent, String name, int ms, int tokens) {}
 ```
 
-#### 第 3 段 · 原文件第 14～28 行
+#### 第 3 段 · 原文件第 6～20 行
 
-```python
-def handle_rpc(req: dict) -> dict:
-    method, params = req["method"], req.get("params", {})
-    if method == "message/send":
-        text = params["message"]["parts"][0]["text"]
-        tid = f"task-{len(TASKS) + 1}"
-        if "订单" not in text:  # 缺信息：任务停在 input-required，等调用方补充
-            task = {"id": tid, "kind": "task", "status": {"state": "input-required"}, "artifacts": []}
-        else:
-            art = {"artifactId": "a1", "parts": [{"kind": "data", "data": {"invoice_no": "FP-0001", "amount": 199}}]}
-            task = {"id": tid, "kind": "task", "status": {"state": "completed"}, "artifacts": [art]}
-        TASKS[tid] = task
-        return {"jsonrpc": "2.0", "id": req["id"], "result": task}
-    if method == "tasks/get":
-        return {"jsonrpc": "2.0", "id": req["id"], "result": TASKS[params["id"]]}
-    return {"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": "Method not found"}}
-```
-
-#### 第 4 段 · 原文件第 31～37 行
-
-```python
-class Handler(BaseHTTPRequestHandler):
-    def _send(self, obj: dict) -> None:
-        body = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(body)
-```
-
-#### 第 5 段 · 原文件第 39～40 行
-
-```python
-    def do_GET(self) -> None:  # 约定路径：/.well-known/agent-card.json
-        self._send(CARD)
-```
-
-#### 第 6 段 · 原文件第 42～44 行
-
-```python
-    def do_POST(self) -> None:
-        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self._send(handle_rpc(req))
-```
-
-#### 第 7 段 · 原文件第 46～47 行
-
-```python
-    def log_message(self, *args: object) -> None:  # 不打印访问日志（里面有端口和时间）
-        pass
-```
-
-#### 第 8 段 · 原文件第 50～53 行
-
-```python
-server = HTTPServer(("127.0.0.1", 0), Handler)
-base = f"http://127.0.0.1:{server.server_port}"
-threading.Thread(target=server.serve_forever, daemon=True).start()
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 本机有代理变量，访问本地服务要绕开
-```
-
-#### 第 9 段 · 原文件第 56～59 行
-
-```python
-def rpc(i: int, method: str, params: dict) -> dict:
-    data = json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}).encode()
-    req = urllib.request.Request(base + "/", data=data, headers={"Content-Type": "application/json"})
-    return json.loads(opener.open(req).read())
-```
-
-#### 第 10 段 · 原文件第 62～71 行
-
-```python
-card = json.loads(opener.open(base + "/.well-known/agent-card.json").read())
-print("发现 Agent:", card["name"], "技能:", [s["id"] for s in card["skills"]])
-msg = lambda t: {"message": {"role": "user", "messageId": t[:4], "parts": [{"kind": "text", "text": t}]}}
-r1 = rpc(1, "message/send", msg("帮我开发票"))["result"]
-print("第 1 次委托:", r1["id"], r1["status"]["state"])
-r2 = rpc(2, "message/send", msg("订单 1024 开发票"))["result"]
-print("第 2 次委托:", r2["id"], r2["status"]["state"], r2["artifacts"][0]["parts"][0]["data"])
-print("查询任务:", rpc(3, "tasks/get", {"id": "task-1"})["result"]["status"])
-print("未知方法:", rpc(4, "tasks/delete", {})["error"])
-server.shutdown()
+```java
+    public static void main(String[] args) {
+        var spans = List.of(
+            new Span("s1", null, "run", 1200, 0),
+            new Span("s2", "s1", "llm.plan", 400, 800),
+            new Span("s3", "s1", "tool.queryOrder", 120, 0),
+            new Span("s4", "s1", "llm.answer", 650, 1200));
+        int tokens = 0;
+        for (Span span : spans) {
+            System.out.println((span.parent() == null ? "" : "  ") + span.name() + " " + span.ms() + "ms " + span.tokens() + "tok");
+            tokens += span.tokens();
+        }
+        System.out.println("trace total=1200ms, tokens=" + tokens);
+        System.out.println("replay: s1 -> s2 -> s3 -> s4");
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-发现 Agent: invoice-agent 技能: ['issue_invoice']
-第 1 次委托: task-1 input-required
-第 2 次委托: task-2 completed {'invoice_no': 'FP-0001', 'amount': 199}
-查询任务: {'state': 'input-required'}
-未知方法: {'code': -32601, 'message': 'Method not found'}
+run 1200ms 0tok
+  llm.plan 400ms 800tok
+  tool.queryOrder 120ms 0tok
+  llm.answer 650ms 1200tok
+trace total=1200ms, tokens=2000
+replay: s1 -> s2 -> s3 -> s4
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-今天代码第 1 次委托"帮我开发票"，Task 状态是？
+Trace 和 Span 的关系是？
 
-- A. completed
-- B. failed
-- C. input-required
-- D. working
+- A. 一个 Trace 包含多个 Span
+- B. 一个 Span 包含多个 Trace
+- C. 两者一样
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。缺订单号，远程 Agent 需要调用方补充信息，所以停在 input-required。
+**正确答案：A**。Trace 是一次完整调用链，Span 是链路上的单个操作。
 
 </details>
 
 ### 2. 先作答
 
-A2A 里调用方通过什么发现远程 Agent 有哪些技能？
+下面哪个最适合放进 Span 属性？
 
-- A. tools/list
-- B. Agent Card
-- C. OpenAPI 的 /docs
-- D. 发一条消息问它
+- A. 用户完整手机号
+- B. 模型名、token 数、耗时、错误码
+- C. 数据库密码
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Agent Card 放在约定路径 /.well-known/agent-card.json。tools/list 是 MCP 的。
+**正确答案：B**。属性用于排障和成本分析，敏感信息要脱敏或不记录。
 
 </details>
 
 ### 3. 先作答
 
-"让 Agent 读公司 Wiki 页面"和"把开票这件事交给财务团队的 Agent"分别更适合？
+Agent “为什么这么做”最适合用什么还原？
 
-- A. 都用 MCP
-- B. 都用 A2A
-- C. 前者 MCP，后者 A2A
-- D. 前者 A2A，后者 MCP
-
-<details><summary>答案与解析</summary>
-
-**正确答案：C**。读数据是工具调用；委托一个有自己判断能力的远程 Agent 是 A2A。
-
-</details>
-
-### 4. 先作答
-
-调用一个未定义的 JSON-RPC 方法，今天代码返回的错误码是？
-
-- A. -32700
-- B. -32601
-- C. 404
-- D. -32000
+- A. 只看最终答案
+- B. 按事件日志回放每一步决策
+- C. 重启服务
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。-32601 Method not found，沿用 JSON-RPC 2.0 规范。
+**正确答案：B**。事件日志按序回放能看到规划、工具选择和结果，定位决策问题。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. A2A 和 MCP 的区别？</summary>
+<details><summary>1. 一次 Agent Run 的 Trace 至少记录什么？</summary>
 
-MCP 连 Agent 和工具，对方透明、单次调用；A2A 连 Agent 和 Agent，对方不透明，交互单元是有生命周期的 Task，可多轮、耗时长。两者互补。
+根 Span 总耗时；每次模型/工具调用的名称、耗时、token、参数摘要、错误。
 
 </details>
 
-<details><summary>2. A2A 一次委托的流程？</summary>
+<details><summary>2. Trace 为什么要脱敏？</summary>
 
-GET Agent Card 发现技能和鉴权 → message/send 发消息 → 拿到 Task（状态 + artifacts）→ 长任务 tasks/get 轮询或流式 / 推送。
+Trace 会存输入输出和用户信息，泄漏会被越权查看；敏感字段必须脱敏并控制权限。
 
 </details>
 
 ## 动手任务
 
-扩展今天的代码：① 第 1 次委托返回 input-required 后，调用方再发一条带 `taskId` 的消息补充"订单 1024"，让同一个 Task 变成 completed（而不是新建 task-2）；② 加 `tasks/cancel` 方法，已完成的任务取消时返回错误。交付：代码 + 输出，并在注释里写明"同一个 Task 多轮"和"新建 Task"的区别。
+1. 给你的一次 AI 调用画调用树，标出每个 Span 的耗时和 token。
+2. 列出 8 个要记录的属性，标出哪些需要脱敏。
+3. 设计 3 个告警：错误率、P95 延迟、单次成本。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 A2A 协议：Agent Card、message/send、Task 状态（input-required / completed 等）、Artifact，以及它和 MCP 的区别。请你出 5 个场景（例如"让 Agent 查数据库""让法务 Agent 审合同"），让我判断用 MCP 还是 A2A 并说理由；我答完你再追问鉴权、超时、远程 Agent 输出被注入怎么办。不要直接告诉我答案，答错时给一个提示。
+你是可观测性面试官。我给你一次 Agent Run 的调用树（粘贴），一次问一个问题：怎么定位慢、怎么归因成本、怎么回放决策、哪些字段要脱敏。不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

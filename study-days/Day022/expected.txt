@@ -1,5 +1,11 @@
-线程结果: ['task0', 'task1', 'task2', 'task3', 'task4']
-线程池比串行快 3 倍以上: True
-加锁计数: 400000
-进程结果: [285, 328350, 332833500, 333283335000]
-当前线程: MainThread
+port: 8080
+子类先 catch: app.txt 不存在
+端口 80
+NumberFormatException: For input string: "abc"
+finally 执行了, x=2
+返回 1
+swallow 返回 -1，异常不见了
+加载配置失败 <- 根因 FileNotFoundException
+true
+RuntimeException 的父类: Exception
+Exception / Error 的父类: Throwable / Throwable

@@ -1,65 +1,48 @@
-# 同一个"退款 Agent"流程：手写 while 循环 vs LangGraph 状态图（以 langgraph==1.3.2 为准）
-from typing import TypedDict
+# Embedding 与相似度：余弦、点积、欧氏距离的关系，以及矩阵一次算完 top-k
+import hashlib
+import numpy as np
 
-from langgraph.graph import END, START, StateGraph
-
-
-class State(TypedDict):
-    amount: int
-    tries: int
-    trace: list[str]
-
-
-# ---------- 写法 1：手写循环，流程藏在 if / while 里 ----------
-def hand_written(amount: int) -> list[str]:
-    s: State = {"amount": amount, "tries": 0, "trace": []}
-    step = "classify"
-    while step != "done":
-        s["trace"].append(step)
-        if step == "classify":
-            step = "review" if s["amount"] > 1000 else "refund"
-        elif step == "review":
-            step = "refund"
-        elif step == "refund":
-            s["tries"] += 1
-            step = "refund" if s["tries"] < 2 else "done"  # 第 1 次假装失败，重试
-    return s["trace"]
+# 手写 4 维"语义向量"：[宠物, 金钱, 情绪积极, 时间]（真实模型是 768～3072 维，每一维没有人能读懂的含义）
+WORDS = {
+    "猫": [0.9, 0.0, 0.3, 0.0], "狗": [0.8, 0.1, 0.4, 0.0], "退款": [0.0, 0.9, -0.5, 0.2],
+    "退钱": [0.0, 0.85, -0.6, 0.1], "到账时间": [0.0, 0.6, 0.0, 0.8],
+}
+V = {k: np.array(v) for k, v in WORDS.items()}
 
 
-# ---------- 写法 2：状态图，节点只管干活，流转写在边上 ----------
-def classify(s: State) -> dict:
-    return {"trace": s["trace"] + ["classify"]}
+def cosine(a: np.ndarray, b: np.ndarray) -> float:
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
 
 
-def review(s: State) -> dict:
-    return {"trace": s["trace"] + ["review"]}
+for a, b in [("猫", "狗"), ("退款", "退钱"), ("猫", "退款")]:
+    print(f"{a}-{b}: cos={cosine(V[a], V[b]):.3f} dot={V[a] @ V[b]:.3f} L2={np.linalg.norm(V[a] - V[b]):.3f}")
+
+# 点积受长度影响：把"狗"放大 10 倍，方向没变，余弦不变，点积暴涨
+big = V["狗"] * 10
+print(f"放大后 cos={cosine(V['猫'], big):.3f} dot={V['猫'] @ big:.3f}")
+
+# 归一化之后：点积 == 余弦，且 L2² == 2 - 2cos，三种度量排序一致
+unit = {k: v / np.linalg.norm(v) for k, v in V.items()}
+c = float(unit["退款"] @ unit["退钱"])
+l2sq = float(np.sum((unit["退款"] - unit["退钱"]) ** 2))
+print(f"归一化后 dot={c:.3f} L2²={l2sq:.3f} 2-2cos={2 - 2 * c:.3f}")
+
+# 批量检索：文档矩阵 (N, d) 乘查询向量 (d,) 一次得到 N 个分数，argsort 取 top-k
+names = list(unit)
+M = np.stack([unit[n] for n in names])
+q = unit["退钱"]
+scores = M @ q
+top = np.argsort(-scores)[:3]
+print("查『退钱』top3:", [(names[i], round(float(scores[i]), 3)) for i in top])
 
 
-def refund(s: State) -> dict:
-    return {"tries": s["tries"] + 1, "trace": s["trace"] + ["refund"]}
+def fake_embed(text: str, dim: int = 32) -> np.ndarray:
+    # 假 Embedding：字符二元组哈希。只认字面重合，不懂"退款"和"退钱"是一个意思
+    v = np.zeros(dim)
+    for i in range(len(text) - 1):
+        v[int(hashlib.md5(text[i:i + 2].encode()).hexdigest(), 16) % dim] += 1
+    return v / (np.linalg.norm(v) or 1)
 
 
-g = StateGraph(State)
-g.add_node("classify", classify)
-g.add_node("review", review)
-g.add_node("refund", refund)
-g.add_edge(START, "classify")
-g.add_conditional_edges("classify", lambda s: "review" if s["amount"] > 1000 else "refund", ["review", "refund"])
-g.add_edge("review", "refund")
-g.add_conditional_edges("refund", lambda s: "refund" if s["tries"] < 2 else END, ["refund", END])
-app = g.compile()
-
-for amount in (300, 5000):
-    print(f"金额 {amount}")
-    print("  手写:", hand_written(amount))
-    print("  图  :", app.invoke({"amount": amount, "tries": 0, "trace": []})["trace"])
-
-print("图的结构（Mermaid 边，实线=固定边，虚线=条件边）:")
-for line in app.get_graph().draw_mermaid().splitlines():
-    if "-->" in line or "-.->" in line:
-        print("  " + line.strip())
-
-print("图能逐步观察每个节点的输出（stream_mode='updates'）:")
-for chunk in app.stream({"amount": 5000, "tries": 0, "trace": []}, stream_mode="updates"):
-    for node, update in chunk.items():
-        print(f"  {node:<8} 更新了 {sorted(update)}")
+for a, b in [("怎么申请退款", "如何申请退款"), ("怎么申请退款", "钱能退回来吗")]:
+    print(f"字面哈希 {a} vs {b}: {float(fake_embed(a) @ fake_embed(b)):.3f}")

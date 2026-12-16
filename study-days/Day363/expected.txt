@@ -1,8 +1,0 @@
-[阻断] .env 疑似 OpenAI Key：sk-FAK***
-[阻断] .env 没有写进 .gitignore
-[警告] data/demo.sqlite 有 6.0 MB，改用 Release 附件或 Git LFS
-[阻断] scripts/seed.py 疑似 GitHub Token：ghp_FA***
-[阻断] 缺少 LICENSE（个人项目常用 MIT 或 Apache-2.0）
-[警告] README 缺少章节：License
-共 6 个问题，其中阻断 4 个：不能公开
-提醒：已经提交过的密钥要先轮换，再用 git filter-repo 清历史，只删文件不够

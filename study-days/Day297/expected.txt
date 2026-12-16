@@ -1,12 +1,3 @@
-Q1 并行调用 + 参数错误回传 + 自修正:
-  step 1: kb__search({"query": "退款"}) -> {"ok": true, "result": "命中 2 篇（k=5）：退款规则"}
-  step 1: crm__get_order({"id": 42}) -> {"ok": false, "error": "缺少参数 ['order_id']"}
-  step 2: crm__get_order({"order_id": 42}) -> {"ok": true, "result": "订单 42：已发货"}
-  step 3: 最终回答，stop_reason=final
-Q2 幻觉工具:
-  step 1: crm__refund({"order_id": 42}) -> {"ok": false, "error": "工具 crm__refund 不存在，可用：['crm__get_order', 'kb__search']"}
-  step 2: 最终回答，stop_reason=final
-Q3 死循环检测（参数键顺序不同也算同一调用）:
-  step 1: kb__search({"query": "退款", "k": 3}) -> {"ok": true, "result": "命中 2 篇（k=3）：退款规则"}
-  step 2: kb__search({"k": 3, "query": "退款"}) -> {"ok": true, "result": "命中 2 篇（k=3）：退款规则"}
-  step 3: kb__search 相同参数连续 3 次，stop_reason=loop_detected
+reverse=3->2->1
+cycle=true
+no cycle=false

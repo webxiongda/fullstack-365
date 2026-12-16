@@ -1,5 +1,0 @@
-状态码 200 text/event-stream; charset=utf-8
-前端收到: ['data: {"delta": "流式"}', 'data: {"delta": "输出"}', 'data: {"delta": "已经"}', 'data: {"delta": "跑通"}', 'event: done', 'data: {}']
-上游看到的鉴权头: Bearer sk-only-on-server stream = True
-停止前收到 2 段: ['流式', '输出']
-两次请求的日志: ['上游请求已关闭', '上游请求已关闭']

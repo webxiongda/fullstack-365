@@ -1,14 +1,4 @@
-== 固定长度 size=20 overlap=5
-'退款政策。普通用户 7 天内可无理由退款'
-'无理由退款。VIP 用户 30 天内可退'
-' 天内可退款。\n\n发票说明。电子发票在付'
-'子发票在付款后 24 小时内开出。纸质发'
-== 递归分隔符 size=40
-37 '退款政策。普通用户 7 天内可无理由退款。VIP 用户 30 天内可退款。'
-23 '发票说明。电子发票在付款后 24 小时内开出。'
-21 '纸质发票需要联系财务，邮寄 5 个工作日。'
-24 '账号安全。密码连续输错 5 次锁定 15 分钟。'
-== 父子块
-父块 3 个，子块 8 个
-命中子块: P2-3 纸质发票需要联系财务，邮寄 5 个工作日。
-喂给模型: 发票说明。电子发票在付款后 24 小时内开出。纸质发票需要联系财务，邮寄 5 个工作日。
+Q1 user_id + status ORDER BY created_at -> idx_user_status_created(user_id, status, created_at)
+Q2 tenant_id + created_at range -> idx_tenant_created(tenant_id, created_at)
+Q3 order_no lookup -> uk_order_no(order_no)
+deep page: WHERE id < ? ORDER BY id DESC LIMIT 20  -- 游标翻页

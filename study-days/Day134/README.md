@@ -1,21 +1,21 @@
-# Day 134 · 为什么需要状态图
+# Day 134 · Embedding 原理与相似度
 
-> 第 20 周 · LangGraph（上） ｜ 阶段 P3 · Agent 核心
-> 日期：2027-04-26（周一） ｜ 类型：课程日
+> 第 20 周 · Embedding 与向量检索 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-03（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清手写 Agent Loop 在流程变复杂后有哪些痛点，状态图（共享状态 + 节点 + 边）怎么解决，以及 LangGraph 在技术栈里的位置
+**今天学完你要能做到**：能说清 Embedding 是什么，会用 numpy 算余弦、点积、欧氏距离，知道归一化后三者为什么等价
 
-**为什么值得学**："为什么用 LangGraph，和自己写 while 循环有什么区别"是 Agent 面试必问题；YokeAgent 这两周要把 Runtime 换成 LangGraph，下周的暂停恢复、人工审批都建立在状态图之上
+**为什么值得学**：RAG 的召回质量从 Embedding 开始；YokeAgent 的知识库检索、语义缓存、长期记忆都建立在"文本变向量、向量比相似"上，面试必问"余弦和点积有什么区别"
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 为什么用状态图，而不是手写 while 循环？
-2. LangGraph 是怎么执行的？
-3. 什么时候不该用 LangGraph？
+1. 余弦相似度、点积、欧氏距离有什么区别和联系？
+2. Embedding 的工程注意点？
+3. 为什么有了 Embedding 还需要关键词检索？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,51 +23,52 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 状态图 State Graph | 用"节点 + 边"描述流程，所有节点读写同一份共享状态 |
-| 节点 Node | 一个普通函数：读当前状态，返回要修改的字段 |
-| 边 Edge | 节点之间的连线，决定下一步执行谁；条件边根据状态选择去向 |
-| State 状态 | 整张图共享的一份数据，像前端的全局 store |
-| 超级步 super-step | LangGraph 的执行单位：一轮里运行所有被触发的节点，结束时统一合并它们的更新 |
-| Checkpoint 检查点 | 每个超级步结束后保存的状态快照，用来暂停、恢复、回放（第 21 周） |
+| Embedding 向量 | 模型把一段文本变成一串固定长度的数字（比如 1024 个浮点数），意思相近的文本数字也相近 |
+| 维度 dim | 向量有多少个数字；维度越高能表达的细节越多，存储和计算也越贵 |
+| 余弦相似度 | 只看两个向量的方向夹角，-1 到 1，越大越像，和长度无关 |
+| 点积 dot | 对应位置相乘再相加；向量长度会影响结果 |
+| 欧氏距离 L2 | 两点之间的直线距离，越小越像 |
+| 归一化 | 把向量长度缩放成 1，方向不变；之后点积就等于余弦 |
 
-**结论**：流程简单时，手写 while 循环最清楚。一旦有分支、重试、人工审批、暂停恢复、并行，控制流就散落在 if / else 和各种标志位里，难测、难观测、难恢复。状态图把"**做什么**"（节点函数）和"**下一步去哪**"（边）分开，状态集中放在一个 State 里，调度、流式输出、持久化交给框架。前端类比：手写循环像用一堆 useState 加 if 管理多步表单；状态图像 XState 状态机，或者 Redux 的"单一 store + 纯函数更新"。
+**结论**：Embedding 把"意思"变成"坐标"，检索就是找离问题最近的坐标。**先归一化**，之后余弦、点积、欧氏距离给出的排序完全一致，用点积算得最快。
 
-**1. 手写循环的痛点（第 17 周写过的 Agent Loop 都会遇到）**
+**1. Embedding 是怎么来的**
 
-| 新需求 | 手写循环 | 状态图 |
-| --- | --- | --- |
-| 金额大于 1000 要人工审核 | 在循环里再嵌一层 if，改动核心循环 | 加一个 review 节点 + 一条条件边 |
-| 进程崩溃后从第 5 步继续 | 自己设计怎么序列化所有局部变量 | 每个超级步自动存 checkpoint（第 21 周） |
-| 前端实时显示执行到哪一步 | 到处手动 yield 事件 | `stream(stream_mode="updates")` 自带 |
-| 两路检索并行再合并 | 自己 gather，自己合并结果 | 两条边 + reducer（第 137 天） |
-| 给产品画流程图 | 手画，代码改了图没改 | `get_graph()` 从代码生成 |
+Embedding 模型（如 OpenAI text-embedding-3、BGE-M29、通义 text-embedding-v3）也是 Transformer（第 57 天），但它不生成文字，而是把整段文本压成一个向量。训练时让"问题和它的答案""同义句"在空间里靠近、无关句子远离（对比学习）。所以"退款"和"退钱"会挨得很近，即使字面不一样。
 
-今天的代码用同一个"退款"流程写了两遍，结果完全一样。区别在于：图版本的流转规则全部集中在 `add_edge` / `add_conditional_edges` 几行里，还能直接画出结构、逐步观察每个节点改了哪些字段。
+今天的代码先用手写的 4 维向量理解原理（每一维有含义：宠物、金钱、情绪、时间），真实模型的每一维没有人能解释。代码最后用"字符二元组哈希"做了个假 Embedding：它只认字面重合，"怎么申请退款"和"钱能退回来吗"几乎不相关。这正是真实 Embedding 模型要解决的问题，也是后面要用 BM25 补"字面精确匹配"的原因。
 
-**2. LangGraph 是什么**
+**2. 三种度量**
 
-- LangChain 团队开源的底层编排库，专门用来写**有状态、多步骤、可能循环**的 LLM 应用。它不绑定模型，节点里调 OpenAI、调 MCP 工具、跑普通 Python 都行。本周所有代码的节点都是确定的假逻辑。
-- 执行模型参考了 Google 的 Pregel：按**超级步**推进。每一步运行所有被触发的节点，节点返回的更新在这一步结束时统一合并进 State，再根据边决定下一步触发哪些节点。这也是它能做并行、能在每一步存 checkpoint 的原因。
-- 版本：本周以 **langgraph==1.3.2** 为准。1.x 是稳定版，API 和网上很多 0.x 教程有出入，比如 `langgraph.prebuilt.create_react_agent` 在 1.x 已标记弃用，源码提示迁移到 `langchain.agents.create_agent`。写代码前先在本机试，不要凭记忆。
-
-**3. 什么时候不用状态图**
-
-- 一次模型调用 + 固定后处理：普通函数就够了。
-- 线性的三四步、不需要暂停恢复：普通函数顺序调用，更好读。
-- 团队没人熟悉 LangGraph、流程又很稳定：引入框架的学习成本可能大于收益。第 24 周会专门讲"Workflow 还是 Agent"。
-
-**4. 三种方案怎么选**
-
-|  | 手写 Runtime | LangGraph | Temporal 这类工作流引擎 |
+| 度量 | 公式 | 特点 | pgvector 运算符 |
 | --- | --- | --- | --- |
-| 上手 | 最快，完全可控 | 中等，要理解状态和 reducer | 较重，要部署服务 |
-| 分支 / 循环 | if / while 手写 | 条件边 | 代码里写，引擎负责重放 |
-| 暂停恢复 | 自己实现 | checkpoint + interrupt | 原生支持，最可靠 |
-| 适合 | 流程简单、要极致控制 | Agent 的推理循环、人机协作 | 跨天的长任务、强可靠性（第 27 周） |
+| 余弦相似度 | a·b / (\|a\|\|b\|) | 只看方向，最常用 | `<=>`（返回的是余弦**距离** = 1 - 余弦） |
+| 点积 | Σ aᵢbᵢ | 受长度影响；归一化后等于余弦 | `<#>`（返回负的点积） |
+| 欧氏距离 | √Σ(aᵢ-bᵢ)² | 受长度影响；归一化后 L2² = 2 - 2cos | `<->` |
 
-YokeAgent 的路线：第 17～18 周先手写，弄懂原理；第 20～21 周换 LangGraph，拿到状态管理和持久化；第 27 周再讨论长任务要不要交给工作流引擎。面试时能说清"每一步为什么换"，比用了什么框架更重要。
+今天的代码验证了两件事：把"狗"的向量放大 10 倍，余弦还是 0.984，点积从 0.84 变成 8.4；归一化后"退款"和"退钱"的 L2² 是 0.021，正好等于 2 - 2 × 0.990。所以只要入库前归一化（OpenAI 的 embedding 返回时已经归一化），选哪种度量排序都一样，用点积最省计算。
 
-**面试这样答：**手写 Agent Loop 在流程简单时最直接，但加上分支、重试、人工审批、暂停恢复和并行之后，控制流会散落在 if 和标志位里，难测试也难恢复。状态图把节点要做的事和流转规则分开：状态集中在一个 State 里，节点只返回要改的字段，边决定下一步。LangGraph 按超级步执行，每一步合并节点的更新，所以天然支持并行、逐步流式输出，以及每一步存 checkpoint 做暂停恢复。我的做法是先手写弄懂原理，再换 LangGraph，流程很简单的地方仍然用普通函数。
+**3. 批量计算：矩阵乘法**
+
+```
+M: (N, d) 文档向量矩阵     q: (d,) 查询向量
+scores = M @ q             # 一次得到 N 个分数
+top_k = np.argsort(-scores)[:k]
+```
+
+这就是"暴力检索"：每个查询和所有文档算一遍。10 万条 1024 维向量，numpy 一次矩阵乘法只要几毫秒；上千万条就要靠明天的 HNSW / IVFFlat 索引。前端类比：数组的 `map` 算分再 `sort`，只是 numpy 在 C 里一次算完。
+
+**4. 工程上要注意**
+
+- **入库和查询必须用同一个模型、同一个版本**。换模型等于换坐标系，旧向量全部作废，要重新向量化（所以表里要存 `embedding_model` 字段）。
+- **维度和成本**：1024 维 float32 一条 4KB，100 万条 4GB。有的模型支持截短维度（OpenAI text-embedding-3 的 `dimensions` 参数），pgvector 也有 `halfvec` 半精度类型省一半空间。
+- **非对称检索**：有的模型要求问题前加"查询："这类指令前缀，文档不加，用错了效果明显下降，按模型文档来。
+- **长度限制**：Embedding 模型也有最大输入长度（常见 512～8192 token），超长文本会被截断，所以要先切片（第 21 周）。
+- **相似度不是概率**：0.8 不代表"80% 相关"，不同模型的分数分布差别很大，阈值要在自己的数据上评测。
+
+**在 YokeAgent 里**：知识库切片入库时调 Embedding 模型、归一化后存 pgvector；第 130 天的语义缓存、第 22 周的长期记忆检索用的是同一套"向量化 + 相似度"流程。Embedding 调用也走 M19 网关，记用量。
+
+**面试这样答：**Embedding 是用对比学习训练的编码模型把文本压成固定维度的向量，意思相近的文本在空间里距离近。相似度常用余弦，只看方向；点积和欧氏距离会受向量长度影响。实际做法是入库前归一化，这时点积等于余弦，L2 的平方等于 2 减 2 倍余弦，三者排序一致，就用计算最快的点积。工程上要保证入库和查询用同一个模型版本，换模型必须全量重算；阈值不能拍脑袋，要在自己的数据上评测。
 
 ## 代码：一行一行敲
 
@@ -77,7 +78,7 @@ YokeAgent 的路线：第 17～18 周先手写，弄懂原理；第 20～21 周�
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day134_why_graph.py` | **你的练习文件**，从空行开始自己敲 |
+| `day78_embedding.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -88,146 +89,110 @@ node study-days/day.js 134 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with langgraph==1.3.2 python day134_why_graph.py
+uv run --no-project --python 3.12 --with numpy==2.5.5 python day78_embedding.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 7 | `class State` |
-| 14 | `def hand_written()` |
-| 30 | `def classify()` |
-| 34 | `def review()` |
-| 38 | `def refund()` |
+| 13 | `def cosine()` |
+| 39 | `def fake_embed()` |
 
-### 分段参考（共 11 段，建议每段敲完保存一次）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～2 行
+#### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 同一个"退款 Agent"流程：手写 while 循环 vs LangGraph 状态图（以 langgraph==1.3.2 为准）
-from typing import TypedDict
+# Embedding 与相似度：余弦、点积、欧氏距离的关系，以及矩阵一次算完 top-k
+import hashlib
+import numpy as np
 ```
 
-#### 第 2 段 · 原文件第 4 行
+#### 第 2 段 · 原文件第 5～10 行
 
 ```python
-from langgraph.graph import END, START, StateGraph
+# 手写 4 维"语义向量"：[宠物, 金钱, 情绪积极, 时间]（真实模型是 768～3072 维，每一维没有人能读懂的含义）
+WORDS = {
+    "猫": [0.9, 0.0, 0.3, 0.0], "狗": [0.8, 0.1, 0.4, 0.0], "退款": [0.0, 0.9, -0.5, 0.2],
+    "退钱": [0.0, 0.85, -0.6, 0.1], "到账时间": [0.0, 0.6, 0.0, 0.8],
+}
+V = {k: np.array(v) for k, v in WORDS.items()}
 ```
 
-#### 第 3 段 · 原文件第 7～10 行
+#### 第 3 段 · 原文件第 13～14 行
 
 ```python
-class State(TypedDict):
-    amount: int
-    tries: int
-    trace: list[str]
+def cosine(a: np.ndarray, b: np.ndarray) -> float:
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
 ```
 
-#### 第 4 段 · 原文件第 13～26 行
+#### 第 4 段 · 原文件第 17～18 行
 
 ```python
-# ---------- 写法 1：手写循环，流程藏在 if / while 里 ----------
-def hand_written(amount: int) -> list[str]:
-    s: State = {"amount": amount, "tries": 0, "trace": []}
-    step = "classify"
-    while step != "done":
-        s["trace"].append(step)
-        if step == "classify":
-            step = "review" if s["amount"] > 1000 else "refund"
-        elif step == "review":
-            step = "refund"
-        elif step == "refund":
-            s["tries"] += 1
-            step = "refund" if s["tries"] < 2 else "done"  # 第 1 次假装失败，重试
-    return s["trace"]
+for a, b in [("猫", "狗"), ("退款", "退钱"), ("猫", "退款")]:
+    print(f"{a}-{b}: cos={cosine(V[a], V[b]):.3f} dot={V[a] @ V[b]:.3f} L2={np.linalg.norm(V[a] - V[b]):.3f}")
 ```
 
-#### 第 5 段 · 原文件第 29～31 行
+#### 第 5 段 · 原文件第 20～22 行
 
 ```python
-# ---------- 写法 2：状态图，节点只管干活，流转写在边上 ----------
-def classify(s: State) -> dict:
-    return {"trace": s["trace"] + ["classify"]}
+# 点积受长度影响：把"狗"放大 10 倍，方向没变，余弦不变，点积暴涨
+big = V["狗"] * 10
+print(f"放大后 cos={cosine(V['猫'], big):.3f} dot={V['猫'] @ big:.3f}")
 ```
 
-#### 第 6 段 · 原文件第 34～35 行
+#### 第 6 段 · 原文件第 24～28 行
 
 ```python
-def review(s: State) -> dict:
-    return {"trace": s["trace"] + ["review"]}
+# 归一化之后：点积 == 余弦，且 L2² == 2 - 2cos，三种度量排序一致
+unit = {k: v / np.linalg.norm(v) for k, v in V.items()}
+c = float(unit["退款"] @ unit["退钱"])
+l2sq = float(np.sum((unit["退款"] - unit["退钱"]) ** 2))
+print(f"归一化后 dot={c:.3f} L2²={l2sq:.3f} 2-2cos={2 - 2 * c:.3f}")
 ```
 
-#### 第 7 段 · 原文件第 38～39 行
+#### 第 7 段 · 原文件第 30～36 行
 
 ```python
-def refund(s: State) -> dict:
-    return {"tries": s["tries"] + 1, "trace": s["trace"] + ["refund"]}
+# 批量检索：文档矩阵 (N, d) 乘查询向量 (d,) 一次得到 N 个分数，argsort 取 top-k
+names = list(unit)
+M = np.stack([unit[n] for n in names])
+q = unit["退钱"]
+scores = M @ q
+top = np.argsort(-scores)[:3]
+print("查『退钱』top3:", [(names[i], round(float(scores[i]), 3)) for i in top])
 ```
 
-#### 第 8 段 · 原文件第 42～50 行
+#### 第 8 段 · 原文件第 39～44 行
 
 ```python
-g = StateGraph(State)
-g.add_node("classify", classify)
-g.add_node("review", review)
-g.add_node("refund", refund)
-g.add_edge(START, "classify")
-g.add_conditional_edges("classify", lambda s: "review" if s["amount"] > 1000 else "refund", ["review", "refund"])
-g.add_edge("review", "refund")
-g.add_conditional_edges("refund", lambda s: "refund" if s["tries"] < 2 else END, ["refund", END])
-app = g.compile()
+def fake_embed(text: str, dim: int = 32) -> np.ndarray:
+    # 假 Embedding：字符二元组哈希。只认字面重合，不懂"退款"和"退钱"是一个意思
+    v = np.zeros(dim)
+    for i in range(len(text) - 1):
+        v[int(hashlib.md5(text[i:i + 2].encode()).hexdigest(), 16) % dim] += 1
+    return v / (np.linalg.norm(v) or 1)
 ```
 
-#### 第 9 段 · 原文件第 52～55 行
+#### 第 9 段 · 原文件第 47～48 行
 
 ```python
-for amount in (300, 5000):
-    print(f"金额 {amount}")
-    print("  手写:", hand_written(amount))
-    print("  图  :", app.invoke({"amount": amount, "tries": 0, "trace": []})["trace"])
-```
-
-#### 第 10 段 · 原文件第 57～60 行
-
-```python
-print("图的结构（Mermaid 边，实线=固定边，虚线=条件边）:")
-for line in app.get_graph().draw_mermaid().splitlines():
-    if "-->" in line or "-.->" in line:
-        print("  " + line.strip())
-```
-
-#### 第 11 段 · 原文件第 62～65 行
-
-```python
-print("图能逐步观察每个节点的输出（stream_mode='updates'）:")
-for chunk in app.stream({"amount": 5000, "tries": 0, "trace": []}, stream_mode="updates"):
-    for node, update in chunk.items():
-        print(f"  {node:<8} 更新了 {sorted(update)}")
+for a, b in [("怎么申请退款", "如何申请退款"), ("怎么申请退款", "钱能退回来吗")]:
+    print(f"字面哈希 {a} vs {b}: {float(fake_embed(a) @ fake_embed(b)):.3f}")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-金额 300
-  手写: ['classify', 'refund', 'refund']
-  图  : ['classify', 'refund', 'refund']
-金额 5000
-  手写: ['classify', 'review', 'refund', 'refund']
-  图  : ['classify', 'review', 'refund', 'refund']
-图的结构（Mermaid 边，实线=固定边，虚线=条件边）:
-  __start__ --> classify;
-  classify -.-> refund;
-  classify -.-> review;
-  refund -.-> __end__;
-  review --> refund;
-  refund -.-> refund;
-图能逐步观察每个节点的输出（stream_mode='updates'）:
-  classify 更新了 ['trace']
-  review   更新了 ['trace']
-  refund   更新了 ['trace', 'tries']
-  refund   更新了 ['trace', 'tries']
+猫-狗: cos=0.984 dot=0.840 L2=0.173
+退款-退钱: cos=0.990 dot=1.085 L2=0.150
+猫-退款: cos=-0.151 dot=-0.150 L2=1.517
+放大后 cos=0.984 dot=8.400
+归一化后 dot=0.990 L2²=0.021 2-2cos=0.021
+查『退钱』top3: [('退钱', 1.0), ('退款', 0.99), ('到账时间', 0.564)]
+字面哈希 怎么申请退款 vs 如何申请退款: 0.676
+字面哈希 怎么申请退款 vs 钱能退回来吗: 0.169
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -235,95 +200,90 @@ for chunk in app.stream({"amount": 5000, "tries": 0, "trace": []}, stream_mode="
 ### 1. 看代码，猜输出
 
 ```python
-# 今天的代码
-print(app.invoke({"amount": 300, "tries": 0, "trace": []})["trace"])
+big = V["狗"] * 10
+print(f"{cosine(V['猫'], big):.3f}")   # 放大前猫-狗 cos=0.984
 ```
 
-- A. ['classify', 'refund']
-- B. ['classify', 'refund', 'refund']
-- C. ['classify', 'review', 'refund', 'refund']
+- A. 0.098
+- B. 0.984
+- C. 9.840
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。300 不超过 1000，跳过 review；refund 第一次后 tries=1 小于 2，再执行一次，tries=2 后结束。
+**正确答案：B**。余弦只看方向，把向量放大 10 倍方向不变，余弦不变；变的是点积（0.84 → 8.4）。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# 打印出的 Mermaid 边里
-classify -.-> review;
-review --> refund;
-# "-.->" 表示什么？
-```
+两个已经归一化的向量，余弦相似度是 0.990，它们欧氏距离的平方是多少？
 
-- A. 并行边
-- B. 条件边：根据状态可能走、也可能不走
-- C. 错误边
+- A. 0.010
+- B. 0.020
+- C. 0.990
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。实线是 add_edge 的固定边，虚线是 add_conditional_edges 的可能去向。
+**正确答案：B**。归一化后 L2² = 2 - 2cos = 2 - 1.98 = 0.02，今天代码输出 0.021（cos 实际是 0.9897）。
 
 </details>
 
 ### 3. 先作答
 
-app.stream(..., stream_mode="updates") 每次产出的是什么？
+知识库用模型 A 向量化入库，后来查询改用效果更好的模型 B，会怎样？
 
-- A. 每一步之后的完整状态
-- B. {节点名: 这个节点返回的更新}
-- C. 模型输出的每个 token
+- A. 效果变好
+- B. 检索结果基本是乱的，必须用模型 B 重新向量化全部文档
+- C. 只有新文档受影响
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。updates 只给增量，适合推给前端显示进度；values 才是每步的完整状态。
+**正确答案：B**。不同模型的向量空间不同，坐标没法比较；换模型要全量重算，表里要记录 embedding_model。
 
 </details>
 
 ### 4. 先作答
 
-下面哪种场景最不需要引入 LangGraph？
+pgvector 里 ORDER BY embedding &lt;=&gt; $1 的 &lt;=&gt; 返回的是？
 
-- A. 有人工审批、需要暂停后第二天继续的 Agent
-- B. 调一次模型把文章翻译成英文再存库
-- C. 两路检索并行、失败要重试的 RAG Agent
+- A. 余弦相似度，越大越像
+- B. 余弦距离（1 - 余弦），越小越像
+- C. 点积
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。一次调用 + 固定后处理用普通函数就够了，引入框架只增加复杂度。
+**正确答案：B**。&lt;=&gt; 是余弦距离，所以 ORDER BY 升序取前 k 个就是最相似的。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 为什么用状态图，而不是手写 while 循环？</summary>
+<details><summary>1. 余弦相似度、点积、欧氏距离有什么区别和联系？</summary>
 
-分支、重试、审批、暂停恢复、并行多了以后，手写控制流散在 if 和标志位里；状态图把节点和边分开，状态集中，框架负责调度、流式输出和 checkpoint。
-
-</details>
-
-<details><summary>2. LangGraph 是怎么执行的？</summary>
-
-按超级步推进：一步内运行所有被触发的节点，结束时把它们的更新合并进 State，再按边决定下一步触发谁。
+余弦只看方向；点积和 L2 受长度影响。归一化后点积 = 余弦、L2² = 2 - 2cos，三者排序一致，用点积最快。
 
 </details>
 
-<details><summary>3. 什么时候不该用 LangGraph？</summary>
+<details><summary>2. Embedding 的工程注意点？</summary>
 
-一次调用加固定后处理、线性几步、不需要暂停恢复时，普通函数更简单。
+入库和查询用同一模型版本，换模型全量重算；注意最大输入长度要先切片；有的模型查询要加指令前缀；阈值在自己数据上评测。
+
+</details>
+
+<details><summary>3. 为什么有了 Embedding 还需要关键词检索？</summary>
+
+Embedding 擅长语义相近，但对错误码、型号、专有名词这类要字面精确匹配的内容不敏感。
 
 </details>
 
 ## 动手任务
 
-给今天的退款流程加一个需求：**金额超过 10000 直接拒绝**，不审核也不退款。分别改手写版和图版本，然后回答：① 两个版本各改了几行、改在哪里；② 图版本打印出的 Mermaid 边多了哪几条；③ 如果再加"审核要等人点确认，可能第二天才点"，手写版要怎么改（只写思路）。交付：代码 + 输出 + 三个问题的回答。
+运行今天的代码，然后：① 给 `WORDS` 再加 3 个词（比如"仓鼠""转账""明天"），按你理解的含义手写 4 维向量；② 对每个词打印和它最像的 2 个词（不包括自己），看结果是否符合直觉；③ 把 `fake_embed` 的维度从 32 改成 8 和 256，分别打印"字面哈希"两组的相似度，用一句话解释维度变化带来的影响（提示：哈希碰撞）。交付：代码 + 输出 + 解释。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我准备把自己手写的 Agent Loop（while 循环 + 步数上限 + 工具调用）换成 LangGraph。请你扮演一位怀疑"引入框架是否值得"的技术负责人，连续问我 4 个问题，逼我说清：手写版现在具体哪里难维护、LangGraph 能解决哪些、会带来什么新的约束和学习成本、哪些部分我仍然不打算用框架。每次只问一个问题，我回答后你反驳或追问，不要替我总结。
+我今天学了 Embedding 和三种相似度，下面是我的代码和输出（粘贴）。请你扮演面试官：先让我解释为什么归一化之后点积等于余弦，再问我"知识库换 Embedding 模型要做哪些事"。根据我的回答追问一层，一次只问一个问题，指出我说法里不准确的地方，不要直接给标准答案。
 ```
 
 ## 完成标准（今天算学会的证据）

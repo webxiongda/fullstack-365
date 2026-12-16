@@ -1,70 +1,35 @@
-# 可暂停恢复：每步写 Checkpoint（带版本号乐观锁），等审批时释放 Worker，副作用用幂等键防重复
-import json
-import sqlite3
+# 为什么 Agent 难评测：答案写法多样、路径不唯一、每次运行结果不同
+import re
+from math import comb
 
-STEPS = ["draft", "approve", "send_mail", "archive"]
-db = sqlite3.connect(":memory:")
-db.executescript("""
-CREATE TABLE runs(run_id TEXT PRIMARY KEY, status TEXT, cursor INT, state TEXT, version INT);
-CREATE TABLE effects(idem_key TEXT PRIMARY KEY, result TEXT);   -- 副作用账本
-""")
-db.execute("INSERT INTO runs VALUES('r1', 'pending', 0, '{}', 0)")
+# 1) 同一个正确答案有多种写法：字符串精确匹配会误判
+answers = ["38元", "一共 38 元", "¥38.00", "大约 40 元"]
+def exact(a: str) -> bool:
+    return a == "38元"
+def by_value(a: str) -> bool:  # 抽出数字再比较，才是真正关心的"结果对不对"
+    m = re.search(r"\d+(\.\d+)?", a)
+    return m is not None and float(m.group()) == 38
+print("精确匹配:", [exact(a) for a in answers])
+print("按数值判:", [by_value(a) for a in answers])
 
+# 2) 路径不唯一：两条轨迹都把订单退掉了，只比"参考轨迹"会冤枉第二条
+reference = ["search_order", "refund"]
+runs = {
+    "A": (["search_order", "refund"], {"order_42": "refunded"}),
+    "B": (["get_user", "search_order", "refund"], {"order_42": "refunded"}),
+    "C": (["search_order"], {"order_42": "paid"}),  # 嘴上说"已退款"，实际没退
+}
+for name, (traj, db) in runs.items():
+    same_path = traj == reference
+    state_ok = db["order_42"] == "refunded"  # 看环境里的最终状态，而不是看 Agent 说了什么
+    print(f"轨迹 {name}: 与参考一致={same_path} 最终状态正确={state_ok}")
 
-def load(run_id: str) -> tuple[str, int, dict, int]:
-    status, cursor, state, version = db.execute(
-        "SELECT status, cursor, state, version FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-    return status, cursor, json.loads(state), version
-
-
-def save(run_id: str, version: int, status: str, cursor: int, state: dict) -> bool:
-    # 乐观锁：只有版本号没变才能写成功，防止"以为自己还活着"的旧 Worker 覆盖新进度
-    cur = db.execute("UPDATE runs SET status=?, cursor=?, state=?, version=version+1 "
-                     "WHERE run_id=? AND version=?",
-                     (status, cursor, json.dumps(state, ensure_ascii=False), run_id, version))
-    return cur.rowcount == 1
-
-
-def do_step(run_id: str, step: str) -> str:
-    if step != "send_mail":
-        return f"{step} ok"
-    inserted = db.execute("INSERT OR IGNORE INTO effects VALUES(?, '已发送')",
-                          (f"{run_id}:send_mail",)).rowcount
-    return "真的发出 1 封邮件" if inserted else "幂等键已存在，跳过发送"
-
-
-def execute(worker: str, run_id: str) -> tuple | None:
-    status, cursor, state, version = load(run_id)
-    if status in ("waiting", "succeeded"):
-        return None
-    step = STEPS[cursor]
-    if step == "approve" and "approved_by" not in state:
-        save(run_id, version, "waiting", cursor, state)
-        print(f"[{worker}] 到达审批点，状态 waiting，Worker 释放")
-        return None
-    return version, cursor, state, step, do_step(run_id, step)   # 已执行，还没写 Checkpoint
-
-
-def commit(worker: str, run_id: str, pending: tuple) -> None:
-    version, cursor, state, step, result = pending
-    status = "succeeded" if cursor + 1 == len(STEPS) else "running"
-    ok = save(run_id, version, status, cursor + 1, {**state, step: result})
-    print(f"[{worker}] {step}: {result} -> {f'checkpoint v{version + 1}' if ok else '写回被拒绝（版本已变）'}")
-
-
-def drive(worker: str, run_id: str) -> None:
-    while (pending := execute(worker, run_id)) is not None:
-        commit(worker, run_id, pending)
-
-
-drive("worker-1", "r1")
-status, cursor, state, version = load("r1")
-save("r1", version, "pending", cursor + 1, {**state, "approved_by": "王经理"})   # 三天后审批通过
-print("审批通过，重新入队")
-stale = execute("worker-2", "r1")        # worker-2 发完邮件后卡住（网络分区 / 长 GC），没来得及写 Checkpoint
-print("worker-2 卡住，租约过期，worker-3 接管")
-drive("worker-3", "r1")
-commit("worker-2", "r1", stale)          # worker-2 醒来想写回旧进度
-status, cursor, state, version = load("r1")
-print("最终:", status, f"v{version}", "| 邮件账本:", db.execute("SELECT COUNT(*) FROM effects").fetchone()[0], "条")
-print("state:", state)
+# 3) 不确定性：同一任务跑 n 次，成功 c 次（固定数据，模拟 temperature > 0）
+trials = {"退款": [1, 1, 1, 1, 1], "改签": [1, 0, 1, 1, 0], "开发票": [0, 0, 1, 0, 0]}
+def pass_at_k(n: int, c: int, k: int) -> float:   # k 次里至少成功 1 次的概率
+    return 1 - comb(n - c, k) / comb(n, k)
+def pass_hat_k(n: int, c: int, k: int) -> float:  # k 次全部成功的概率（上线更关心它）
+    return comb(c, k) / comb(n, k)
+for task, r in trials.items():
+    n, c = len(r), sum(r)
+    print(f"{task}: 成功 {c}/{n}  pass@1={c / n:.2f}  pass@3={pass_at_k(n, c, 3):.2f}  pass^3={pass_hat_k(n, c, 3):.2f}")

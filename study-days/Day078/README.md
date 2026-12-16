@@ -1,21 +1,21 @@
-# Day 078 · Embedding 原理与相似度
+# Day 078 · Linux 常用命令与 CPU / 内存排查
 
-> 第 12 周 · Embedding 与向量检索 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-03-01（周一） ｜ 类型：课程日
+> 第 12 周 · Linux、网络与线上排障 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-03-08（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 Embedding 是什么，会用 numpy 算余弦、点积、欧氏距离，知道归一化后三者为什么等价
+**今天学完你要能做到**：记住一套线上排障命令组合，能用 top / free / df / ss / grep / awk 在 10 分钟内判断"接口变慢"是 CPU、内存、磁盘还是网络的问题
 
-**为什么值得学**：RAG 的召回质量从 Embedding 开始；YokeAgent 的知识库检索、语义缓存、长期记忆都建立在"文本变向量、向量比相似"上，面试必问"余弦和点积有什么区别"
+**为什么值得学**："线上 CPU 飙高 / 接口变慢怎么排查"是后端面试必考场景题；你部署在 ECS 上的项目出问题时，手里也只有这些命令
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 余弦相似度、点积、欧氏距离有什么区别和联系？
-2. Embedding 的工程注意点？
-3. 为什么有了 Embedding 还需要关键词检索？
+1. Java 进程 CPU 飙高怎么定位到代码？
+2. load average 是什么？多少算高？
+3. 大量 CLOSE_WAIT 说明什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,52 +23,62 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Embedding 向量 | 模型把一段文本变成一串固定长度的数字（比如 1024 个浮点数），意思相近的文本数字也相近 |
-| 维度 dim | 向量有多少个数字；维度越高能表达的细节越多，存储和计算也越贵 |
-| 余弦相似度 | 只看两个向量的方向夹角，-1 到 1，越大越像，和长度无关 |
-| 点积 dot | 对应位置相乘再相加；向量长度会影响结果 |
-| 欧氏距离 L2 | 两点之间的直线距离，越小越像 |
-| 归一化 | 把向量长度缩放成 1，方向不变；之后点积就等于余弦 |
+| us / sy / wa | CPU 时间：业务代码 / 内核（系统调用、线程切换）/ 等磁盘 IO |
+| page cache | 内核把读过的文件缓存在空闲内存里，free 里的 buff/cache |
+| OOM Killer | 内存耗尽时内核挑一个进程强制杀掉，常是最占内存的 Java |
+| jstat | JDK 命令：按秒打印 GC 次数和各区内存占用 |
+| TIME_WAIT / CLOSE_WAIT | TCP 关闭过程中的两种状态，第 79 天细讲 |
 
-**结论**：Embedding 把"意思"变成"坐标"，检索就是找离问题最近的坐标。**先归一化**，之后余弦、点积、欧氏距离给出的排序完全一致，用点积算得最快。
+**结论**：排障按**"机器 → 进程 → 线程 → 日志"**一层层往下钻。先用 10 秒确认是哪类资源出了问题，再去找具体的进程和代码，不要一上来就翻日志。
 
-**1. Embedding 是怎么来的**
+| 命令 | 看什么 | 关键点 |
+| --- | --- | --- |
+| `uptime` / `nproc` | load average（1 / 5 / 15 分钟） | 持续高于 CPU 核数就是忙不过来；load 高但 CPU 不高，多半是 IO 等待 |
+| `top -c` | %CPU、%MEM、us / sy / wa | 按 P 排 CPU、按 M 排内存；**wa 高 = 磁盘慢**，us 高 = 业务代码在算 |
+| `free -h` | 内存 | 看 **available** 不看 free，Linux 会把空闲内存拿去做 page cache |
+| `df -h` / `du -sh *` | 磁盘用量 | 磁盘满了日志写不进去、MySQL 直接挂 |
+| `ss -lntp` / `ss -s` | 监听端口、连接状态统计 | 大量 TIME_WAIT / CLOSE_WAIT 都是信号（明天细讲） |
+| `lsof -i :8080` | 谁占了端口 | "端口被占用"启动失败时用 |
+| `dmesg -T \| grep -i oom` | 进程是不是被系统杀了 | Java 进程"无声消失"，常是 OOM Killer |
+| `curl -w` | 接口各阶段耗时 | 区分 DNS、建连、首字节分别花了多久 |
 
-Embedding 模型（如 OpenAI text-embedding-3、BGE-M3、通义 text-embedding-v3）也是 Transformer（第 57 天），但它不生成文字，而是把整段文本压成一个向量。训练时让"问题和它的答案""同义句"在空间里靠近、无关句子远离（对比学习）。所以"退款"和"退钱"会挨得很近，即使字面不一样。
-
-今天的代码先用手写的 4 维向量理解原理（每一维有含义：宠物、金钱、情绪、时间），真实模型的每一维没有人能解释。代码最后用"字符二元组哈希"做了个假 Embedding：它只认字面重合，"怎么申请退款"和"钱能退回来吗"几乎不相关。这正是真实 Embedding 模型要解决的问题，也是后面要用 BM25 补"字面精确匹配"的原因。
-
-**2. 三种度量**
-
-| 度量 | 公式 | 特点 | pgvector 运算符 |
-| --- | --- | --- | --- |
-| 余弦相似度 | a·b / (\|a\|\|b\|) | 只看方向，最常用 | `<=>`（返回的是余弦**距离** = 1 - 余弦） |
-| 点积 | Σ aᵢbᵢ | 受长度影响；归一化后等于余弦 | `<#>`（返回负的点积） |
-| 欧氏距离 | √Σ(aᵢ-bᵢ)² | 受长度影响；归一化后 L2² = 2 - 2cos | `<->` |
-
-今天的代码验证了两件事：把"狗"的向量放大 10 倍，余弦还是 0.984，点积从 0.84 变成 8.4；归一化后"退款"和"退钱"的 L2² 是 0.021，正好等于 2 - 2 × 0.990。所以只要入库前归一化（OpenAI 的 embedding 返回时已经归一化），选哪种度量排序都一样，用点积最省计算。
-
-**3. 批量计算：矩阵乘法**
+**Java 进程 CPU 飙高的标准四步**（面试原样能讲）：
 
 ```
-M: (N, d) 文档向量矩阵     q: (d,) 查询向量
-scores = M @ q             # 一次得到 N 个分数
-top_k = np.argsort(-scores)[:k]
+# 1. 找到最吃 CPU 的进程
+top -c
+# 2. 看这个进程里哪个线程最忙
+top -Hp <pid>
+# 3. 线程 id 转 16 进制（jstack 里的 nid 是 16 进制）
+printf '%x' <tid>
+# 4. 在线程栈里找到这个线程在执行哪行代码
+jstack <pid> | grep -A 20 'nid=0x<16进制>'
 ```
 
-这就是"暴力检索"：每个查询和所有文档算一遍。10 万条 1024 维向量，numpy 一次矩阵乘法只要几毫秒；上千万条就要靠明天的 HNSW / IVFFlat 索引。前端类比：数组的 `map` 算分再 `sort`，只是 numpy 在 C 里一次算完。
+常见根因：死循环、正则回溯、频繁 Full GC（这时最忙的是 GC 线程，用 `jstat -gcutil  1000` 确认）。线上更推荐 Arthas 的 `thread -n 3`，一步看到最忙的 3 个线程栈。
 
-**4. 工程上要注意**
+**日志分析：管道组合**。Linux 命令的核心思想和 JS 的链式调用一样，每个命令只做一件事，用 `|` 串起来：
 
-- **入库和查询必须用同一个模型、同一个版本**。换模型等于换坐标系，旧向量全部作废，要重新向量化（所以表里要存 `embedding_model` 字段）。
-- **维度和成本**：1024 维 float32 一条 4KB，100 万条 4GB。有的模型支持截短维度（OpenAI text-embedding-3 的 `dimensions` 参数），pgvector 也有 `halfvec` 半精度类型省一半空间。
-- **非对称检索**：有的模型要求问题前加"查询："这类指令前缀，文档不加，用错了效果明显下降，按模型文档来。
-- **长度限制**：Embedding 模型也有最大输入长度（常见 512～8192 token），超长文本会被截断，所以要先切片（第 13 周）。
-- **相似度不是概率**：0.8 不代表"80% 相关"，不同模型的分数分布差别很大，阈值要在自己的数据上评测。
+```
+# 访问最多的 IP（uniq 只合并相邻行，所以前面必须 sort）
+awk '{print $1}' access.log | sort | uniq -c | sort -rn | head -3
+# 5xx 集中在哪个接口
+grep ' 5[0-9][0-9] ' access.log | awk '{print $3}' | sort | uniq -c
+# 耗时超过 1 秒的请求（最后一列是耗时）
+awk '$NF > 1000' access.log
+# 实时盯错误，带上下文 3 行
+tail -f app.log | grep --line-buffered -C 3 ERROR
+```
 
-**在 YokeAgent 里**：知识库切片入库时调 Embedding 模型、归一化后存 pgvector；第 74 天的语义缓存、第 22 周的长期记忆检索用的是同一套"向量化 + 相似度"流程。Embedding 调用也走 M11 网关，记用量。
+今天的 Java 代码把这几条命令用 Stream 复刻了一遍：`awk` ≈ `split`，`sort | uniq -c` ≈ `groupingBy + counting`，`head` ≈ `limit`。
 
-**面试这样答：**Embedding 是用对比学习训练的编码模型把文本压成固定维度的向量，意思相近的文本在空间里距离近。相似度常用余弦，只看方向；点积和欧氏距离会受向量长度影响。实际做法是入库前归一化，这时点积等于余弦，L2 的平方等于 2 减 2 倍余弦，三者排序一致，就用计算最快的点积。工程上要保证入库和查询用同一个模型版本，换模型必须全量重算；阈值不能拍脑袋，要在自己的数据上评测。
+**三个高频坑**
+
+- **删了大文件磁盘不释放**：文件还被进程打开着。`lsof | grep deleted` 找到进程，重启它或者用 `> app.log` 清空而不是 rm。
+- **CLOSE_WAIT 堆积**：对方关了连接，自己代码没 close（HTTP 客户端没关 response、连接池泄漏），这是自己的 bug。
+- **权限**：`.env`、私钥要 `chmod 600`；服务别用 root 跑。
+
+**面试这样答：**线上接口变慢，我先用 uptime 和 top 看整机负载和 CPU 的 us / wa，用 free 看 available 内存、df 看磁盘、ss -s 看连接状态，确定是哪类资源。如果是 Java 进程 CPU 高，就 top -Hp 找最忙线程，转 16 进制后到 jstack 里定位代码，同时用 jstat 排除频繁 GC；如果资源都正常，就用 grep / awk 统计日志里的慢请求和错误分布，再看下游依赖和慢 SQL。
 
 ## 代码：一行一行敲
 
@@ -77,8 +87,8 @@ top_k = np.argsort(-scores)[:k]
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day78_embedding.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `LogTop.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -89,201 +99,209 @@ node study-days/day.js 78 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with numpy==2.5.5 python day78_embedding.py
+java LogTop.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 13 | `def cosine()` |
-| 39 | `def fake_embed()` |
 
 ### 分段参考（共 9 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～2 行
 
-```python
-# Embedding 与相似度：余弦、点积、欧氏距离的关系，以及矩阵一次算完 top-k
-import hashlib
-import numpy as np
+```java
+import java.util.*;
+import java.util.stream.*;
 ```
 
-#### 第 2 段 · 原文件第 5～10 行
+#### 第 2 段 · 原文件第 4～19 行
 
-```python
-# 手写 4 维"语义向量"：[宠物, 金钱, 情绪积极, 时间]（真实模型是 768～3072 维，每一维没有人能读懂的含义）
-WORDS = {
-    "猫": [0.9, 0.0, 0.3, 0.0], "狗": [0.8, 0.1, 0.4, 0.0], "退款": [0.0, 0.9, -0.5, 0.2],
-    "退钱": [0.0, 0.85, -0.6, 0.1], "到账时间": [0.0, 0.6, 0.0, 0.8],
+```java
+// 用 Java 复刻线上排障最常用的一条命令：
+// awk '{print $1}' access.log | sort | uniq -c | sort -rn | head -3
+public class LogTop {
+    // 一段 Nginx 访问日志：IP 方法 路径 状态码 耗时(ms)
+    static final String LOG = """
+            10.0.0.1 GET /api/chat 200 120
+            10.0.0.2 GET /api/chat 200 95
+            10.0.0.1 POST /api/upload 500 3020
+            10.0.0.3 GET /api/kb 200 40
+            10.0.0.1 GET /api/chat 200 110
+            10.0.0.2 POST /api/upload 500 2980
+            10.0.0.4 GET /health 200 2
+            10.0.0.1 GET /api/kb 404 8
+            10.0.0.2 GET /api/chat 200 101
+            10.0.0.3 POST /api/upload 200 870
+            """;
+```
+
+#### 第 3 段 · 原文件第 21 行
+
+```java
+    record Line(String ip, String method, String path, int status, int ms) {}
+```
+
+#### 第 4 段 · 原文件第 23～26 行
+
+```java
+    static Line parse(String s) {
+        String[] f = s.trim().split("\\s+"); // 相当于 awk 按空白切列
+        return new Line(f[0], f[1], f[2], Integer.parseInt(f[3]), Integer.parseInt(f[4]));
+    }
+```
+
+#### 第 5 段 · 原文件第 28～30 行
+
+```java
+    public static void main(String[] args) {
+        List<Line> lines = LOG.lines().map(LogTop::parse).toList();
+        System.out.println("总请求 " + lines.size()); // wc -l
+```
+
+#### 第 6 段 · 原文件第 32～38 行
+
+```java
+        // 1. 访问最多的 IP：sort | uniq -c | sort -rn | head -3
+        System.out.println("== Top3 IP ==");
+        lines.stream().collect(Collectors.groupingBy(Line::ip, TreeMap::new, Collectors.counting()))
+                .entrySet().stream()
+                .sorted(Map.Entry.<String, Long>comparingByValue().reversed())
+                .limit(3)
+                .forEach(e -> System.out.println(e.getValue() + " " + e.getKey()));
+```
+
+#### 第 7 段 · 原文件第 40～44 行
+
+```java
+        // 2. 5xx 集中在哪个接口：grep ' 5[0-9][0-9] ' | awk '{print $3}' | sort | uniq -c
+        System.out.println("== 5xx 接口 ==");
+        new TreeMap<>(lines.stream().filter(l -> l.status() >= 500)
+                .collect(Collectors.groupingBy(Line::path, Collectors.counting())))
+                .forEach((p, c) -> System.out.println(c + " " + p));
+```
+
+#### 第 8 段 · 原文件第 46～49 行
+
+```java
+        // 3. 慢请求（>1000ms）：awk '$5 > 1000'
+        System.out.println("== 慢请求 ==");
+        lines.stream().filter(l -> l.ms() > 1000)
+                .forEach(l -> System.out.println(l.ms() + "ms " + l.method() + " " + l.path()));
+```
+
+#### 第 9 段 · 原文件第 51～56 行
+
+```java
+        // 4. 耗时 P90：sort -n 后取第 90% 位
+        int[] ms = lines.stream().mapToInt(Line::ms).sorted().toArray();
+        int p90 = ms[(int) Math.ceil(ms.length * 0.9) - 1];
+        System.out.println("P90 = " + p90 + "ms");
+    }
 }
-V = {k: np.array(v) for k, v in WORDS.items()}
-```
-
-#### 第 3 段 · 原文件第 13～14 行
-
-```python
-def cosine(a: np.ndarray, b: np.ndarray) -> float:
-    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
-```
-
-#### 第 4 段 · 原文件第 17～18 行
-
-```python
-for a, b in [("猫", "狗"), ("退款", "退钱"), ("猫", "退款")]:
-    print(f"{a}-{b}: cos={cosine(V[a], V[b]):.3f} dot={V[a] @ V[b]:.3f} L2={np.linalg.norm(V[a] - V[b]):.3f}")
-```
-
-#### 第 5 段 · 原文件第 20～22 行
-
-```python
-# 点积受长度影响：把"狗"放大 10 倍，方向没变，余弦不变，点积暴涨
-big = V["狗"] * 10
-print(f"放大后 cos={cosine(V['猫'], big):.3f} dot={V['猫'] @ big:.3f}")
-```
-
-#### 第 6 段 · 原文件第 24～28 行
-
-```python
-# 归一化之后：点积 == 余弦，且 L2² == 2 - 2cos，三种度量排序一致
-unit = {k: v / np.linalg.norm(v) for k, v in V.items()}
-c = float(unit["退款"] @ unit["退钱"])
-l2sq = float(np.sum((unit["退款"] - unit["退钱"]) ** 2))
-print(f"归一化后 dot={c:.3f} L2²={l2sq:.3f} 2-2cos={2 - 2 * c:.3f}")
-```
-
-#### 第 7 段 · 原文件第 30～36 行
-
-```python
-# 批量检索：文档矩阵 (N, d) 乘查询向量 (d,) 一次得到 N 个分数，argsort 取 top-k
-names = list(unit)
-M = np.stack([unit[n] for n in names])
-q = unit["退钱"]
-scores = M @ q
-top = np.argsort(-scores)[:3]
-print("查『退钱』top3:", [(names[i], round(float(scores[i]), 3)) for i in top])
-```
-
-#### 第 8 段 · 原文件第 39～44 行
-
-```python
-def fake_embed(text: str, dim: int = 32) -> np.ndarray:
-    # 假 Embedding：字符二元组哈希。只认字面重合，不懂"退款"和"退钱"是一个意思
-    v = np.zeros(dim)
-    for i in range(len(text) - 1):
-        v[int(hashlib.md5(text[i:i + 2].encode()).hexdigest(), 16) % dim] += 1
-    return v / (np.linalg.norm(v) or 1)
-```
-
-#### 第 9 段 · 原文件第 47～48 行
-
-```python
-for a, b in [("怎么申请退款", "如何申请退款"), ("怎么申请退款", "钱能退回来吗")]:
-    print(f"字面哈希 {a} vs {b}: {float(fake_embed(a) @ fake_embed(b)):.3f}")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-猫-狗: cos=0.984 dot=0.840 L2=0.173
-退款-退钱: cos=0.990 dot=1.085 L2=0.150
-猫-退款: cos=-0.151 dot=-0.150 L2=1.517
-放大后 cos=0.984 dot=8.400
-归一化后 dot=0.990 L2²=0.021 2-2cos=0.021
-查『退钱』top3: [('退钱', 1.0), ('退款', 0.99), ('到账时间', 0.564)]
-字面哈希 怎么申请退款 vs 如何申请退款: 0.676
-字面哈希 怎么申请退款 vs 钱能退回来吗: 0.169
+总请求 10
+== Top3 IP ==
+4 10.0.0.1
+3 10.0.0.2
+2 10.0.0.3
+== 5xx 接口 ==
+2 /api/upload
+== 慢请求 ==
+3020ms POST /api/upload
+2980ms POST /api/upload
+P90 = 2980ms
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-big = V["狗"] * 10
-print(f"{cosine(V['猫'], big):.3f}")   # 放大前猫-狗 cos=0.984
-```
+free -h 显示 free 只有 200M，available 有 6G。内存紧张吗？
 
-- A. 0.098
-- B. 0.984
-- C. 9.840
+- A. 很紧张，马上要 OOM
+- B. 不紧张，Linux 把空闲内存拿去做 page cache，available 才是真正能用的
+- C. 说明内存泄漏了
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。余弦只看方向，把向量放大 10 倍方向不变，余弦不变；变的是点积（0.84 → 8.4）。
+**正确答案：B**。page cache 在需要时会被回收，所以看 available。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-两个已经归一化的向量，余弦相似度是 0.990，它们欧氏距离的平方是多少？
+```python
+awk '{print $1}' access.log | uniq -c
+// 少了 sort，结果会怎样？
+```
 
-- A. 0.010
-- B. 0.020
-- C. 0.990
+- A. 结果完全正确
+- B. 同一个 IP 不相邻时会被统计成多行
+- C. 报错
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。归一化后 L2² = 2 - 2cos = 2 - 1.98 = 0.02，今天代码输出 0.021（cos 实际是 0.9897）。
+**正确答案：B**。uniq 只合并相邻的重复行，必须先 sort 让相同的行挨在一起。
 
 </details>
 
 ### 3. 先作答
 
-知识库用模型 A 向量化入库，后来查询改用效果更好的模型 B，会怎样？
+rm 掉了一个 20G 的日志，df -h 显示磁盘还是 100%，为什么？
 
-- A. 效果变好
-- B. 检索结果基本是乱的，必须用模型 B 重新向量化全部文档
-- C. 只有新文档受影响
+- A. 要重启机器才能生效
+- B. 文件还被进程打开着，空间没释放，用 lsof | grep deleted 找到进程
+- C. rm 需要加 sudo
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。不同模型的向量空间不同，坐标没法比较；换模型要全量重算，表里要记录 embedding_model。
+**正确答案：B**。文件被打开时 rm 只删了目录项，进程关闭文件后空间才释放。线上清日志用 &gt; file 截断。
 
 </details>
 
 ### 4. 先作答
 
-pgvector 里 ORDER BY embedding &lt;=&gt; $1 的 &lt;=&gt; 返回的是？
+top 里 CPU 的 wa 很高、us 很低，最可能是什么问题？
 
-- A. 余弦相似度，越大越像
-- B. 余弦距离（1 - 余弦），越小越像
-- C. 点积
+- A. 业务代码死循环
+- B. 磁盘 IO 慢，CPU 在等 IO
+- C. 网络带宽打满
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。&lt;=&gt; 是余弦距离，所以 ORDER BY 升序取前 k 个就是最相似的。
+**正确答案：B**。wa 是 CPU 等待 IO 的时间占比，常见于磁盘写满、慢 SQL 扫盘、日志刷盘过多。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 余弦相似度、点积、欧氏距离有什么区别和联系？</summary>
+<details><summary>1. Java 进程 CPU 飙高怎么定位到代码？</summary>
 
-余弦只看方向；点积和 L2 受长度影响。归一化后点积 = 余弦、L2² = 2 - 2cos，三者排序一致，用点积最快。
-
-</details>
-
-<details><summary>2. Embedding 的工程注意点？</summary>
-
-入库和查询用同一模型版本，换模型全量重算；注意最大输入长度要先切片；有的模型查询要加指令前缀；阈值在自己数据上评测。
+top 找进程 → top -Hp 找最忙线程 → printf %x 转 16 进制 → jstack 里按 nid 找线程栈；或者 Arthas thread -n 3。
 
 </details>
 
-<details><summary>3. 为什么有了 Embedding 还需要关键词检索？</summary>
+<details><summary>2. load average 是什么？多少算高？</summary>
 
-Embedding 擅长语义相近，但对错误码、型号、专有名词这类要字面精确匹配的内容不敏感。
+1 / 5 / 15 分钟内在运行和等待运行（含不可中断 IO）的平均任务数，持续超过 CPU 核数就是过载。
+
+</details>
+
+<details><summary>3. 大量 CLOSE_WAIT 说明什么？</summary>
+
+对方已经关闭连接，但自己的程序没有调用 close，通常是连接或 response 没关导致的泄漏。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 给 `WORDS` 再加 3 个词（比如"仓鼠""转账""明天"），按你理解的含义手写 4 维向量；② 对每个词打印和它最像的 2 个词（不包括自己），看结果是否符合直觉；③ 把 `fake_embed` 的维度从 32 改成 8 和 256，分别打印"字面哈希"两组的相似度，用一句话解释维度变化带来的影响（提示：哈希碰撞）。交付：代码 + 输出 + 解释。
+把今天代码里的 10 行日志存成 `access.log`，**只用 shell 命令**（awk / sort / uniq / grep / head）分别算出：① Top3 IP ② 5xx 接口 ③ 耗时超过 1000ms 的请求，结果要和 Java 版一致。命令和输出整理进 `java-365/day148/commands.md`。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Embedding 和三种相似度，下面是我的代码和输出（粘贴）。请你扮演面试官：先让我解释为什么归一化之后点积等于余弦，再问我"知识库换 Embedding 模型要做哪些事"。根据我的回答追问一层，一次只问一个问题，指出我说法里不准确的地方，不要直接给标准答案。
+请扮演资深运维面试官，给我一个"线上接口突然变慢"的场景。我每说一条排查命令，你就编一份合理的输出给我看，引导我一步步缩小范围。不要直接告诉我根因，我定位到根因后再点评我的排查顺序哪里可以更快。
 ```
 
 ## 完成标准（今天算学会的证据）

@@ -1,105 +1,79 @@
-# Day 288 · Python 基础与数据模型闭卷
+# Day 288 · 搜索系统与 Elasticsearch
 
-> 第 42 周 · Python 八股二轮 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-27（周一） ｜ 类型：课程日
+> 第 42 周 · 系统设计（下） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-10-04（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：闭卷答清 Python 基础与数据模型的 10 道高频题（对象模型、is 与 ==、可变默认参数、深浅拷贝、作用域、闭包、装饰器、迭代器与生成器、魔术方法、类与 MRO），每题 30 秒，并能接住 1～2 层追问
+**今天学完你要能做到**：能设计知识库的全文搜索系统，讲清倒排索引、ES 的分片与近实时写入、数据同步和深分页
 
-**为什么值得学**：Python 后端面的第一轮几乎都从这里开始；你是前端转 Python，面试官会专门挑"和 JS 不一样"的地方问，答错一道就会被怀疑基础不扎实
+**为什么值得学**："为什么不用 MySQL LIKE""ES 为什么快""写进去为什么搜不到"是搜索题的三连问；RAG 的关键词检索也是同一套原理
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 可变默认参数为什么危险，怎么写？
-2. 只定义 __eq__ 会怎样？
-3. super() 调用的是谁？
+1. ES 为什么搜索快？
+2. MySQL 和 ES 怎么同步？
+3. ES 深分页怎么办？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-**今天怎么用**：这是二轮复习，**先闭卷**。每道题先遮住答案自己说 30 秒（录音），再对照；说不出来或漏了关键词的，写进错题本，标上第几周的内容（第 1～2 周）。最后运行今天的代码，先在纸上写下 3 道题的答案再看输出。
+| 名词 | 一句话人话解释 |
+| --- | --- |
+| binlog / Canal | binlog 是 MySQL 记录每次数据变更的日志；Canal 伪装成从库来订阅它 |
+| translog | ES 的写前日志：数据还没刷到磁盘时宕机，可以靠它恢复 |
+| BM25 | 搜索相关度打分公式，TF-IDF 的改进版，词频再高加分也会封顶 |
+| IK 分词器 | 中文分词：ik_max_word 细切建索引，ik_smart 粗切做查询 |
+| DSL | ES 的 JSON 查询语法，用嵌套对象描述查询条件 |
+| 协调节点 | 接收查询的那台 ES 节点：把请求分给各分片，再汇总排序 |
+| 别名 alias | 指向真实索引的"软链接"，换索引只改指向，业务无感 |
+| B+ 树 | MySQL 的索引结构，按值有序存放，只能从左边前缀开始快速定位 |
 
-**今天代码演示了什么**：最容易答错的 3 个点。可变默认参数第二次调用返回 `['a', 'b']`；闭包晚绑定三个 lambda 都返回 2，用 `i=i` 修正后是 `[0, 1, 2]`；只写 `__eq__` 的类被设成 `__hash__ = None`，放进 set 报 `unhashable type`，普通 `@dataclass` 也一样，`frozen=True` 才能哈希。
+**结论**：搜索快靠**倒排索引**（词 → 文档列表），多词查询就是几个列表**求交集**再按相关度排序。ES 把索引拆成**分片**分布到多台机器，写入**约 1 秒后可搜**（近实时）。MySQL 仍是数据的唯一来源，ES 只是用来搜索的副本。
 
-#### 高频题
+**① 需求澄清**：功能：按关键词搜文档标题和正文、高亮、按租户 / 标签 / 时间过滤、按相关度或时间排序、分页、输入联想。非功能：P99 在 300 毫秒内；新文档几秒内能搜到；不同租户的数据互相搜不到。
 
-**Q1. Python 的变量和赋值是怎么回事？可变和不可变有什么区别？**
+**② 容量估算**：1000 万篇文档，平均正文 5 KB → 原始 50 GB，建索引后约 1.5～2 倍，按 100 GB 算，加 1 个副本共 200 GB。单分片建议 10～50 GB，主分片设 5 个。搜索峰值 2000 QPS，写入约 100 篇 / 秒，3 个数据节点起步。
 
-**30 秒答：**变量是贴在对象上的名字，赋值是让名字指向一个对象，不复制对象。int、str、tuple、frozenset 不可变，"修改"其实是新建对象再让名字指过去；list、dict、set 可变，原地修改所有指向它的名字都看得到。函数传参也是传对象引用，和 JS 传对象一样。
+**③ 核心架构**：业务写 MySQL → **Canal 订阅 binlog** → MQ → 索引服务把数据转成 ES 文档写入；搜索服务接收查询、拼 DSL、强制加租户过滤后查 ES。为什么不在业务代码里双写：双写时一边成功一边失败就不一致，binlog 方式解耦且可以重放。
 
-- 追问：tuple 里放 list，tuple 还算不可变吗？→ tuple 本身的元素引用不能换，但里面的 list 能改，所以这样的 tuple 不能哈希。
-- 追问：`a += [1]` 和 `a = a + [1]` 有区别吗？→ 前者调 __iadd__ 原地修改，后者新建列表；别的名字指向同一个列表时结果不同。
+**ES 内部一句话**：一个索引分成多个主分片，每个分片有副本；分片内部由多个不可变的 **segment** 组成。写入先进内存缓冲和 translog，每秒 **refresh** 生成新 segment 才能被搜到，所以叫近实时；后台不断 merge 小 segment。
 
-**Q2. is 和 == 有什么区别？**
+**④ 数据模型**（mapping）：
 
-**30 秒答：**== 比较值，调用 __eq__；is 比较是不是同一个对象（身份）。只有和单例比较时用 is，比如 `x is None`。小整数（-5 到 256）和部分字符串会被缓存，所以有时 is 碰巧为 True，这是实现细节，不能依赖。
+```
+{ "mappings": { "properties": {
+  "title":      { "type": "text", "analyzer": "ik_max_word", "search_analyzer": "ik_smart",
+                  "fields": { "raw": { "type": "keyword" } } },
+  "content":    { "type": "text", "analyzer": "ik_max_word" },
+  "tenant_id":  { "type": "keyword" },
+  "tags":       { "type": "keyword" },
+  "updated_at": { "type": "date" } } } }
+```
 
-- 追问：为什么判断 None 要用 is？→ None 是单例，is 不能被重载，更快也更安全；== 可能被自定义 __eq__ 影响。
-- 追问：对照 JS？→ 像 === 比对象引用，但 Python 的 == 可以被类重新定义。
+text 会分词，用来全文搜；keyword 不分词，用来精确过滤、排序、聚合。中文要装 IK 分词器，否则会一个字一个字地切。
 
-**Q3. 为什么不能用可变对象做默认参数？**
+**⑤ 关键流程**：
 
-**30 秒答：**默认值在 def 执行时只求值一次，存在函数的 __defaults__ 上，之后每次调用共用同一个对象，往里面 append 会累积（今天代码 Q1）。写法是默认 None，函数里再新建：`tags: list[str] | None = None`。
+- **查询**：`bool` 里 `must` 放关键词匹配（参与打分），`filter` 放 tenant_id、标签、时间（不打分、可缓存，更快）。
+- **执行**：分两阶段。query 阶段每个分片各自算出自己的前 N 条 id 和分数，协调节点汇总排序；fetch 阶段再按 id 取文档内容。
+- **打分**：默认 BM25，思路和示例代码的 TF-IDF 一样：词在这篇文档里出现越多、在全部文档里越少见，分数越高。示例中 doc2 含两次"线程池"，排在 doc1 前面。
+- **深分页**：from + size 每个分片都要取 from + size 条再汇总，翻到第 1000 页非常慢，默认限制 1 万条。用 `search_after`（拿上一页最后一条的排序值继续），和 Feed 的游标是同一个思路。
 
-- 追问：Pydantic / dataclass 里怎么写列表默认值？→ dataclass 用 `field(default_factory=list)`，直接写 [] 会报错；Pydantic 写 [] 会帮你拷贝，但统一用 default_factory 更清楚。
-- 追问：有没有利用这个特性的场景？→ 可以当简单的缓存，但可读性差，用 functools.lru_cache 更好。
+**⑥ 扩展与瓶颈**：
 
-**Q4. 浅拷贝和深拷贝的区别？**
+- **改 mapping / 换分词器**：已有字段不能直接改类型，要建新索引全量重建，再用**别名**原子切换，业务无感。
+- **主分片数**建好后不能直接改，按 1～2 年的数据量预估；数据按时间增长的（日志）用按天或按月滚动的索引。
+- **一致性**：同步链路有延迟，用户刚上传的文档在列表页从 MySQL 读，搜索页提示"索引中"。
 
-**30 秒答：**浅拷贝只复制最外层容器，里面的元素还是同一批对象：`list(a)`、`a[:]`、`copy.copy`、`dict.copy()`。深拷贝递归复制所有层：`copy.deepcopy`，会处理循环引用。`[[0] * 3] * 3` 连浅拷贝都不是，三行是同一个列表。
+**和前端的对比**：倒排索引就像你在前端为了快速搜索，提前建一个 `Map`，而不是每次 `list.filter(x => x.title.includes(q))`。
 
-- 追问：Agent 状态里为什么常用深拷贝？→ 存检查点时要冻结当时的状态，浅拷贝后续修改会污染已存的快照；更好的做法是序列化成 JSON 存。
-- 追问：对照 JS？→ 展开运算符是浅拷贝，structuredClone 是深拷贝。
+**⑦ 面试追问**：为什么不用 MySQL？（`LIKE '%词%'` 用不了 B+ 树索引，要全表扫；也没有分词和相关度排序。MySQL 全文索引中文支持和扩展性都弱。）写入后马上搜搜不到？（refresh 间隔 1 秒；确实需要时可以写入时带 `refresh=wait_for`，但不能每次都强制 refresh，会产生大量小 segment。）
 
-**Q5. 说一下 LEGB 作用域，global 和 nonlocal 干什么用？**
-
-**30 秒答：**查找变量的顺序是 Local → Enclosing（外层函数）→ Global（模块）→ Builtins。函数里对一个名字赋值，它就被当作局部变量；想改模块变量用 global，想改外层函数的变量用 nonlocal。
-
-- 追问：下面为什么报 UnboundLocalError：`x = 1; def f(): print(x); x = 2`？→ 编译时看到 f 里给 x 赋值，x 整个函数都是局部的，print 时还没赋值。
-- 追问：for 循环里的变量出了循环还能用吗？→ 能，Python 没有块级作用域，这点和 JS 的 let 不同。
-
-**Q6. 什么是闭包？闭包晚绑定是什么坑？**
-
-**30 秒答：**内层函数引用了外层函数的变量，外层返回后这些变量仍然被内层函数持有，就是闭包。闭包记住的是变量本身，不是当时的值，调用时才去查，所以循环里创建的 lambda 都看到循环结束时的值（今天代码 Q2）。修法：默认参数 `lambda i=i: i` 或 `functools.partial`。
-
-- 追问：JS 里 for 循环用 var 有一样的问题，let 为什么没有？→ let 每次迭代创建新的绑定；Python 没有块级作用域，只能靠默认参数或工厂函数。
-- 追问：闭包变量存在哪？→ 函数的 __closure__ 里的 cell 对象。
-
-**Q7. 装饰器的原理？为什么要用 functools.wraps？带参数的装饰器怎么写？**
-
-**30 秒答：**装饰器就是接收函数、返回新函数的高阶函数，`@deco` 等价于 `f = deco(f)`，在定义时执行。包一层后函数名、docstring、签名都变成内层函数的，wraps 把这些元信息拷回来，FastAPI 依赖注入、日志、调试都依赖它。带参数的装饰器多一层：`deco(arg)` 先返回真正的装饰器。
-
-- 追问：装饰 async 函数要注意什么？→ 内层也要写成 async def 并 await 原函数，否则返回的是没执行的协程。
-- 追问：多个装饰器的顺序？→ 离函数最近的先包，调用时最外层先执行。
-
-**Q8. 迭代器和生成器的区别？yield 做了什么？**
-
-**30 秒答：**迭代器是实现了 __iter__ 和 __next__ 的对象，取完抛 StopIteration；生成器是用 yield 写迭代器的简便方式，调用生成器函数不执行函数体，返回生成器对象，每次 next 执行到下一个 yield 暂停并保存现场。好处是惰性，一次只占一个元素的内存。
-
-- 追问：生成器能遍历两次吗？→ 不能，消费完就空了（第 292 天代码 Q2），要么重新调用函数，要么转成 list。
-- 追问：yield from 是什么？→ 把子生成器的值逐个转发出去，也是 async/await 的前身。对照 JS 的 function* 和 yield*。
-
-**Q9. __eq__ 和 __hash__ 有什么关系？__repr__ 和 __str__ 呢？**
-
-**30 秒答：**相等的对象哈希必须相同，否则 dict 和 set 会出错。只定义 __eq__ 时 Python 自动把 __hash__ 设成 None，对象变成不可哈希（今天代码 Q3）；要放进 set 就手写 __hash__ 返回关键字段元组的哈希，或用 frozen dataclass。__repr__ 给开发者看，尽量能还原对象；__str__ 给用户看，print 时优先用它，没有就回退到 __repr__。
-
-- 追问：可变对象能做 dict 的键吗？→ 不应该，哈希依赖的字段变了，就再也找不到了。
-- 追问：什么是鸭子类型？→ 不看类型看能力，实现了 __len__ 和 __getitem__ 就能被 len() 和下标访问，对照 TS 的结构类型。
-
-**Q10. 多继承时方法怎么查找？super() 调用的是谁？dataclass、Pydantic、TypedDict 怎么选？**
-
-**30 秒答：**按 MRO（C3 线性化）的顺序查找，`Cls.__mro__` 能看到；super() 不是"父类"，而是 MRO 里的下一个类，所以多继承时每个类都调 super() 才能保证每个类只执行一次。选型：内部数据结构用 dataclass（轻、快）；外部输入要校验和序列化用 Pydantic；只是给 dict 标类型（比如 JSON 配置、LangGraph 的 State）用 TypedDict。
-
-- 追问：__slots__ 有什么用？→ 固定属性列表，不建 __dict__，省内存、访问快，不能随便加属性。
-- 追问：Mixin 是什么？→ 只提供一组方法、不单独使用的小类，靠 MRO 组合进来。
-
-**前端类比**：可变默认参数像在模块顶层写了一个共享的数组；闭包晚绑定就是 `var` 循环里的 setTimeout；__eq__ 和 __hash__ 的关系像 Map 的键比较，JS 里对象做键只按引用。
-
-**面试这样答：**（以"说说 Python 和 JS 你踩过的坑"为例）我从前端转过来时踩过三个：第一是可变默认参数，默认值在定义时只算一次，所有调用共用一个列表，所以统一写成 None 再在函数里新建；第二是闭包晚绑定，闭包记住的是变量不是值，循环里创建回调要用默认参数固定住；第三是数据模型，只写 __eq__ 不写 __hash__ 对象就不能放进 set，需要哈希时用 frozen dataclass。另外 Python 没有块级作用域，函数里给变量赋值它就变成局部的，改外层要用 nonlocal 或 global。
+**面试这样答：**"搜索我用 ES，MySQL 是数据源。业务写 MySQL，通过 Canal 订阅 binlog 发 MQ，索引服务异步写 ES，避免双写不一致。ES 的核心是倒排索引，多词查询是对词的文档列表求交集，再用 BM25 打分。mapping 里正文用 IK 分词的 text 字段，租户、标签用 keyword，查询时放 filter 里不打分还能缓存。千万级文档约 100 GB，设 5 个主分片 1 个副本。深分页用 search_after，改 mapping 时建新索引用别名切换。ES 是近实时的，写入约 1 秒后才能搜到。"
 
 ## 代码：一行一行敲
 
@@ -108,8 +82,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day288_closed_book.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `InvertedIndex.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -120,238 +94,195 @@ node study-days/day.js 288 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day288_closed_book.py
+java InvertedIndex.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 7 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 5 | `def check()` |
-| 11 | `# 1.` |
-| 12 | `def add_tag()` |
-| 22 | `# 2.` |
-| 29 | `# 3.` |
-| 30 | `class Point` |
-| 31 | `def __init__()` |
-| 34 | `def __eq__()` |
-| 48 | `class FrozenPoint` |
-| 55 | `class PlainPoint` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 11 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 闭卷自测：Python 基础与数据模型里最容易答错的 3 个点，先自己写下答案再运行对照
-from dataclasses import dataclass
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 5～8 行
+#### 第 2 段 · 原文件第 3～6 行
 
-```python
-def check(no: int, question: str, actual: object, why: str) -> None:
-    print(f"Q{no} {question}")
-    print(f"   实际: {actual}")
-    print(f"   原因: {why}")
+```java
+// 搜索核心：倒排索引（词 → 文档列表）+ 多词求交集 + TF-IDF 打分排序
+public class InvertedIndex {
+    static final Map<String, TreeMap<Integer, Integer>> index = new TreeMap<>(); // 词 → {文档ID → 词频}
+    static final Map<Integer, String> docs = new LinkedHashMap<>();
 ```
 
-#### 第 3 段 · 原文件第 11～14 行
+#### 第 3 段 · 原文件第 8～9 行
 
-```python
-# 1. 可变默认参数：默认值在 def 执行时只求值一次，所有调用共用同一个 list
-def add_tag(tag: str, tags: list[str] = []) -> list[str]:
-    tags.append(tag)
-    return tags
+```java
+    // 分词：这里文档已用空格切好；中文生产上用 IK 分词器，"线程池" 会切成 线程池 / 线程 / 池
+    static List<String> tokenize(String text) { return Arrays.asList(text.toLowerCase().split("\\s+")); }
 ```
 
-#### 第 4 段 · 原文件第 17～19 行
+#### 第 4 段 · 原文件第 11～14 行
 
-```python
-add_tag("a")
-check(1, 'add_tag("a"); add_tag("b") 第二次返回什么？', add_tag("b"),
-      "默认值存在 add_tag.__defaults__ 里，被两次调用共享；改成 tags: list[str] | None = None")
+```java
+    static void add(int id, String text) {
+        docs.put(id, text);
+        for (String w : tokenize(text)) index.computeIfAbsent(w, k -> new TreeMap<>()).merge(id, 1, Integer::sum);
+    }
 ```
 
-#### 第 5 段 · 原文件第 22～26 行
+#### 第 5 段 · 原文件第 16～22 行
 
-```python
-# 2. 闭包晚绑定：lambda 记住的是变量 i，不是当时的值，调用时循环早已结束
-funcs = [lambda: i for i in range(3)]
-fixed = [lambda i=i: i for i in range(3)]          # 用默认参数在定义时把值"拍下来"
-check(2, "[lambda: i for i in range(3)] 依次调用得到？", [f() for f in funcs],
-      f"查找发生在调用时，i 已经是 2；用 lambda i=i: i 修正后得到 {[f() for f in fixed]}")
+```java
+    // TF-IDF：词在这篇文档里出现越多（tf）、在所有文档里越少见（idf），得分越高
+    static double score(String w, int doc) {
+        Map<Integer, Integer> postings = index.getOrDefault(w, new TreeMap<>());
+        int tf = postings.getOrDefault(doc, 0);
+        double idf = Math.log((double) docs.size() / postings.size()) + 1;
+        return tf * idf;
+    }
 ```
 
-#### 第 6 段 · 原文件第 29～32 行
+#### 第 6 段 · 原文件第 24～36 行
 
-```python
-# 3. 只写 __eq__ 不写 __hash__：Python 会把 __hash__ 设成 None，对象不能放进 set / 当 dict 的键
-class Point:
-    def __init__(self, x: int, y: int) -> None:
-        self.x, self.y = x, y
+```java
+    static List<String> search(String query) {
+        List<String> words = tokenize(query);
+        Set<Integer> hit = null;
+        for (String w : words) {                    // AND 查询：每个词的文档列表求交集
+            Set<Integer> ids = index.getOrDefault(w, new TreeMap<>()).keySet();
+            if (hit == null) hit = new TreeSet<>(ids); else hit.retainAll(ids);
+        }
+        List<Integer> ids = new ArrayList<>(hit == null ? Set.of() : hit);
+        Map<Integer, Double> s = new HashMap<>();
+        for (int id : ids) s.put(id, words.stream().mapToDouble(w -> score(w, id)).sum());
+        ids.sort((a, b) -> Double.compare(s.get(b), s.get(a)));
+        return ids.stream().map(id -> String.format("doc%d(%.2f) %s", id, s.get(id), docs.get(id))).toList();
+    }
 ```
 
-#### 第 7 段 · 原文件第 34～35 行
+#### 第 7 段 · 原文件第 38～52 行
 
-```python
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, Point) and (self.x, self.y) == (other.x, other.y)
-```
-
-#### 第 8 段 · 原文件第 38～44 行
-
-```python
-try:
-    {Point(1, 2)}
-    result = "可以放进 set"
-except TypeError as e:
-    result = f"TypeError: {e}"
-check(3, "只定义了 __eq__ 的 Point 能放进 set 吗？", result,
-      "相等的对象必须哈希相同，Python 无法自动保证，干脆禁用；需要时手写 __hash__ 或用 frozen dataclass")
-```
-
-#### 第 9 段 · 原文件第 47～50 行
-
-```python
-@dataclass(frozen=True)
-class FrozenPoint:
-    x: int
-    y: int
-```
-
-#### 第 10 段 · 原文件第 53～56 行
-
-```python
-print("   对照: frozen dataclass ->", sorted({FrozenPoint(1, 2), FrozenPoint(1, 2), FrozenPoint(0, 1)}, key=lambda p: (p.x, p.y)))
-@dataclass
-class PlainPoint:          # 默认 eq=True、frozen=False：同样会把 __hash__ 设成 None
-    x: int
-```
-
-#### 第 11 段 · 原文件第 59 行
-
-```python
-print("   对照: 普通 @dataclass 的 __hash__ ->", PlainPoint.__hash__)
+```java
+    public static void main(String[] args) {
+        add(1, "Java 线程池 参数 详解");
+        add(2, "Java 线程池 拒绝策略 线程池 监控");
+        add(3, "React Hooks 原理");
+        add(4, "Java 虚拟线程 入门");
+        System.out.println("倒排表 java → " + index.get("java"));
+        System.out.println("倒排表 线程池 → " + index.get("线程池"));
+        System.out.println("搜 \"Java 线程池\"：");
+        search("Java 线程池").forEach(r -> System.out.println("  " + r));
+        System.out.println("搜 \"React\"：" + search("React"));
+        System.out.println("搜 \"Vue\"：" + search("Vue"));
+        // 对比 MySQL：LIKE '%线程池%' 要扫全表，倒排索引直接查到 2 篇
+        System.out.println("词典大小：" + index.size() + " 个词");
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-Q1 add_tag("a"); add_tag("b") 第二次返回什么？
-   实际: ['a', 'b']
-   原因: 默认值存在 add_tag.__defaults__ 里，被两次调用共享；改成 tags: list[str] | None = None
-Q2 [lambda: i for i in range(3)] 依次调用得到？
-   实际: [2, 2, 2]
-   原因: 查找发生在调用时，i 已经是 2；用 lambda i=i: i 修正后得到 [0, 1, 2]
-Q3 只定义了 __eq__ 的 Point 能放进 set 吗？
-   实际: TypeError: unhashable type: 'Point'
-   原因: 相等的对象必须哈希相同，Python 无法自动保证，干脆禁用；需要时手写 __hash__ 或用 frozen dataclass
-   对照: frozen dataclass -> [FrozenPoint(x=0, y=1), FrozenPoint(x=1, y=2)]
-   对照: 普通 @dataclass 的 __hash__ -> None
+倒排表 java → {1=1, 2=1, 4=1}
+倒排表 线程池 → {1=1, 2=2}
+搜 "Java 线程池"：
+  doc2(4.67) Java 线程池 拒绝策略 线程池 监控
+  doc1(2.98) Java 线程池 参数 详解
+搜 "React"：[doc3(2.39) React Hooks 原理]
+搜 "Vue"：[]
+词典大小：11 个词
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-# 运行今天的代码，add_tag("a") 之后 add_tag("b") 返回？
+为什么 MySQL 的 LIKE '%线程池%' 在大表上很慢？
 
-- A. ['b']
-- B. ['a', 'b']
-- C. TypeError
+- A. 前缀是通配符，用不了 B+ 树索引，只能全表扫描
+- B. 字符串太长
+- C. LIKE 会锁表
+- D. MySQL 不支持中文
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。默认列表在 def 时只创建一次，被两次调用共享。
+**正确答案：A**。B+ 树按前缀有序，%开头无法定位。倒排索引直接按词找到文档。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-funcs = [lambda: i for i in range(3)]
-print([f() for f in funcs])
-```
+在 ES 查询里，tenant_id 条件应该放在哪？
 
-- A. [0, 1, 2]
-- B. [2, 2, 2]
-- C. NameError
+- A. must，参与打分
+- B. filter，不打分且可缓存
+- C. should，可选匹配
+- D. 不需要放，前端过滤
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。闭包调用时才查 i，循环结束 i 是 2。
+**正确答案：B**。精确过滤条件放 filter：更快，而且租户隔离必须在服务端强制加上。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-from dataclasses import dataclass
-@dataclass
-class P:
-    x: int
-print(P.__hash__)
-```
+新文档写入 ES 后立刻搜索搜不到，1 秒后能搜到，原因是？
 
-- A. &lt;function P.__hash__&gt;
-- B. None
-- C. &lt;slot wrapper __hash__ of object&gt;
+- A. 分词器坏了
+- B. ES 写入失败了
+- C. 近实时：数据要等 refresh 生成新 segment 后才可搜索
+- D. 副本没同步
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。dataclass 默认 eq=True、frozen=False，会把 __hash__ 设成 None（今天代码最后一行）。
+**正确答案：C**。默认 refresh 间隔 1 秒，这就是"近实时"。
 
 </details>
 
-### 4. 看代码，猜输出
+### 4. 先作答
 
-```python
-x = 1
-def f():
-    print(x)
-    x = 2
-f()
-```
+用户要翻到第 2000 页，ES 最合适的分页方式？
 
-- A. 打印 1
-- B. UnboundLocalError
-- C. 打印 2
+- A. 把结果全部取回前端分页
+- B. 调大 max_result_window 到 1 亿
+- C. from = 20000, size = 10
+- D. search_after，用上一页最后一条的排序值继续
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。f 里给 x 赋值，x 在整个函数里都是局部变量，print 时还没赋值。
+**正确答案：D**。from + size 越深每个分片要取的数据越多；search_after 是游标思路。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 可变默认参数为什么危险，怎么写？</summary>
+<details><summary>1. ES 为什么搜索快？</summary>
 
-默认值在 def 时只求值一次并被所有调用共享；默认写 None，函数里再新建，dataclass 用 field(default_factory=list)。
-
-</details>
-
-<details><summary>2. 只定义 __eq__ 会怎样？</summary>
-
-Python 把 __hash__ 设成 None，对象不能放进 set 或当 dict 键；需要哈希就手写 __hash__ 或用 frozen dataclass。
+倒排索引：词 → 文档列表，多词查询求交集再按 BM25 打分；数据分片分布在多台机器并行查询。
 
 </details>
 
-<details><summary>3. super() 调用的是谁？</summary>
+<details><summary>2. MySQL 和 ES 怎么同步？</summary>
 
-MRO（C3 线性化）里的下一个类，不一定是直接父类；多继承时每个类都调 super() 才能保证每个类只执行一次。
+业务只写 MySQL，Canal 订阅 binlog 发 MQ，索引服务异步写 ES；避免双写，可重放，有秒级延迟。
+
+</details>
+
+<details><summary>3. ES 深分页怎么办？</summary>
+
+from + size 有深度限制且越深越慢，用 search_after 游标翻页；导出全量用 scroll / PIT。
 
 </details>
 
 ## 动手任务
 
-20 分钟闭卷：① 不看资料，在纸上写出 10 道题每题的 3 个关键词，再对照答案打分（每题 0 / 1 / 2 分）；② 运行今天的代码前先写下 3 道题的预测，对照输出；③ 把低于 2 分的题写进 `mistakes.md`，格式：题目 / 我当时的答案 / 正确答案的关键词 / 来自第几周。交付：评分表截图和错题本更新。
+在 `InvertedIndex.java` 里加两个功能：① 支持 OR 查询（任意一个词命中即可），对比 "Java React" 的 AND 和 OR 结果 ② 给每篇文档加 `tenant` 字段，`search` 必须传租户并先过滤，验证 A 租户搜不到 B 租户的文档。运行并贴出输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位 Python 后端面试官，正在对我做 Python 基础与数据模型的闭卷快问快答。范围：对象与赋值、is 与 ==、可变默认参数、深浅拷贝、LEGB 与 nonlocal、闭包晚绑定、装饰器与 wraps、迭代器与生成器、__eq__ / __hash__ / __repr__、MRO 与 super、dataclass / Pydantic / TypedDict 选型。规则：一次问一题，要求我 30 秒内回答；答完后追问一层；我答错时只说"不对"和一个提示，让我再答一次，不要直接给答案。10 题后给我打分，并列出需要写进错题本的题。
+我在准备搜索系统的设计题。请你扮演面试官，题目是"给一个千万级文档的知识库设计全文搜索"。依次追问：为什么不用 MySQL、ES 和 MySQL 怎么同步、mapping 怎么设计、深分页、改分词器怎么不停机。每次一个问题，我答完你先点评再追问，不要给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

@@ -1,17 +1,12 @@
-== 稳定幂等键
-  完成 plan -> ok
-  崩溃：扣款成功，但检查点还没写进去
-  -- 重启，断点续跑 --
-  跳过 plan（检查点已有）
-  完成 charge -> pay-1
-  完成 notify -> ok
-  实际扣款次数 = 1，金额 = 99
-== 每次新生成 key
-  完成 plan -> ok
-  崩溃：扣款成功，但检查点还没写进去
-  -- 重启，断点续跑 --
-  跳过 plan（检查点已有）
-  完成 charge -> pay-2
-  完成 notify -> ok
-  实际扣款次数 = 2，金额 = 198
-重复写检查点被拒绝: UNIQUE constraint failed: checkpoints.run_id, checkpoints.step
+['search', 'read'] ['search', 'answer'] ['answer', 'search'] []
+6 5
+None 0
+KeyError: 'shell'
+{'plan': 1, 'search': 2, 'read': 1, 'answer': 1, 'done': 1}
+[4, 6, 4, 6, 6] {'plan': 'PLAN', 'read': 'READ'} ['answer', 'done', 'plan', 'read', 'search']
+['answer', 'read', 'search'] ['done', 'plan']
+int tuple
+已读取
+plan ['search', 'read', 'search', 'answer'] done
+[[9, 0, 0], [9, 0, 0], [9, 0, 0]]
+[[9, 0, 0], [0, 0, 0], [0, 0, 0]]

@@ -1,75 +1,51 @@
-# 条件边与循环：写 SQL -> 检查 -> 不通过就带着错误重写，最多 3 次（以 langgraph==1.3.2 为准）
-from typing import Literal, TypedDict
+# BM25 关键词检索：手写公式 + 用 rank-bm25 验证；中文先切词（这里用字符二元组）
+import math
+import re
+from rank_bm25 import BM25Okapi
 
-from langgraph.errors import GraphRecursionError
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command
-
-DRAFTS = ["SELEC * FROM runs", "SELECT * FROM run", "SELECT * FROM runs"]  # 假模型：第 3 次才写对
-
-
-class State(TypedDict):
-    attempt: int
-    sql: str
-    error: str
-    log: list[str]
+DOCS = [
+    "错误码 ERR-4031 表示 API Key 已过期，请在控制台重新生成",
+    "退款申请提交后，一般 1～3 个工作日到账，原路退回",
+    "API Key 是调用接口的凭证，不要写进前端代码",
+    "订单超过 7 天未支付会自动关闭，关闭后无法退款",
+    "如何重置密码：在登录页点击忘记密码，按提示操作",
+]
 
 
-def write(s: State) -> dict:
-    sql = DRAFTS[min(s["attempt"], len(DRAFTS) - 1)]
-    return {"sql": sql, "attempt": s["attempt"] + 1, "log": s["log"] + [f"write#{s['attempt'] + 1}"]}
+def tokenize(text: str) -> list[str]:
+    # 英文 / 数字 / 错误码按整词保留，中文按字符二元组切（真实项目用 jieba 或 PG 的 zhparser）
+    tokens = [w.lower() for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]*", text)]
+    for seg in re.findall(r"[\u4e00-\u9fff]+", text):
+        tokens += [seg[i:i + 2] for i in range(len(seg) - 1)] or [seg]
+    return tokens
 
 
-def check(s: State) -> dict:
-    err = "" if s["sql"] == "SELECT * FROM runs" else f"语法或表名错误: {s['sql']}"
-    return {"error": err, "log": s["log"] + ["check:" + ("ok" if not err else "fail")]}
+corpus = [tokenize(d) for d in DOCS]
+N, avgdl = len(corpus), sum(map(len, corpus)) / len(corpus)
 
 
-def make_route(max_attempts: int):
-    def route(s: State) -> Literal["retry", "give_up", "done"]:  # 路由函数：只读状态，返回一个标签
-        if not s["error"]:
-            return "done"
-        return "retry" if s["attempt"] < max_attempts else "give_up"
-    return route
+def bm25(query: list[str], doc: list[str], k1: float = 1.5, b: float = 0.75) -> float:
+    score = 0.0
+    for t in set(query):
+        n = sum(t in d for d in corpus)        # 包含这个词的文档数
+        if n == 0:
+            continue
+        idf = math.log((N - n + 0.5) / (n + 0.5) + 1)  # 越稀有的词越值钱（这是 Lucene 的 +1 版本，不会为负）
+        tf = doc.count(t)                      # 词频：出现越多越相关，但有上限（k1 控制饱和）
+        score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len(doc) / avgdl))  # b 控制长文档惩罚
+    return score
 
 
-def give_up(s: State) -> dict:
-    return {"log": s["log"] + ["give_up"]}
+print("分词示例:", tokenize("ERR-4031 怎么处理"))
+for q in ["ERR-4031 怎么处理", "退款多久到账", "API Key 能放前端吗"]:
+    qt = tokenize(q)
+    scores = [bm25(qt, d) for d in corpus]
+    best = max(range(N), key=lambda i: scores[i])
+    print(f"{q} -> 文档{best}  分数 {[round(s, 2) for s in scores]}")
 
-
-def build(max_attempts: int = 3, buggy: bool = False):
-    g = StateGraph(State)
-    g.add_node("write", write)
-    g.add_node("check", check)
-    g.add_node("give_up", give_up)
-    g.add_edge(START, "write")
-    g.add_edge("write", "check")
-    # path_map：标签 -> 节点；retry 指回 write 就形成了循环
-    g.add_conditional_edges("check", (lambda s: "retry") if buggy else make_route(max_attempts),
-                            {"retry": "write", "give_up": "give_up", "done": END})
-    g.add_edge("give_up", END)
-    return g.compile()
-
-
-init = {"attempt": 0, "sql": "", "error": "", "log": []}
-print("最多 3 次:", build(3).invoke(init)["log"])
-print("最多 2 次:", build(2).invoke(init)["log"])
-
-# 兜底：路由写错（永远 retry）时，recursion_limit 限制总步数（超级步），防止死循环烧 token
-try:
-    build(buggy=True).invoke(init, {"recursion_limit": 6})
-except GraphRecursionError:
-    print("recursion_limit=6 -> GraphRecursionError")
-
-
-# 另一种写法：节点直接 return Command(goto=...)，更新状态和跳转一起做
-def triage(s: State) -> Command[Literal["write", "__end__"]]:
-    return Command(update={"log": ["triage"]}, goto="write" if s["attempt"] == 0 else END)
-
-
-g = StateGraph(State)
-g.add_node("triage", triage)
-g.add_node("write", write)
-g.add_edge(START, "triage")
-g.add_edge("write", END)
-print("Command 跳转:", g.compile().invoke(init)["log"])
+# rank-bm25 的 BM25Okapi：idf 用 log((N-n+0.5)/(n+0.5))，出现在一半以上文档的词 idf 为负，会被抬到 epsilon * 平均 idf
+lib = BM25Okapi(corpus, k1=1.5, b=0.75)
+qt = tokenize("API Key 能放前端吗")
+print("rank-bm25 分数:", [round(float(s), 2) for s in lib.get_scores(qt)])
+print("rank-bm25 top1:", lib.get_top_n(qt, DOCS, n=1)[0])
+print("同义词查不到:", [round(bm25(tokenize("怎么把钱要回来"), d), 2) for d in corpus])

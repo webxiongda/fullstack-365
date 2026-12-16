@@ -1,53 +1,62 @@
-# 每个 Agent 任务一个分支 + 一个 worktree：互不干扰，主干永远干净，改动随时能 diff、能丢弃
-import os
-import subprocess
+# 时间旅行：翻 checkpoint 历史 → 回到某一步 → 改状态分叉重跑（原历史保留）
+import sqlite3
 import tempfile
 from pathlib import Path
+from typing import TypedDict
 
-ENV = {**os.environ, "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-       "GIT_AUTHOR_NAME": "yoke-agent", "GIT_AUTHOR_EMAIL": "agent@yoke.dev",
-       "GIT_COMMITTER_NAME": "yoke-agent", "GIT_COMMITTER_EMAIL": "agent@yoke.dev"}
-
-
-def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    # 不读用户全局配置（签名、hooks 都可能让 Agent 卡住），输出统一英文方便解析
-    return subprocess.run(["git", *args], cwd=cwd, env=ENV, capture_output=True, text=True, check=check)
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
 
 
-with tempfile.TemporaryDirectory() as d:
-    base = Path(d)
-    repo = base / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
-    (repo / "app.py").write_text("TIMEOUT = 30\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-q", "-m", "init")
+class State(TypedDict):
+    question: str
+    query: str
+    answer: str
 
-    for task in ["task-1", "task-2"]:          # 1. 每个任务：新分支 + 独立目录
-        git(repo, "worktree", "add", "-q", "-b", f"agent/{task}", str(base / f"wt-{task}"), "main")
-    wt1, wt2 = base / "wt-task-1", base / "wt-task-2"
 
-    (wt1 / "app.py").write_text("TIMEOUT = 60\n")          # 2. 两个 Agent 各改各的
-    (wt2 / "notes.md").write_text("draft\n")
-    print("main   status:", repr(git(repo, "status", "--short").stdout))
-    print("task-1 status:", repr(git(wt1, "status", "--short").stdout))
-    print("task-2 status:", repr(git(wt2, "status", "--short").stdout))
+RUNS = {"plan": 0, "search": 0}
 
-    print("task-1 diff:")                                  # 3. 所有改动都能列 diff 给人审查
-    print(git(wt1, "diff").stdout.split("\n", 2)[2].rstrip())
-    git(wt1, "commit", "-q", "-am", "agent: timeout 60")
 
-    r = git(repo, "worktree", "add", str(base / "wt-dup"), "agent/task-1", check=False)
-    print("同一分支再开 worktree:", "拒绝" if r.returncode else "成功", "| already used" if "already used" in r.stderr else "")
+def plan(s: State) -> dict:
+    RUNS["plan"] += 1
+    return {"query": "langgraph 0.2 checkpoint"}  # 假模型：生成了一个过时的查询词
 
-    r = git(repo, "worktree", "remove", str(wt2), check=False)   # 4. 丢弃失败的任务
-    print("删除有改动的 worktree:", "拒绝" if r.returncode else "成功")
-    git(repo, "worktree", "remove", "--force", str(wt2))
-    git(repo, "branch", "-D", "-q", "agent/task-2")
 
-    lines = git(repo, "worktree", "list", "--porcelain").stdout.splitlines()
-    print("worktree 数:", sum(l.startswith("worktree ") for l in lines))
-    print("分支:", git(repo, "branch", "--format=%(refname:short)").stdout.split())
-    print("main..task-1 提交:", git(repo, "log", "--format=%s", "main..agent/task-1").stdout.strip())
-    print(git(repo, "diff", "--stat", "main", "agent/task-1").stdout.rstrip())
-    print("main 上的 app.py:", (repo / "app.py").read_text().strip())
+def search(s: State) -> dict:
+    RUNS["search"] += 1
+    return {"answer": f"按「{s['query']}」检索到的结论"}
+
+
+g = StateGraph(State)
+g.add_node("plan", plan)
+g.add_node("search", search)
+g.add_edge(START, "plan")
+g.add_edge("plan", "search")
+g.add_edge("search", END)
+
+conn = sqlite3.connect(Path(tempfile.mkdtemp()) / "tt.sqlite", check_same_thread=False)
+app = g.compile(checkpointer=SqliteSaver(conn))
+cfg = {"configurable": {"thread_id": "debug-7"}}
+print("第一次:", app.invoke({"question": "怎么持久化", "query": "", "answer": ""}, cfg)["answer"])
+
+print("--- 历史（新 → 旧）---")
+history = list(app.get_state_history(cfg))
+for snap in history:
+    print(f"step={snap.metadata['step']:>2} next={snap.next} query={snap.values.get('query')!r}")
+
+# 找到"plan 刚跑完、search 还没跑"的那一刻
+before_search = next(s for s in history if s.next == ("search",))
+
+# 1) 回放：从这个 checkpoint 继续，plan 不会重跑，search 会重跑
+app.invoke(None, before_search.config)
+print("回放后执行次数:", RUNS)
+
+# 2) 分叉：改掉错误的 query，生成一个新 checkpoint，再从它继续
+fork_cfg = app.update_state(before_search.config, {"query": "langgraph 1.3 checkpoint"})
+print("分叉后:", app.invoke(None, fork_cfg)["answer"])
+print("分叉后执行次数:", RUNS)
+print("当前最新状态:", app.get_state(cfg).values["answer"])
+after = list(app.get_state_history(cfg))
+print("历史条数:", len(history), "->", len(after))
+print("新增的 (step, source)，新 → 旧:", [(s.metadata["step"], s.metadata["source"]) for s in after[:4]])
+conn.close()

@@ -1,14 +1,8 @@
-t=0ms 收到更新 lane=1000000 startTransition: 渲染搜索结果
-t=0~5ms render [Transition] App Header List Item#1
-  时间片用完，让出主线程（浏览器去处理输入和绘制）
-t=6ms 收到更新 lane=0000001 用户在输入框打字
-  高优先级插队：丢弃 Transition 渲染已完成的 4 个 fiber，之后从根重新开始
-t=6~9ms render [Sync] App Header Input
-  commit：同步一次性提交 3 个 fiber 的变更，不可打断
-t=9~14ms render [Transition] App Header List Item#1
-  时间片用完，让出主线程（浏览器去处理输入和绘制）
-t=15~21ms render [Transition] Item#2 Item#3 Item#4
-  时间片用完，让出主线程（浏览器去处理输入和绘制）
-t=22~23ms render [Transition] Footer
-  commit：同步一次性提交 8 个 fiber 的变更，不可打断
-全部完成 t=23ms
+每天新增短链：10000000 条
+写 QPS：平均 115，峰值 345
+读 QPS：平均 11574，峰值 34722
+口算写 QPS ≈ 100
+5 年存储：8.3 TB（不含副本）
+总条数：18250000000，6 位 Base62 够用（62^6 ≈ 568 亿），留余量用 7 位
+峰值出口带宽：139 Mbps
+热点缓存：953.7 MB → 单个 Redis 就能放下

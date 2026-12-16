@@ -1,21 +1,21 @@
-# Day 044 · RBAC 权限与多租户数据隔离
+# Day 044 · CRUD、聚合与分页
 
-> 第 7 周 · 鉴权与 Redis ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-26（周二） ｜ 类型：课程日
+> 第 7 周 · MySQL 基础与索引 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-02（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 RBAC 设计角色和权限，并在 repository 层统一做多租户隔离，杜绝越权
+**今天学完你要能做到**：熟练写增删改查和各种 WHERE 条件，掌握 NULL 的三值逻辑和 AND / OR 优先级
 
-**为什么值得学**：企业级平台第一道红线就是"A 公司看不到 B 公司的数据"；越权漏洞（IDOR）是安全面试和 Code Review 的高频点
+**为什么值得学**：条件写错不会报错，只会悄悄查错数据；"忘写 WHERE 的 UPDATE"是最经典的生产事故
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. RBAC 是什么，代码里应该检查什么？
-2. 多租户数据隔离怎么防止漏写条件？
-3. 跨租户访问为什么返回 404 而不是 403？
+1. 为什么 WHERE age = NULL 查不到数据？
+2. 怎么防止误操作 UPDATE 全表？
+3. MyBatis 的 #{} 和 ${} 区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,72 +23,52 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| RBAC | 基于角色的访问控制：用户 → 角色 → 权限，给人分角色，不直接给人分权限 |
-| ABAC | 基于属性的访问控制：按"资源属于谁、几点钟、什么部门"等属性动态判断，更灵活也更复杂 |
-| 租户 tenant | 购买平台的一家公司或一个团队，所有数据都要挂一个 tenant_id |
-| 越权 / IDOR | 把 URL 里的 id 改成别人的就能看到别人的数据，最常见的业务漏洞 |
-| RLS | PostgreSQL 行级安全策略，数据库层面强制只返回当前租户的行 |
-| contextvars | Python 的"请求级全局变量"，每个请求 / 协程各一份，类似 Node 的 AsyncLocalStorage |
+| 索引 | 帮数据库快速定位行的目录，第 47 天详讲 |
+| 事务 / COMMIT | 一组 SQL 要么全成功要么全撤销，COMMIT 是确认提交，第 54 天详讲 |
+| ON DUPLICATE KEY UPDATE | 插入撞上唯一键时改为更新那一行 |
+| MyBatis | Java 里写 SQL 的框架，第 51 天学 |
 
-**结论**：鉴权分两件事。**认证**（你是谁）昨天用 JWT 解决；**授权**（你能干什么、能碰哪些数据）今天解决。授权又分两层：**功能权限**用 RBAC 在接口入口挡；**数据权限**（只能看本租户）在 repository 层统一加 `tenant_id` 条件，不能指望每个接口自己记得写。
+#### 核心讲解
 
-**1. RBAC 的表结构**
+先说结论：**和 NULL 比较的结果永远是"未知"，WHERE 只保留结果为真的行；UPDATE / DELETE 先写 WHERE 再写 SET**。前端类比：WHERE 就是 `array.filter` 的回调函数。
 
 ```
-users(id, tenant_id, email, password_hash, role)        -- 简单场景：一个用户一个角色
-roles(id, name)                                          -- 复杂场景：多对多
-permissions(id, code)          -- 例如 agent:read、agent:delete、billing:view
-role_permissions(role_id, permission_id)
-user_roles(user_id, role_id, tenant_id)                  -- 同一个人在不同租户可以是不同角色
+-- 增：一次插入多行比循环插入快得多
+INSERT INTO user (nickname, phone, age) VALUES ('熊大', '13800000001', 28), ('熊二', '13800000002', 35);
+
+-- 插入或更新：唯一键冲突时改为更新
+INSERT INTO user (phone, nickname) VALUES ('13800000001', '熊大大')
+  ON DUPLICATE KEY UPDATE nickname = VALUES(nickname);
+
+-- 查：只查需要的列，不要 SELECT *
+SELECT id, nickname FROM user WHERE age BETWEEN 19 AND 35 AND is_deleted = 0;
+SELECT id FROM user WHERE city IN ('北京', '深圳');
+SELECT id FROM user WHERE nickname LIKE '熊%';     -- 前缀匹配，能用索引
+SELECT id FROM user WHERE nickname LIKE '%熊';     -- 前面有 %，用不了索引
+SELECT id FROM user WHERE age IS NULL;             -- 判断 NULL 必须用 IS NULL
+
+-- 改：先确认 WHERE 能查出几行，再执行
+UPDATE user SET city = '杭州' WHERE id = 3;
+
+-- 删：业务数据一般逻辑删除
+UPDATE user SET is_deleted = 1 WHERE id = 3;
 ```
 
-- 权限码用 `资源:动作` 命名，代码里检查**权限**而不是检查**角色名**：写 `require("agent:delete")`，别写 `if role == "admin"`。以后加一个"运营"角色，只改表不改代码。
-- 前端类比：和路由守卫 + 按钮级权限指令（`v-permission="'agent:delete'"`）是一回事，但**前端隐藏按钮只是体验，后端校验才是安全**。
+**三个必须记住的规则**：
 
-**2. 多租户的三种隔离方式**
+| 写法 | 结果 | 原因 |
+| --- | --- | --- |
+| age = NULL | 一行都查不到 | 和 NULL 比较结果是 UNKNOWN，不是 TRUE |
+| age != 28 | age 为 NULL 的行也查不到 | NULL != 28 也是 UNKNOWN |
+| a OR b AND c | 等于 a OR (b AND c) | AND 优先级比 OR 高，混用一定加括号 |
 
-| 方式 | 做法 | 优点 | 缺点 |
-| --- | --- | --- | --- |
-| 共享表 + tenant_id | 所有表加 tenant_id 列，查询都带条件 | 成本最低，运维简单 | 漏写条件就泄露，要靠框架兜底 |
-| 每租户一个 schema | PostgreSQL 的 schema 隔离，连接时 SET search_path | 隔离更强 | 迁移要跑 N 遍，租户多了难管 |
-| 每租户一个库 | 大客户单独部署 | 最强隔离，可单独备份 | 成本高，只给付费大客户 |
+- **安全更新模式**：`SET sql_safe_updates = 1` 后，没有带索引列条件的 UPDATE / DELETE 会被拒绝。很多公司的数据库平台默认开启。
+- **改数据前先 SELECT**：把 UPDATE 的 WHERE 拿去 SELECT COUNT(*)，行数对了再执行；重要操作放在事务里，确认后再 COMMIT。
+- **防 SQL 注入**：永远用参数化查询。MyBatis 里 `#{}` 是预编译参数，安全；`${}` 是字符串拼接，只能用于表名、排序字段这类无法参数化的地方，而且要做白名单校验。
 
-YokeAgent 选**共享表 + tenant_id**，并做三道保险：
+今天的代码用 List 模拟表，把每种 WHERE 写法翻译成 Java 条件，重点看 NULL 那几行的输出。
 
-1. **tenant_id 只从 token 里取**，绝不信任请求体或 URL 里传上来的 tenant_id。
-2. **repository 的方法签名强制要求 tenant_id**（今天代码里的 `AgentRepo.get(tenant_id, agent_id)`），业务层拿不到"不带租户条件"的查询。SQLAlchemy 里可以用 `do_orm_execute` 事件给所有 SELECT 自动加条件。
-3. 数据库兜底：PostgreSQL 开 **RLS**，就算代码漏了条件，数据库也只返回本租户的行。
-
-```
--- PostgreSQL 行级安全：每个请求开始时 SET app.tenant_id = 'acme'
-ALTER TABLE agents ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON agents
-  USING (tenant_id = current_setting('app.tenant_id'));
-```
-
-**3. 403 还是 404**：有这个资源但你没权限操作（同租户成员删 Agent）返回 **403**；资源属于别的租户，返回 **404**，假装它不存在，不让攻击者通过状态码探测别人的 id。
-
-**4. FastAPI 里怎么写**
-
-```
-def require_perm(perm: str):
-    def checker(user: User = Depends(current_user)) -> User:
-        if perm not in ROLE_PERMS[user.role]:
-            raise HTTPException(403, f"缺少权限 {perm}")
-        return user
-    return checker
-
-@router.delete("/agents/{agent_id}")
-async def delete_agent(agent_id: str, user: User = Depends(require_perm("agent:delete")),
-                       repo: AgentRepo = Depends(get_repo)):
-    await repo.delete(user.tenant_id, agent_id)   # tenant_id 来自 token
-```
-
-`require_perm` 是一个返回依赖的工厂函数，相当于前端的高阶函数。还可以用 `contextvars` 在中间件里存当前租户，repository 自动读取，效果类似 Node 的 AsyncLocalStorage。
-
-**5. 测试要证明隔离**：至少写三个用例：同租户能读、跨租户读返回 404、跨租户改 / 删返回 404 且数据没变。这是 M7 的验收标准之一。
-
-**面试这样答：**授权我分功能权限和数据权限两层。功能权限用 RBAC，用户关联角色、角色关联"资源:动作"格式的权限码，接口用依赖注入检查权限码而不是角色名。数据权限用共享表加 tenant_id，tenant_id 只从 JWT 取，repository 方法强制要求传 tenant_id，数据库再用 PostgreSQL RLS 兜底；跨租户访问统一返回 404，避免泄露资源是否存在，并且有测试证明 A 租户读不到 B 租户的数据。
+**面试这样答：**写条件查询时我注意三点：一是 NULL 的三值逻辑，和 NULL 用等号比较结果是未知，必须用 IS NULL，而且不等于条件会漏掉 NULL 行；二是 AND 优先级高于 OR，混用时一定加括号；三是 LIKE 以百分号开头用不了索引。改数据时先用同样的 WHERE 查一遍行数，开启 sql_safe_updates 防止忘写 WHERE，业务数据用逻辑删除。所有参数都用预编译，MyBatis 用 #{} 防注入。
 
 ## 代码：一行一行敲
 
@@ -97,8 +77,8 @@ async def delete_agent(agent_id: str, user: User = Depends(require_perm("agent:d
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day44_rbac_tenant.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `SqlWhere.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -109,167 +89,132 @@ node study-days/day.js 44 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day44_rbac_tenant.py
+java SqlWhere.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 13 | `class User` |
-| 19 | `class Forbidden` |
-| 20 | `class NotFound` |
-| 23 | `def require()` |
-| 28 | `class AgentRepo` |
-| 31 | `def __init__()` |
-| 37 | `def list()` |
-| 40 | `def get()` |
-| 46 | `def delete()` |
-| 53 | `def api()` |
-
-### 分段参考（共 14 段，建议每段敲完保存一次）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```python
-# RBAC + 多租户隔离：权限检查在入口，tenant_id 过滤在 repository 层统一加
-from dataclasses import dataclass
+```java
+import java.util.*;
+import java.util.function.Predicate;
 ```
 
-#### 第 2 段 · 原文件第 4～9 行
+#### 第 2 段 · 原文件第 4～6 行
 
-```python
-# 角色 → 权限（RBAC 的核心就是这张表，用户只关联角色）
-ROLE_PERMS: dict[str, set[str]] = {
-    "admin": {"agent:read", "agent:write", "agent:delete"},
-    "member": {"agent:read", "agent:write"},
-    "viewer": {"agent:read"},
+```java
+public class SqlWhere {
+    // 用 List 模拟一张 user 表；age 可以是 NULL，所以用 Integer
+    record User(int id, String name, Integer age, String city, boolean deleted) {}
+```
+
+#### 第 3 段 · 原文件第 8～13 行
+
+```java
+    static List<User> table = new ArrayList<>(List.of(
+            new User(1, "熊大", 28, "北京", false),
+            new User(2, "熊二", 35, "上海", false),
+            new User(3, "小熊", null, "上海", false),
+            new User(4, "熊猫", 42, "深圳", false),
+            new User(5, "白熊", 19, "北京", true)));
+```
+
+#### 第 4 段 · 原文件第 15～18 行
+
+```java
+    // SELECT id FROM user WHERE ...
+    static List<Integer> select(Predicate<User> where) {
+        return table.stream().filter(where).map(User::id).toList();
+    }
+```
+
+#### 第 5 段 · 原文件第 20～23 行
+
+```java
+    // SQL 的 LIKE 转成正则：% 任意多个字符，_ 一个字符
+    static boolean like(String v, String pattern) {
+        return v.matches(pattern.replace("%", ".*").replace("_", "."));
+    }
+```
+
+#### 第 6 段 · 原文件第 25～29 行
+
+```java
+    // SQL 的三值逻辑：和 NULL 比较结果是 UNKNOWN，WHERE 只保留 TRUE 的行
+    static Boolean eq(Integer a, Integer b) {
+        if (a == null || b == null) return null; // UNKNOWN
+        return a.equals(b);
+    }
+```
+
+#### 第 7 段 · 原文件第 31～42 行
+
+```java
+    // UPDATE user SET city = ? WHERE ...，返回受影响行数
+    static int update(Predicate<User> where, String city) {
+        int affected = 0;
+        for (int i = 0; i < table.size(); i++) {
+            User u = table.get(i);
+            if (where.test(u)) {
+                table.set(i, new User(u.id(), u.name(), u.age(), city, u.deleted()));
+                affected++;
+            }
+        }
+        return affected;
+    }
+```
+
+#### 第 8 段 · 原文件第 44～53 行
+
+```java
+    public static void main(String[] args) {
+        Predicate<User> alive = u -> !u.deleted(); // 逻辑删除：deleted = 0 才算存在
+        System.out.println("age > 30                   → " + select(u -> u.age() != null && u.age() > 30));
+        System.out.println("age BETWEEN 19 AND 35      → " + select(u -> u.age() != null && u.age() >= 19 && u.age() <= 35));
+        System.out.println("city IN ('北京','深圳')     → " + select(u -> List.of("北京", "深圳").contains(u.city())));
+        System.out.println("name LIKE '熊%'            → " + select(u -> like(u.name(), "熊%")));
+        System.out.println("name LIKE '%熊'            → " + select(u -> like(u.name(), "%熊")));
+        System.out.println("age = NULL                 → " + select(u -> Boolean.TRUE.equals(eq(u.age(), null))));
+        System.out.println("age IS NULL                → " + select(u -> u.age() == null));
+        System.out.println("age != 28（NULL 行会丢）   → " + select(u -> Boolean.FALSE.equals(eq(u.age(), 28))));
+```
+
+#### 第 9 段 · 原文件第 55～59 行
+
+```java
+        // AND 优先级高于 OR：不加括号等于 city='北京' OR (city='上海' AND age>30)
+        Predicate<User> sh30 = u -> u.city().equals("上海") && u.age() != null && u.age() > 30;
+        System.out.println("北京 OR 上海 AND age>30     → " + select(u -> u.city().equals("北京") || sh30.test(u)));
+        System.out.println("(北京 OR 上海) AND age>30   → " + select(u -> (u.city().equals("北京") || u.city().equals("上海")) && u.age() != null && u.age() > 30));
+        System.out.println("北京 AND deleted = 0       → " + select(alive.and(u -> u.city().equals("北京"))));
+```
+
+#### 第 10 段 · 原文件第 61～64 行
+
+```java
+        System.out.println("UPDATE ... WHERE id = 3    → 影响 " + update(u -> u.id() == 3, "杭州") + " 行");
+        System.out.println("UPDATE 忘写 WHERE          → 影响 " + update(u -> true, "广州") + " 行");
+    }
 }
-```
-
-#### 第 3 段 · 原文件第 12～16 行
-
-```python
-@dataclass(frozen=True)
-class User:
-    id: str
-    tenant_id: str
-    role: str
-```
-
-#### 第 4 段 · 原文件第 19～20 行
-
-```python
-class Forbidden(Exception): ...  # 有这个资源，但你没权限 → 403
-class NotFound(Exception): ...   # 资源不存在或不属于你的租户 → 404
-```
-
-#### 第 5 段 · 原文件第 23～25 行
-
-```python
-def require(user: User, perm: str) -> None:
-    if perm not in ROLE_PERMS.get(user.role, set()):
-        raise Forbidden(f"{user.role} 没有 {perm}")
-```
-
-#### 第 6 段 · 原文件第 28～29 行
-
-```python
-class AgentRepo:
-    """所有查询都必须带 tenant_id，业务代码拿不到不带租户条件的方法"""
-```
-
-#### 第 7 段 · 原文件第 31～35 行
-
-```python
-    def __init__(self) -> None:
-        self._rows = [
-            {"id": "a1", "tenant_id": "acme", "name": "客服助手"},
-            {"id": "a2", "tenant_id": "acme", "name": "周报助手"},
-            {"id": "b1", "tenant_id": "globex", "name": "合同审查"}]
-```
-
-#### 第 8 段 · 原文件第 37～38 行
-
-```python
-    def list(self, tenant_id: str) -> list[str]:
-        return [r["name"] for r in self._rows if r["tenant_id"] == tenant_id]
-```
-
-#### 第 9 段 · 原文件第 40～44 行
-
-```python
-    def get(self, tenant_id: str, agent_id: str) -> dict:
-        for r in self._rows:
-            if r["id"] == agent_id and r["tenant_id"] == tenant_id:
-                return r
-        raise NotFound(agent_id)  # 别的租户的数据一律当"不存在"，不暴露它存在过
-```
-
-#### 第 10 段 · 原文件第 46～47 行
-
-```python
-    def delete(self, tenant_id: str, agent_id: str) -> None:
-        self._rows.remove(self.get(tenant_id, agent_id))
-```
-
-#### 第 11 段 · 原文件第 50 行
-
-```python
-repo = AgentRepo()
-```
-
-#### 第 12 段 · 原文件第 53～67 行
-
-```python
-def api(user: User, action: str, agent_id: str = "") -> str:
-    # 相当于 FastAPI 里的 Depends(require_perm(...)) + 路由函数
-    perm = {"list": "agent:read", "get": "agent:read", "delete": "agent:delete"}[action]
-    try:
-        require(user, perm)
-        if action == "list":
-            return f"200 {repo.list(user.tenant_id)}"
-        if action == "get":
-            return f"200 {repo.get(user.tenant_id, agent_id)['name']}"
-        repo.delete(user.tenant_id, agent_id)
-        return "204 已删除"
-    except Forbidden as e:
-        return f"403 {e}"
-    except NotFound as e:
-        return f"404 找不到 {e}"
-```
-
-#### 第 13 段 · 原文件第 70～71 行
-
-```python
-alice, boss = User("u1", "acme", "member"), User("u0", "acme", "admin")
-eve = User("u9", "globex", "admin")
-```
-
-#### 第 14 段 · 原文件第 73～80 行
-
-```python
-print("alice 列表:", api(alice, "list"))
-print("eve 列表:", api(eve, "list"))
-print("alice 看 a2:", api(alice, "get", "a2"))
-print("alice 删 a2:", api(alice, "delete", "a2"))
-print("eve 看 a1（跨租户）:", api(eve, "get", "a1"))
-print("eve 删 a1（跨租户）:", api(eve, "delete", "a1"))
-print("boss 删 a2:", api(boss, "delete", "a2"))
-print("alice 再列表:", api(alice, "list"))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-alice 列表: 200 ['客服助手', '周报助手']
-eve 列表: 200 ['合同审查']
-alice 看 a2: 200 周报助手
-alice 删 a2: 403 member 没有 agent:delete
-eve 看 a1（跨租户）: 404 找不到 a1
-eve 删 a1（跨租户）: 404 找不到 a1
-boss 删 a2: 204 已删除
-alice 再列表: 200 ['客服助手']
+age > 30                   → [2, 4]
+age BETWEEN 19 AND 35      → [1, 2, 5]
+city IN ('北京','深圳')     → [1, 4, 5]
+name LIKE '熊%'            → [1, 2, 4]
+name LIKE '%熊'            → [3, 5]
+age = NULL                 → []
+age IS NULL                → [3]
+age != 28（NULL 行会丢）   → [2, 4, 5]
+北京 OR 上海 AND age>30     → [1, 2, 5]
+(北京 OR 上海) AND age>30   → [2]
+北京 AND deleted = 0       → [1]
+UPDATE ... WHERE id = 3    → 影响 1 行
+UPDATE 忘写 WHERE          → 影响 5 行
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -277,92 +222,78 @@ alice 再列表: 200 ['客服助手']
 ### 1. 看代码，猜输出
 
 ```python
-# alice 是 acme 租户的 member
-api(alice, "delete", "a2")   # a2 属于 acme
+user 表有 5 行，其中 1 行 age 为 NULL，其他 age 都不是 28。
+SELECT COUNT(*) FROM user WHERE age != 28;
 ```
 
-- A. 204 已删除
-- B. 403 member 没有 agent:delete
-- C. 404 找不到 a2
+- A. 5
+- B. 4
+- C. 0
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。资源是本租户的，但 member 角色没有 agent:delete 权限，返回 403。
+**正确答案：B**。NULL != 28 的结果是 UNKNOWN，那一行被过滤掉。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-# eve 是 globex 租户的 admin
-api(eve, "get", "a1")   # a1 属于 acme
+WHERE city = '北京' OR city = '上海' AND age > 30
+等价于？
 ```
 
-- A. 200 客服助手
-- B. 403 没有权限
-- C. 404 找不到 a1
+- A. (city = '北京' OR city = '上海') AND age &gt; 30
+- B. city = '北京' OR (city = '上海' AND age &gt; 30)
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。repository 按 eve 的 tenant_id 查不到 a1，跨租户一律当不存在处理，返回 404。
+**正确答案：B**。AND 优先级高于 OR，北京的人不管多大都会被查出来。
 
 </details>
 
 ### 3. 先作答
 
-前端请求体里带了 tenant_id 字段，后端应该怎么用？
+MyBatis 里 ORDER BY 字段由前端传入，用 ${sort} 拼接，最需要做的是？
 
-- A. 直接用它过滤数据
-- B. 忽略它，只用 JWT 里的 tid
-- C. 和 JWT 里的比对，不一致时以请求体为准
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。请求体可以被随便改，租户身份只能来自服务端签名过的 token。
-
-</details>
-
-### 4. 先作答
-
-代码里检查权限，哪种写法更好？
-
-- A. if user.role == "admin"
-- B. require(user, "agent:delete")
+- A. 什么都不用做
+- B. 对 sort 做白名单校验，只允许固定的几个列名
+- C. 改成 #{sort} 就行
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。检查权限码，新增角色时只需要改角色和权限的映射，不用改业务代码。
+**正确答案：B**。${} 是字符串拼接，有注入风险；ORDER BY 的列名不能用 #{} 预编译（会变成字符串常量），只能白名单。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. RBAC 是什么，代码里应该检查什么？</summary>
+<details><summary>1. 为什么 WHERE age = NULL 查不到数据？</summary>
 
-用户 → 角色 → 权限三层，用户只关联角色；代码检查"资源:动作"格式的权限码，不检查角色名。
-
-</details>
-
-<details><summary>2. 多租户数据隔离怎么防止漏写条件？</summary>
-
-tenant_id 只从 token 取；repository 方法签名强制带 tenant_id 或 ORM 事件自动加条件；PostgreSQL RLS 兜底；写跨租户测试。
+SQL 是三值逻辑，和 NULL 比较结果是 UNKNOWN，WHERE 只保留 TRUE 的行，要用 IS NULL。
 
 </details>
 
-<details><summary>3. 跨租户访问为什么返回 404 而不是 403？</summary>
+<details><summary>2. 怎么防止误操作 UPDATE 全表？</summary>
 
-403 等于告诉攻击者"这个 id 存在"，404 不泄露资源是否存在，防止枚举探测。
+先用同样的 WHERE 做 SELECT COUNT(*)；开启 sql_safe_updates；在事务里执行，确认后再提交。
+
+</details>
+
+<details><summary>3. MyBatis 的 #{} 和 ${} 区别？</summary>
+
+#{} 预编译成 ? 参数，防注入；${} 直接拼接字符串，只用于表名、排序列，且要白名单校验。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 加一个 `viewer` 用户，验证他能 list 不能 delete；② 给 `AgentRepo` 加 `update(tenant_id, agent_id, name)`，并写一个跨租户改名返回 404、数据没变的检查；③ 用 3 行 `assert` 代替 print，做成最小测试。交付：代码 + 运行无报错的截图。
+在示例基础上实现 `delete(Predicate where)` 做逻辑删除（把 deleted 改成 true），并让所有 `select` 默认只查 deleted 为 false 的行。再写一个 `safeUpdate`：如果条件匹配的行数超过表的一半，拒绝执行并打印"疑似全表更新，已拦截"。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在设计一个多租户 Agent 平台的权限系统：RBAC 管功能权限，repository 层加 tenant_id 管数据权限。请你当架构评审，连续追问我：tenant_id 从哪来、漏写条件怎么兜底、一个用户属于多个租户怎么办、超级管理员跨租户运维怎么做。一次只问一个，听完我的回答再指出漏洞，不要直接给方案。
+请出 5 道 SQL 条件查询的"猜结果"题，重点考 NULL 的三值逻辑、AND / OR 优先级、LIKE 和 IN。每次给我一张小表和一条 SQL，让我说出结果行，我答完你再揭晓并解释，不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

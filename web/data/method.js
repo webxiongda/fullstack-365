@@ -23,7 +23,7 @@ window.METHOD = [
     name: '专注 + 发散两种模式（番茄钟）',
     finding: 'Barbara Oakley《Learning How to Learn》：学习需要在高度专注和放松发散之间切换，推荐 25 分钟专注 + 短暂休息。',
     src: [['Oakley 课程摘要', 'https://dejwakh.medium.com/learning-how-to-learn-6c2dec9986da']],
-    how: '每天 60 分钟固定结构：回忆 5 → 专注学习 25 → 休息 5 → 动手练 20 → 闭卷总结 5。',
+    how: '每天 60 分钟固定结构：回忆 5 → 专注学习 25 → 休息 5 → 动手练 20 → 闭卷总结 5；每周 10～12 小时，忙的时候只保底课程日 + 复盘日。',
   },
   {
     name: '刻意练习',
@@ -35,7 +35,7 @@ window.METHOD = [
     name: '项目驱动',
     finding: '计算机教育研究中，项目式学习有助于保持编程知识，并把技能迁移到真实项目。',
     src: [['沉浸式项目学习研究', 'https://scholarworks.waldenu.edu/cgi/viewcontent.cgi?article=1751&context=jerap']],
-    how: '每周一个项目日，52 个里程碑都落在同一个项目 YokeAgent 上：第 8 周后端骨架上线，第 16 周 AI 全栈 v1 上线，第 26 周 Agent 平台 v2，第 36 周工程化完成，第 40 周 YokeDev 端到端演示。',
+    how: '每周一个项目日，52 个里程碑围绕三场战役：140 万用户多端与 Java 业务治理、YokeAgent 生产级 AI 应用、大厂面试与作品包装。每个里程碑都有交付物和验收标准，做完就更新项目页和简历。',
   },
   {
     name: '分段动画 + 先猜后看',

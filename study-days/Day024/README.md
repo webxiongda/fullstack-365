@@ -1,21 +1,21 @@
-# Day 024 · async / await、Task 与 gather
+# Day 024 · Lambda 与函数式接口
 
-> 第 4 周 · 并发与 asyncio ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-06（周三） ｜ 类型：课程日
+> 第 4 周 · 异常、Lambda 与 Stream ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-13（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会用 create_task 和 gather 让多个协程并发执行，分清 gather / return_exceptions / as_completed 的结果和异常行为
+**今天学完你要能做到**：理解函数式接口和 Lambda 的关系，会用 Function / Predicate / Supplier / Consumer 和四种方法引用
 
-**为什么值得学**：Agent 一步里经常要并行调用多个工具、并行检索多个知识库；"Python 里怎么实现 Promise.all / allSettled"是前端转 Python 的高频追问
+**为什么值得学**：Stream、CompletableFuture、Spring 的各种回调全建立在 Lambda 上；看不懂方法引用就读不懂现代 Java 代码
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Promise.all / allSettled 在 asyncio 里怎么写？
-2. gather 一个任务失败，其他任务会被取消吗？
-3. 为什么 create_task 的返回值要保存？
+1. 什么是函数式接口？Lambda 和它什么关系？
+2. 方法引用有哪四种？
+3. Lambda 为什么只能捕获 effectively final 变量？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,64 +23,47 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 并发 concurrency | 多个任务交替推进，总耗时接近最慢的那个；单线程也能做到 |
-| gather | 同时等待多个协程 / Task，按传入顺序返回结果，对照 Promise.all |
-| return_exceptions | gather 的参数，为 True 时异常当作结果返回，对照 Promise.allSettled |
-| as_completed | 按完成先后逐个拿结果，谁先完成先处理谁 |
-| Future | "将来会有结果"的占位对象，Task 是它的子类，平时很少直接用 |
-| 强引用 | 变量或容器指向对象；事件循环对 Task 只保存弱引用，没人引用的 Task 可能被垃圾回收 |
+| 装箱 | 见第 4 天：int 自动包成 Integer，有对象开销 |
+| 匿名内部类 | 见第 16 天 |
+| AtomicInteger | 见第 16 天 |
+| 策略模式 | 见第 15 天 |
+| invokedynamic | 见第 16 天 |
+| LambdaMetafactory | JDK 内部工厂类，运行时为 lambda 生成实现对象 |
 
-**结论**：**想并发，就要让多个任务同时处在"已开始"状态**——要么先 `create_task` 再 await，要么交给 `gather`。连续写 `await a(); await b()` 是顺序执行，总时间相加。
+JS 里函数是一等公民，可以直接传来传去。Java 没有独立的函数类型，它的办法是：**Lambda 是"函数式接口"的一个实现**。
 
-**1. 顺序 vs 并发**（示例第 1、2 段）
+- **函数式接口**：有且只有一个抽象方法的接口（可以有 default / static 方法）。`@FunctionalInterface` 注解让编译器帮你检查。JDK 里的 `Runnable`（只有 run）、`Callable`（只有 call）、`Comparator`（只有 compare，它声明的 equals 来自 Object，不算）都是函数式接口；`List`、`Map` 这类集合接口有几十个抽象方法，不是。
+- `s -> s.isBlank()` 本身没有类型，赋给哪个接口，它就是那个接口的实现。
 
-```
-# 顺序：约 0.1 + 0.1 秒            // JS 等价写法
-a = await call_tool("search", 0.1)   const a = await callTool("search")
-b = await call_tool("db", 0.1)       const b = await callTool("db")
-
-# 并发：约 0.12 秒（最慢那个）
-t1 = asyncio.create_task(call_tool("search", 0.1))   // const p1 = callTool("search")
-t2 = asyncio.create_task(call_tool("db", 0.12))      // const p2 = callTool("db")
-r1, r2 = await t1, await t2                          // const [r1, r2] = [await p1, await p2]
-```
-
-JS 里调用 async 函数就已经开始执行，所以"先拿 Promise 再 await"自然就是并发；Python 的协程不会自己开始，必须 create_task，这是最容易写错的地方。
-
-**2. 和 Promise 组合方法对照**
-
-| 需求 | JavaScript | asyncio | 异常时 |
+| 接口 | 方法 | 用途 | TS 类型对照 |
 | --- | --- | --- | --- |
-| 全部完成，按顺序要结果 | `Promise.all` | `gather(*coros)` | 第一个异常立刻抛给你，**其他任务继续跑，不会被取消** |
-| 全部完成，失败也要结果 | `Promise.allSettled` | `gather(..., return_exceptions=True)` | 异常对象出现在结果列表里 |
-| 谁先完成先处理 | 循环里 `Promise.race` | `for f in as_completed(aws): await f` | 在 await f 处抛出 |
-| 只要第一个结果 | `Promise.race` | `asyncio.wait(tasks, return_when=FIRST_COMPLETED)` | 剩下的要自己 cancel |
-| 一个失败全部取消 | 需要手写 AbortController | `asyncio.TaskGroup`（第 25 天） | 其他任务被取消，抛 ExceptionGroup |
+| `Function<T, R>` | `R apply(T)` | 转换 | `(t: T) => R` |
+| `Predicate<T>` | `boolean test(T)` | 判断、过滤 | `(t: T) => boolean` |
+| `Supplier<T>` | `T get()` | 延迟创建 | `() => T` |
+| `Consumer<T>` | `void accept(T)` | 消费、副作用 | `(t: T) => void` |
+| `BiFunction / UnaryOperator / BinaryOperator` | 两个参数 / 入参出参同类型 | - | - |
 
-- **结果顺序 = 传参顺序**：示例第 3 段完成顺序是 fast、mid、slow，但 gather 返回 `['slow:ok', 'fast:ok', 'mid:ok']`。
-- **gather 抛异常后其他任务还在跑**：示例第 4 段 bad 先失败，gather 抛出 `bad 挂了`，之后仍然看到"完成 ok"。如果这些任务有副作用（写库、扣费），要么用 TaskGroup，要么自己 cancel。
-- gather 本身被取消时，会把还没完成的子任务一起取消。
+基本类型有专门版本：`IntPredicate`、`IntUnaryOperator`、`ToLongFunction` 等，避免装箱开销。
 
-**3. Task 的生命周期**
+**方法引用**是 Lambda 的简写，四种形式：
 
-- `task.done()`、`task.result()`、`task.exception()`、`task.cancel()`：JS 的 Promise 拿不到状态，Task 可以。
-- **一定要保存 Task 的引用**：事件循环只保存弱引用，像 `asyncio.create_task(send_log())` 这样"发出去不管"，任务可能执行到一半被垃圾回收（官方文档明确提醒）。后台任务放进一个 set，完成时用 `add_done_callback(tasks.discard)` 移除。
-- Task 里的异常如果从来没人取，退出时会打印 `Task exception was never retrieved`，相当于 JS 的 unhandled rejection。
+| 形式 | 例子 | 等价 Lambda |
+| --- | --- | --- |
+| 类::静态方法 | `Integer::parseInt` | `s -> Integer.parseInt(s)` |
+| 类::实例方法 | `String::length` | `s -> s.length()`（第一个参数当调用者） |
+| 对象::实例方法 | `prefix::concat` | `s -> prefix.concat(s)` |
+| 构造器 | `ArrayList::new` | `() -> new ArrayList<>()` |
 
-```
-background: set[asyncio.Task[None]] = set()
+**和 JS 闭包的两个关键区别**：
 
-def fire_and_forget(coro) -> None:
-    task = asyncio.create_task(coro)
-    background.add(task)                       # 保住强引用
-    task.add_done_callback(background.discard) # 完成后移除
-```
+- **捕获的局部变量必须是 effectively final**（赋值后不再改）。JS 闭包捕获的是变量本身，外面改了里面能看到；Java 捕获的是值的拷贝，为了不让人误以为能看到后续修改，干脆禁止修改。要累加就用 `AtomicInteger` 或者改用 Stream 的 sum。
+- Lambda 里的 `this` 指外层对象，和 JS 箭头函数一样；匿名内部类里的 `this` 指匿名类自己。
 
-**4. 并发不等于越多越好**：一次 gather 1000 个大模型请求会被上游限流（429）、打满连接池。限制并发上限用 Semaphore，第 26 天讲。
+**组合**：`f.andThen(g)` 先 f 后 g，`f.compose(g)` 先 g 后 f；`Predicate` 有 `and / or / negate`；`Comparator.comparing(...).thenComparing(...).reversed()`。
 
-**在 YokeAgent 里**：模型一次返回多个工具调用时，用 gather 并行执行，结果按 tool_call 的顺序回填给模型（gather 保证顺序正好需要）；单个工具失败不能让整步失败，所以用 `return_exceptions=True`，把错误作为工具结果回传给模型。
+**底层实现**（加分项）：Lambda 不会像匿名内部类那样生成一个 .class 文件，而是编译成 `invokedynamic` 指令，运行时由 `LambdaMetafactory` 生成实现。
 
-**面试这样答：**协程本身不会自动开始，要并发就得先用 create_task 把它们交给事件循环，或者直接用 gather。gather 相当于 Promise.all，结果按传入顺序返回；默认遇到第一个异常就抛出，但其他任务不会被取消，加上 return_exceptions=True 就是 allSettled 的效果。需要按完成顺序处理用 as_completed，需要"一个失败全部取消"用 TaskGroup。另外 create_task 返回的 Task 要保存引用，因为事件循环只持有弱引用。
+**面试这样答：**Lambda 是函数式接口的实例，函数式接口就是只有一个抽象方法的接口，JDK 内置了 Function、Predicate、Supplier、Consumer 等。方法引用是 Lambda 的简写，有静态方法、类的实例方法、对象的实例方法、构造器四种。Lambda 捕获的局部变量必须是 effectively final，因为捕获的是值的拷贝；Lambda 里的 this 指外层对象。底层通过 invokedynamic 在运行时生成实现，不会生成匿名类文件。
 
 ## 代码：一行一行敲
 
@@ -89,8 +72,8 @@ def fire_and_forget(coro) -> None:
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day24_gather.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `LambdaDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -101,135 +84,127 @@ node study-days/day.js 24 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day24_gather.py
+java LambdaDemo.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 6 | `def call_tool()` |
-| 14 | `def main()` |
 
 ### 分段参考（共 10 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～2 行
 
-```python
-"""async / await、Task 与 gather：对照 Promise.all / Promise.allSettled。"""
-import asyncio
-import time
+```java
+import java.util.*;
+import java.util.function.*;
 ```
 
-#### 第 2 段 · 原文件第 6～11 行
+#### 第 2 段 · 原文件第 4～9 行
 
-```python
-async def call_tool(name: str, sec: float, fail: bool = False) -> str:
-    await asyncio.sleep(sec)  # 模拟调用外部工具
-    if fail:
-        raise RuntimeError(f"{name} 挂了")
-    print(f"  完成 {name}")
-    return f"{name}:ok"
+```java
+public class LambdaDemo {
+    // 自定义函数式接口：有且只有一个抽象方法
+    @FunctionalInterface
+    interface Validator {
+        boolean check(String s);
+    }
 ```
 
-#### 第 3 段 · 原文件第 14～19 行
+#### 第 3 段 · 原文件第 11 行
 
-```python
-async def main() -> None:
-    # 1. 顺序 await：一个等完再开始下一个，总时间相加（对照 for 循环里逐个 await）
-    start = time.perf_counter()
-    a = await call_tool("search", 0.1)
-    b = await call_tool("db", 0.1)
-    print("顺序:", [a, b], "超过 0.18 秒:", time.perf_counter() - start > 0.18)
+```java
+    record User(String name, int age) {}
 ```
 
-#### 第 4 段 · 原文件第 21～25 行
+#### 第 4 段 · 原文件第 13～16 行
 
-```python
-    # 2. 先 create_task 再 await：两个任务同时跑
-    start = time.perf_counter()
-    t1 = asyncio.create_task(call_tool("search", 0.1))
-    t2 = asyncio.create_task(call_tool("db", 0.12))
-    print("并发:", [await t1, await t2], "小于 0.2 秒:", time.perf_counter() - start < 0.2)
+```java
+    public static void main(String[] args) {
+        // 1. Lambda = 函数式接口的匿名实现
+        Validator notBlank = s -> s != null && !s.isBlank();
+        System.out.println(notBlank.check(" ") + " " + notBlank.check("bear"));
 ```
 
-#### 第 5 段 · 原文件第 27～28 行
+#### 第 5 段 · 原文件第 18～26 行
 
-```python
-    # 3. gather：结果顺序 = 传参顺序，不是完成顺序（同 Promise.all）
-    print("gather:", await asyncio.gather(call_tool("slow", 0.3), call_tool("fast", 0.1), call_tool("mid", 0.2)))
+```java
+        // 2. 四大核心函数式接口
+        Function<String, Integer> len = String::length;          // 有入参，有返回
+        Predicate<Integer> isAdult = age -> age >= 18;           // 有入参，返回 boolean
+        Supplier<List<String>> newList = ArrayList::new;         // 无入参，有返回
+        Consumer<String> printer = s -> System.out.println("> " + s); // 有入参，无返回
+        List<String> l = newList.get();
+        l.add("x");
+        System.out.println(len.apply("spring") + " " + isAdult.test(16));
+        printer.accept("consumer 收到 " + l);
 ```
 
-#### 第 6 段 · 原文件第 30～35 行
+#### 第 6 段 · 原文件第 28～33 行
 
-```python
-    # 4. 有一个失败：默认把第一个异常抛给你，但其他任务不会被取消（和 Promise.all 一样不会停）
-    try:
-        await asyncio.gather(call_tool("ok", 0.2), call_tool("bad", 0.1, fail=True))
-    except RuntimeError as e:
-        print("gather 抛出:", e)
-    await asyncio.sleep(0.15)  # 等一下，会看到 ok 仍然完成了
+```java
+        // 3. 组合：andThen 先自己后对方，compose 先对方后自己
+        Function<Integer, Integer> plus1 = x -> x + 1;
+        Function<Integer, Integer> times2 = x -> x * 2;
+        System.out.println(plus1.andThen(times2).apply(3) + " " + plus1.compose(times2).apply(3));
+        Predicate<Integer> teen = isAdult.negate().and(a -> a >= 13);
+        System.out.println(teen.test(15) + " " + teen.test(20));
 ```
 
-#### 第 7 段 · 原文件第 37～41 行
+#### 第 7 段 · 原文件第 35～41 行
 
-```python
-    # 5. return_exceptions=True：异常当结果返回（对照 Promise.allSettled）
-    results = await asyncio.gather(
-        call_tool("a", 0.1), call_tool("b", 0.05, fail=True), return_exceptions=True
-    )
-    print("allSettled 风格:", [r if isinstance(r, str) else f"错误({r})" for r in results])
+```java
+        // 4. 方法引用的四种形式
+        Function<String, Integer> parse = Integer::parseInt;      // 类::静态方法
+        BiFunction<String, String, Boolean> eq = String::equals;  // 类::实例方法（第一个参数当调用者）
+        String prefix = "ID-";
+        Function<String, String> addPrefix = prefix::concat;     // 对象::实例方法
+        BiFunction<String, Integer, User> create = User::new;    // 构造器引用
+        System.out.println(parse.apply("42") + " " + eq.apply("a", "a") + " " + addPrefix.apply("7") + " " + create.apply("Bear", 28));
 ```
 
-#### 第 8 段 · 原文件第 43～47 行
+#### 第 8 段 · 原文件第 43～46 行
 
-```python
-    # 6. as_completed：谁先完成先处理谁（对照 Promise.race 循环）
-    done_order = []
-    for fut in asyncio.as_completed([call_tool("x", 0.2), call_tool("y", 0.1)]):
-        done_order.append(await fut)
-    print("完成顺序:", done_order)
+```java
+        // 5. Comparator 也是函数式接口：按年龄，再按名字
+        List<User> users = new ArrayList<>(List.of(new User("panda", 30), new User("cat", 28), new User("bear", 28)));
+        users.sort(Comparator.comparingInt(User::age).thenComparing(User::name));
+        System.out.println(users);
 ```
 
-#### 第 9 段 · 原文件第 49～53 行
+#### 第 9 段 · 原文件第 48～52 行
 
-```python
-    # 7. Task 对象：可以查状态、取结果、取消（对照 Promise 拿不到状态）
-    task = asyncio.create_task(call_tool("bg", 0.05))
-    print("Task 状态:", task.done())
-    await task
-    print("Task 状态:", task.done(), task.result())
+```java
+        // 6. 捕获的局部变量必须是 effectively final（赋值后不再改）
+        int base = 10;
+        // base++;  // 打开这行，下面的 Lambda 就编译失败
+        IntUnaryOperator addBase = x -> x + base;
+        System.out.println(addBase.applyAsInt(5));
 ```
 
-#### 第 10 段 · 原文件第 56 行
+#### 第 10 段 · 原文件第 54～63 行
 
-```python
-asyncio.run(main())
+```java
+        // 7. 用 Map + Lambda 代替一长串 if-else（策略模式）
+        Map<String, BinaryOperator<Integer>> ops = new LinkedHashMap<>();
+        ops.put("+", Integer::sum);
+        ops.put("*", (a, b) -> a * b);
+        ops.put("max", Math::max);
+        StringJoiner sj = new StringJoiner(" ");
+        ops.forEach((k, op) -> sj.add(k + "=" + op.apply(6, 7)));
+        System.out.println(sj);
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-  完成 search
-  完成 db
-顺序: ['search:ok', 'db:ok'] 超过 0.18 秒: True
-  完成 search
-  完成 db
-并发: ['search:ok', 'db:ok'] 小于 0.2 秒: True
-  完成 fast
-  完成 mid
-  完成 slow
-gather: ['slow:ok', 'fast:ok', 'mid:ok']
-gather 抛出: bad 挂了
-  完成 ok
-  完成 a
-allSettled 风格: ['a:ok', '错误(b 挂了)']
-  完成 y
-  完成 x
-完成顺序: ['y:ok', 'x:ok']
-Task 状态: False
-  完成 bg
-Task 状态: True bg:ok
+false true
+6 false
+> consumer 收到 [x]
+8 7
+true false
+42 true ID-7 User[name=Bear, age=28]
+[User[name=bear, age=28], User[name=cat, age=28], User[name=panda, age=30]]
+15
++=13 *=42 max=7
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -237,87 +212,94 @@ Task 状态: True bg:ok
 ### 1. 看代码，猜输出
 
 ```python
-async def f(n, s):
-    await asyncio.sleep(s)
-    return n
-
-print(await asyncio.gather(f(1, .2), f(2, .1)))
+Function<Integer, Integer> f = x -> x + 1, g = x -> x * 10;
+System.out.println(f.andThen(g).apply(2));
 ```
 
-- A. [2, 1]
-- B. [1, 2]
-- C. 顺序不确定
+- A. 30
+- B. 21
+- C. 12
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。gather 的结果顺序等于传参顺序，和谁先完成无关，同 Promise.all。
+**正确答案：A**。andThen 先执行 f：2 + 1 = 3，再执行 g：3 × 10 = 30。compose 才是反过来。
 
 </details>
 
 ### 2. 看代码，猜输出
 
 ```python
-a = await tool_a()  # 0.1 秒
-b = await tool_b()  # 0.1 秒
-c = await tool_c()  # 0.1 秒
-# 总耗时约？
+int n = 1;
+Runnable r = () -> System.out.println(n);
+n = 2;
 ```
 
-- A. 0.1 秒
-- B. 0.3 秒
-- C. 取决于 CPU 核数
+- A. 运行 r 打印 2
+- B. 运行 r 打印 1
+- C. 编译错误
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。连续 await 是顺序执行。要并发用 gather(tool_a(), tool_b(), tool_c())，约 0.1 秒。
+**正确答案：C**。n 被 Lambda 捕获，后面又被修改，不再是 effectively final，编译失败。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-await asyncio.gather(ok_task(), bad_task())
-# bad_task 先抛异常，ok_task 会怎样？
-```
+下面哪个不是函数式接口？
 
-- A. 被自动取消
-- B. 继续运行直到完成
-- C. 一起抛异常
+- A. Runnable
+- B. Comparator
+- C. List
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。示例第 4 段实际输出：gather 抛出 "bad 挂了" 之后仍然打印了"完成 ok"。要联动取消用 TaskGroup。
+**正确答案：C**。Runnable 只有 run，Comparator 只有 compare（equals 来自 Object，不算）。List 有很多抽象方法。
+
+</details>
+
+### 4. 先作答
+
+Supplier&lt;T&gt; 的抽象方法签名是？
+
+- A. T get()
+- B. void accept(T t)
+- C. boolean test(T t)
+
+<details><summary>答案与解析</summary>
+
+**正确答案：A**。Supplier 无入参有返回；accept 是 Consumer，test 是 Predicate。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Promise.all / allSettled 在 asyncio 里怎么写？</summary>
+<details><summary>1. 什么是函数式接口？Lambda 和它什么关系？</summary>
 
-gather(*coros) 对应 all，结果按传参顺序；gather(..., return_exceptions=True) 对应 allSettled。
-
-</details>
-
-<details><summary>2. gather 一个任务失败，其他任务会被取消吗？</summary>
-
-不会，异常立刻抛给调用方，其他任务继续跑；要联动取消用 TaskGroup 或手动 cancel。
+只有一个抽象方法的接口；Lambda 就是这个接口的一个实现，赋给哪个接口就是哪个接口的实例。
 
 </details>
 
-<details><summary>3. 为什么 create_task 的返回值要保存？</summary>
+<details><summary>2. 方法引用有哪四种？</summary>
 
-事件循环只持有 Task 的弱引用，没人引用的后台任务可能被垃圾回收。
+类::静态方法、类::实例方法（第一个参数当调用者）、对象::实例方法、类::new 构造器引用。
+
+</details>
+
+<details><summary>3. Lambda 为什么只能捕获 effectively final 变量？</summary>
+
+Lambda 捕获的是局部变量值的拷贝，可能在别的线程或稍后执行，允许修改会造成"看起来共享其实不同步"的误解。
 
 </details>
 
 ## 动手任务
 
-写 `day24.py`：模拟一次 Agent 步骤里的 3 个工具调用（search 0.3 秒、db 0.1 秒、weather 0.2 秒且会抛异常）。分别用 ① 顺序 await ② gather ③ gather + return_exceptions ④ as_completed 实现，打印每种写法的结果列表和"是否小于 0.35 秒"。交付：代码 + 输出，并用一句话写出哪种最适合"把工具结果按顺序回填给模型"。
+写 `Rules.java`：用 `Predicate` 定义三条密码规则（长度 ≥ 8、包含数字、包含大写字母），用 `and` 组合成一条总规则；再用 `Map>`（LinkedHashMap）存"规则名 → 规则"，对 3 个测试密码逐条检查，打印没通过的规则名。至少用一次方法引用。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 asyncio 的 create_task、gather 和 as_completed。我会把一段 Promise.all / Promise.allSettled / Promise.race 的 JS 代码翻译成 Python，请你检查：是不是真的并发了、异常行为和 JS 是否一致、有没有忘记保存 Task 引用。只指出问题和原因，并追问我"如果其中一个任务卡住了怎么办"，不要直接给改好的代码。
+我是前端，熟悉 JS 的箭头函数和闭包。请你用对比的方式考我 Java Lambda：每次给一段 JS 代码，让我改写成等价的 Java（需要选对函数式接口、处理 effectively final 限制），我写完你点评，指出类型选择和写法上的问题，不要先给答案。一共 3 题。
 ```
 
 ## 完成标准（今天算学会的证据）

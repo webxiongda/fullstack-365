@@ -1,15 +1,17 @@
-1. 启动，遇到危险工具暂停
-  r1: pending -> running
-  r1: running -> waiting_approval
-2. 审批通过后继续，但退款后进程崩溃
-  r1: waiting_approval -> running
-  崩溃: 进程崩溃 | 库里的游标: 1
-3. 重启后从游标恢复
-  r1: waiting_approval -> running
-  r1: running -> succeeded
-  步骤: [(0, 'search'), (1, 'refund'), (2, 'reply')]
-  真实退款次数: 1 | tokens: 900
-4. 预算不够的 Run
-  r2: pending -> running
-  r2: running -> failed
-5. 非法状态迁移 succeeded -> running
+POST /api/chat/stream  5217ms
+  nginx -> uvicorn  2ms
+  auth: 校验 JWT + 租户  1ms
+  rate_limit: Redis 令牌桶  2ms
+  session: 读历史 + 裁剪  6ms
+  rag  275ms
+    query_rewrite: 小模型改写  180ms
+    retrieve: BM25 + pgvector 并行  35ms
+    rerank: Top20 -> Top5  60ms
+  context.build: 拼 Prompt  3ms
+  gateway: 主模型 prefill  420ms
+  stream: 180 个 delta  4500ms
+  persist: 消息 + 引用 + 用量  8ms
+TTFT = 709ms，总耗时 = 5217ms
+  首 token 前大头：gateway 420ms，占 TTFT 59%
+  首 token 前大头：query_rewrite 180ms，占 TTFT 25%
+  首 token 前大头：rerank 60ms，占 TTFT 8%

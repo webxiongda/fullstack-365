@@ -1,12 +1,4 @@
-✅ 提交标题符合 Conventional Commits：'fix(tools): retry on transient timeout in tool executor'
-✅ 有 DCO 签名（git commit -s）：'fix(tools): retry on transient timeout in tool executor'
-❌ 提交标题符合 Conventional Commits：'update test'
-❌ 有 DCO 签名（git commit -s）：'update test'
-✅ 改了源码就要带测试：src 1 个，tests 1 个
-✅ 改动 92 行（建议 ≤ 400，大改先开 issue 讨论）
-❌ 没有提交密钥 / 本地配置文件：['.env.local']
-✅ PR 描述关联了 issue（Fixes #编号）
-✅ PR 描述有 ## What 段
-✅ PR 描述有 ## Why 段
-✅ PR 描述有 ## How to test 段
-共 11 项，3 项不通过，先修好再提 PR
+A 提交后，B 的快照读仍是：10
+写法一 卖出 2 件，库存 = 9（丢了一次更新）
+写法二 卖出 2 件，库存 = 8
+写法三 A 影响 1 行，B 影响 0 行（B 需要重试），库存 = 9

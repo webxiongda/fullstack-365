@@ -1,7 +1,0 @@
-无 token: 401
-伪造 token: 401
-alice 读 a1: {'name': '客服助手', 'cache_hit': False}
-alice 再读 a1: {'name': '客服助手', 'cache_hit': True}
-eve 跨租户读 a1: 404
-改名后缓存还在吗: False 再读: 售后助手
-又登录 4 次（前面已登录 2 次）: [401, 401, 401, 429]

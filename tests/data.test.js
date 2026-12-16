@@ -58,19 +58,21 @@ test('大图 HTML 的 div 开闭数量一致', () => {
 });
 
 test('面试提示词包含关键约束，目标公司和岗位是新路线', () => {
-  const s = INTERVIEW.system({ type: 'agent', round: 'r2', company: '小米', project: 'YokeAgent', level: '第 10 天' });
-  assert.ok(s.includes('一次只问一个问题') && s.includes('小米') && s.includes('YokeAgent') && s.includes('AI Agent'));
+  const s = INTERVIEW.system({ type: 'java', round: 'r2', company: '腾讯', project: 'YokeAgent', level: '第 10 天' });
+  assert.ok(s.includes('一次只问一个问题') && s.includes('腾讯') && s.includes('YokeAgent') && s.includes('资深全栈'));
   assert.ok(/总分：XX \/ 100/.test(INTERVIEW.SCORE_PROMPT));
-  assert.ok(INTERVIEW.TYPES.some(t => t.id === 'agent') && !INTERVIEW.TYPES.some(t => t.id === 'java'));
+  assert.ok(INTERVIEW.TYPES.some(t => t.id === 'java') && INTERVIEW.TYPES.some(t => t.id === 'python'));
 });
 
-test('新路线：开始日期是周一，阶段覆盖 52 周，计划里没有 Java 课', () => {
+test('新路线：开始日期是周一，阶段覆盖 52 周，Java + Python + Agent 都在计划里', () => {
   assert.strictEqual(new Date(PLAN.START + 'T00:00:00').getDay(), 1);
   const weeks = PLAN.PHASES.flatMap(p => Array.from({ length: p.weeks[1] - p.weeks[0] + 1 }, (_, i) => p.weeks[0] + i));
   assert.deepStrictEqual(weeks, Array.from({ length: 52 }, (_, i) => i + 1));
+  assert.strictEqual(PLAN.PHASES.length, 4, '四个季度四个阶段');
   const titles = PLAN.days.map(d => d.title + d.theme).join('|');
-  assert.ok(!/Java|Spring|JVM/.test(titles), '计划里还有 Java 课');
-  assert.ok(/LangGraph/.test(titles) && /MCP/.test(titles) && /FastAPI/.test(titles));
+  assert.ok(/Java|Spring|JVM/.test(titles), '计划里缺少 Java 课');
+  assert.ok(/Spring AI/.test(titles) && /RAG/.test(titles) && /Python/.test(titles) && /FastAPI/.test(titles) && /LangGraph/.test(titles) && /MCP/.test(titles));
+  assert.ok(!/武汉/.test(titles), '计划里还有旧城市');
 });
 
 test('已生成的课程从第 1 天开始连续，每天都有大图', () => {

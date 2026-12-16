@@ -1,9 +1,10 @@
-A 加锁: True
-B 加锁: False
-A 卡顿后 B 再加锁: True
-A 用 Lua 释放: False 当前持有者: token-B
-A 直接 DEL 后当前持有者: None ← B 的锁被误删了
-第 0 秒连发 7 次: 200 200 200 200 200 429 429
-第 6 秒: 429
-第 12 秒: 200
-另一个 IP: 200
+全表扫描找 id=99999：检查 100000 行，找到 1 行
+主键索引找 id=99999：找到 u99999，二叉树约比较 17 次，B+ 树只要 3 层
+范围查询 id BETWEEN 100 AND 104：[100, 101, 102, 103, 104]
+---- 联合索引 idx(city, age, name) ----
+WHERE city=? AND age=? AND name=?        type=ref   key=idx 用到[city, age, name]  需要回表
+WHERE city=? AND age>? AND name=?        type=range key=idx 用到[city, age]  需要回表
+WHERE age=? AND name=?                   type=ALL  key=NULL  （没有命中最左列）
+WHERE city=? AND name=?                  type=ref   key=idx 用到[city]  需要回表
+SELECT id,age WHERE city=?               type=ref   key=idx 用到[city]  Using index（覆盖索引）
+WHERE LEFT(city,1)='北'                   type=ALL  key=NULL  （列上用了函数，索引失效）

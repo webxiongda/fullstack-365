@@ -1,9 +1,6 @@
-temperature=0.2  平台=0.98  框架=0.02  工具=0.00  项目=0.00  香蕉=0.00
-temperature=1.0  平台=0.57  框架=0.26  工具=0.13  项目=0.05  香蕉=0.00
-temperature=2.0  平台=0.40  框架=0.27  工具=0.19  项目=0.11  香蕉=0.03
-top_k=2          平台=0.69  框架=0.31
-top_p=0.9        平台=0.60  框架=0.27  工具=0.13
-T=0.2 100 次采样: {'平台': 98, '框架': 2}
-T=1.0 100 次采样: {'平台': 57, '框架': 25, '工具': 13, '项目': 5}
-T=2.0 100 次采样: {'平台': 40, '框架': 27, '工具': 18, '项目': 12, '香蕉': 3}
-贪心解码: 平台
+/public/login token=null → 200 Controller 处理 /public/login，当前用户 null
+/api/orders token=null → 401 未登录
+/api/orders token=Bearer forged → 401 Token 无效或已过期
+/api/orders token=Bearer token-bear → 200 Controller 处理 /api/orders，当前用户 bear
+/admin/users token=Bearer token-bear → 403 无权限
+/admin/users token=Bearer token-admin → 200 Controller 处理 /admin/users，当前用户 admin

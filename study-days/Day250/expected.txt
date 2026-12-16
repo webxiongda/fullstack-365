@@ -1,6 +1,5 @@
-本次 Run 共 6 步，成本 0.1233 美元
-最贵的一步：第 6 步 0.0310 美元（占 25%）
-- 死循环：search_docs('退款 时效') 重复 4 次 → 加重复调用检测，第 2 次直接返回缓存并提示模型换思路
-- 上下文膨胀：第 2 步 read_page 返回约 10500 token，后面 4 步每步都重复带上 → 工具结果截断 / 摘要，原文放外部存储按需取
-- 每步 prompt 增量：[900, 10500, 800, 800, 800]
-修复后预估：4 步，0.0252 美元，下降 80%
+1 agent:yoke-dev git_push 使用 secret://github_token，Authorization: Bearer ghp_*** | ok | 7d0c1b534720
+2 agent:yoke-dev web_fetch 申请 secret://github_token | denied: web_fetch 无权使用 github_token | 9a8d3db733f2
+3 user:polarbear 审批通过 run-42 的 send_email | ok | 9b25dd1785eb
+校验: 完整，共 3 条
+篡改后校验: 第 2 条被篡改

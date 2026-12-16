@@ -1,11 +1,5 @@
-坏例子: 5 个问题
-  - 基础镜像要固定版本，别用 latest
-  - 密钥不能写进镜像，运行时用环境变量 / secrets 注入
-  - 先 COPY 依赖清单再装依赖，最后 COPY 源码，才能命中层缓存
-  - 没有 USER，容器会以 root 运行
-  - CMD 用 exec 格式 [...]，否则进程收不到 SIGTERM，无法优雅退出
-好例子: 0 个问题
-第 1 批启动: postgres, redis
-第 2 批启动: api, worker
-第 3 批启动: nginx
-被依赖但没写 healthcheck: 无
+SELECT * FROM user WHERE city = ? AND age >= ? ORDER BY age DESC  [深圳, 20]
+  fox 35
+  bear 30
+SELECT * FROM user WHERE name LIKE ?  [%bear%]
+  命中 2 条

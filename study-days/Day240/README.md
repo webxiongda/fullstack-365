@@ -1,20 +1,21 @@
-# Day 240 · 代码检索：AST、ripgrep 与 Repo Map
+# Day 240 · Human-in-the-loop：interrupt 与恢复
 
-> 第 35 周 · Coding Agent 原理 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-08-10（周二） ｜ 类型：课程日
+> 第 35 周 · LangGraph 生产化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-17（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 ast 模块从 Python 文件里抽出类和函数签名、统计跨文件引用，按问题给文件排序生成 Repo Map，并说清 ripgrep、AST、向量检索各适合找什么
+**今天学完你要能做到**：能用 interrupt 在危险工具执行前暂停图，等人审批后用 Command(resume=...) 走通"批准 / 拒绝"两条路径，并知道恢复时节点会从头重跑
 
-**为什么值得学**：Coding Agent 第一步就是"在几百个文件里找到该改的那几行"，找不准后面全白费；面试常问"大仓库怎么放进上下文"
+**为什么值得学**：企业 Agent 一定有删库、退款、发外部邮件这类不能让模型自己拍板的操作；Human-in-the-loop 是 YokeAgent 工具权限分级（第 18 周）真正落地的地方
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 代码检索的三层分别用什么？
-2. Repo Map 是什么，怎么排序？
+1. interrupt 和 Command(resume) 是怎么配合的？
+2. Human-in-the-loop 最容易踩的坑？
+3. interrupt() 和 interrupt_before 怎么选？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,59 +23,75 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| ripgrep（rg） | 极快的文本搜索命令，默认跳过 .gitignore 里的文件，支持 `--json` 输出，Coding Agent 的标配搜索工具 |
-| AST 抽象语法树 | 把源码解析成一棵结构树：哪里是类、哪里是函数、参数是什么。Python 自带 `ast` 模块 |
-| Repo Map | 整个仓库的"目录 + 签名摘要"：每个文件有哪些类、函数和签名，不含函数体，用很少的 token 让模型知道代码长什么样 |
-| 符号 symbol | 代码里有名字的东西：类、函数、方法、变量 |
-| tree-sitter | 支持几十种语言的增量语法解析器，Aider 等工具用它给多语言仓库做 Repo Map |
+| Human-in-the-loop | 人参与到 Agent 循环里：关键步骤停下来让人确认、修改或拒绝 |
+| interrupt(value) | 在节点里调用，图停在这里并把 value 抛给调用方（审批卡片要展示的内容） |
+| Command(resume=x) | 恢复图的输入：带着人给的答复 x 重新 invoke，节点里的 interrupt() 返回 x |
+| Command(goto, update) | 节点的返回值，同时"改状态 + 指定下一个节点"，用来按审批结果分流 |
+| 静态断点 | compile 时写 `interrupt_before=["tool"]`，每次跑到这个节点前都停，适合调试 |
+| __interrupt__ | invoke 的返回值里多出来的 key，里面是 Interrupt 对象列表，`.value` 就是你抛出的内容 |
 
-**结论**：找代码分三层：**知道名字用 ripgrep**（最快、最准），**想知道结构和调用关系用 AST**，**只知道意思不知道名字**（"处理断点续跑的地方"）才用向量检索或先让模型读 Repo Map 猜文件。实际 Coding Agent 的套路是：**Repo Map 给全局视野 → 模型猜关键词 → rg 精确定位 → 按行读片段**。
+**结论**：`interrupt()` 让图在节点内部暂停，状态存进 Checkpoint，调用方拿到 `__interrupt__`；之后哪怕过了一天、进程重启过，只要用同一个 thread_id 调 `invoke(Command(resume=答复))`，图就从这个节点**从头**重新执行，这一次 `interrupt()` 直接返回答复，继续往下走。以 langgraph==1.3.2 为准。
 
-**1. ripgrep：Agent 用得最多的工具**
+**1. 一次审批的完整时序**
 
 ```
-rg -n "def resume" --type py                 # 文件:行号:内容
-rg -n -C 2 "RunStore" src/                     # 带前后 2 行上下文
-rg --json "TODO" | head                        # 机器可读，Agent 工具里解析这个
-rg -l "load\(" -g '!tests/*'                  # 只列文件名，排除 tests
+invoke(输入, thread=t-yes)
+  llm 节点：假模型决定调 drop_table
+  approve 节点：interrupt({...})  → 图暂停，Checkpoint 记下 next=('approve',)
+  返回 {"__interrupt__": [Interrupt(value={...})]}   ← 前端把它渲染成审批卡片
+
+……人点了"批准"（可能是第二天，进程已经重启）……
+
+invoke(Command(resume={"approved": True}), thread=t-yes)
+  approve 节点从第一行重新执行，interrupt() 这次直接返回 {"approved": True}
+  return Command(goto="run_tool") → run_tool 执行 → 结束
 ```
 
-给 Agent 包成工具时：结果条数设上限（比如 50 条），超过时告诉模型"共 312 条，只显示前 50，请缩小关键词"；每行截断到 200 字符，防止压缩过的 JS 一行几万字。今天的代码没有调用 rg（避免依赖本机安装），第 244 天用 `git grep` 演示同样的效果。
+**2. 最重要的坑：恢复时节点从头重跑**
 
-**2. AST：拿到结构而不是文本**
+今天代码里 `approve 节点进入次数: 4`：两个 thread，每个都是"暂停进入一次 + 恢复再进入一次"。所以 interrupt **之前**的代码会执行两遍。规则：
 
-- `ast.parse(src)` 得到模块树，`tree.body` 是顶层语句；`ast.ClassDef`、`ast.FunctionDef` 就是类和函数（异步函数是 `ast.AsyncFunctionDef`，今天的示例没处理，作业里补上）。
-- `ast.unparse(f.args)` 把参数节点还原成源码文本，得到 `self, run_id: str` 这样的签名；`ast.get_docstring(f)` 取文档字符串。
-- `ast.walk(tree)` 遍历所有节点，收集 `ast.Name`（直接用名字）和 `ast.Attribute`（`self.store.load` 里的 load）就能粗略知道"这个文件用到了哪些符号"。
+- interrupt 前面不要放副作用（写库、发消息、计费），要做就拆成独立节点放在审批节点之后。
+- 一个节点里有多个 interrupt 时，恢复值按**调用顺序**匹配，所以不要用 if 让 interrupt 的个数和顺序在两次执行间变化。
+- 不要用 `except Exception` 包住 interrupt：它是靠抛 `GraphInterrupt`（Exception 的子类）实现的，被你吞掉图就不会暂停。
+- interrupt 的 value 和 resume 的值都要能 JSON 序列化，因为要存进 Checkpoint、传给前端。
+- 必须配 checkpointer。不配的话 invoke 也会返回 `__interrupt__`，但状态没地方存，之后无法恢复。
 
-**3. Repo Map 怎么排序**：仓库太大时 Map 也放不下，要挑最相关的文件。今天代码的打分是 **被引用次数 + 2 × 命中关键词数**：
+**3. 三种审批动作**
 
-| 文件 | 被引用 | 命中关键词 | 得分 |
-| --- | --- | --- | --- |
-| yoke/store.py | 3（RunStore、save、load 被 runner 用到） | load、state | 3 + 4 = 7 |
-| yoke/api.py | 0 | resume | 0 + 2 = 2 |
-| yoke/runner.py | 2（Runner、step 被 api 用到） | 无 | 2 + 0 = 2 |
-| yoke/tools.py | 1 | 无 | 1 |
-
-得分相同时按文件名排序，保证输出稳定。Aider 的做法更完整：用 tree-sitter 抽定义和引用，建文件之间的引用图，跑类似 PageRank 的排序，再按 token 预算裁剪（以 Aider 当前文档为准）。思路一样：**被很多地方用到的核心文件、和问题相关的文件优先**。
-
-**4. 三种检索怎么选**
-
-| 方式 | 擅长 | 短板 |
+| 动作 | resume 值 | 节点里怎么处理 |
 | --- | --- | --- |
-| ripgrep 文本搜索 | 知道函数名、报错信息、配置键 | 不懂同义词和结构；名字起得乱就找不到 |
-| AST / 符号索引 | "谁调用了 load"、签名、继承关系 | 每种语言要单独解析；动态调用（getattr）看不到 |
-| 向量检索 | 只知道意思："重试逻辑在哪" | 要建索引、代码改了要更新；对精确名字反而不如 rg |
+| 批准 | `{"approved": True}` | `Command(goto="run_tool")` |
+| 拒绝 | `{"approved": False, "reason": "..."}` | 把原因写进状态或回传给模型，让它换方案；今天代码直接结束 |
+| 改参数后批准 | `{"approved": True, "args": {...}}` | `Command(goto="run_tool", update={"args": 新参数})` |
 
-面试时可以说：代码检索我**优先用 rg 和符号索引**，向量检索只做补充。原因是代码有精确的名字，报错堆栈里直接带文件和行号，文本搜索的准确率很高；向量索引还要处理"代码一改索引就过期"的问题。
+**4. 动态 interrupt 和静态断点**
 
-**5. 常见坑**：rg 没排除 `node_modules`、构建产物（它默认读 .gitignore，但没提交 .gitignore 的仓库要自己加 `-g`）；Repo Map 里放了函数体，token 翻几倍；只按关键词排序，漏掉被大量引用的核心文件；AST 解析遇到语法错误直接崩，要 try 住并退回文本搜索。
+|  | interrupt() | interrupt_before / after |
+| --- | --- | --- |
+| 写在哪 | 节点代码里，可以按条件触发（只有危险工具才停） | compile 参数，到这个节点一律停 |
+| 能带数据给人看吗 | 能，value 任意 JSON | 不能，只能自己去读 State |
+| 适合 | 生产里的人工审批 | 调试、单步执行 |
 
-**前端类比**：Repo Map 很像 **.d.ts 声明文件**：只有类型和签名，没有实现，TS 靠它就知道一个库怎么用；AST 就是你用过的 Babel / ESLint 插件里那棵树，`ast.walk` 相当于 `traverse`。
+**5. 接到 API 上（参考）**
 
-**在 YokeAgent 里**：YokeDev 的 `repo_map` 工具在任务开始时生成一次并缓存（按 commit 做 key），模型第一轮只拿到 Map 和用户问题；之后用 `search_code` 精确定位、`read_file` 按行读，整个过程的上下文控制在几千 token 以内。
+```
+@router.post("/runs/{run_id}/approval")
+async def decide(run_id: str, body: Decision, user = Depends(require_perm("run:approve"))):
+    cfg = {"configurable": {"thread_id": run_id}}
+    snap = await app.aget_state(cfg)
+    if not snap.interrupts:
+        raise HTTPException(409, "这个任务当前没有待审批的操作")   # 防重复点击
+    await app.ainvoke(Command(resume=body.model_dump()), cfg)   # 真实项目丢给 Worker 执行
+```
 
-**面试这样答：**大仓库不能整个塞进上下文，我分三层检索：先给模型一份 Repo Map，用 AST 抽出每个文件的类和函数签名，不含函数体，按被引用次数和与问题的相关度排序，按 token 预算裁剪；模型据此猜出关键词，再用 ripgrep 精确定位到文件和行号；最后按行读片段。向量检索只在"只知道意思不知道名字"时补充，因为代码有精确名字，文本搜索更准，向量索引还有随代码变化过期的问题。
+注意 409：用户连点两次"批准"，第二次时任务已经不在审批状态了，要拒绝，不能再 resume 一次。
+
+**前端类比**：像 `await` 一个永远不会自己 resolve 的 Promise，resolve 函数被存进了数据库，审批人点按钮时才调用它；区别是 LangGraph 恢复时会把整个节点函数重跑一遍。
+
+**在 YokeAgent 里**：Tool Registry 里标记为"危险"的工具，执行前统一经过 approve 节点；前端的待审批列表就是查所有 `interrupts` 不为空的 run。
+
+**面试这样答：**我在危险工具执行前放一个审批节点，节点里调用 interrupt 把工具名和参数抛给前端，图暂停并把状态存进 Checkpoint。审批人操作后，后端用同一个 thread_id 调 invoke(Command(resume=决定))，节点从头重新执行，这次 interrupt 直接返回决定，再用 Command(goto=...) 分流到执行或结束。要注意三点：恢复时节点会重跑，所以 interrupt 前不能有副作用；不能用 except Exception 吞掉中断；接口要校验当前确实处于待审批状态，防止重复审批。
 
 ## 代码：一行一行敲
 
@@ -84,7 +101,7 @@ rg -l "load\(" -g '!tests/*'                  # 只列文件名，排除 tests
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day240_repo_map.py` | **你的练习文件**，从空行开始自己敲 |
+| `day142_interrupt_approval.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -95,132 +112,132 @@ node study-days/day.js 240 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day240_repo_map.py
+uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langgraph-checkpoint-sqlite==3.2.0 python day142_interrupt_approval.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 21 | `def sig()` |
-| 27 | `def outline()` |
-| 39 | `def used_names()` |
+| 12 | `class State` |
+| 21 | `def fake_llm()` |
+| 26 | `def approve()` |
+| 34 | `def run_tool()` |
 
-### 分段参考（共 8 段，建议每段敲完保存一次）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～5 行
 
 ```python
-# Repo Map：用 ast 抽出每个文件的类 / 函数签名，统计"谁被引用得多"，按问题挑最相关的文件塞进上下文
-import ast
+# Human-in-the-loop：危险工具执行前 interrupt 暂停，人审批后用 Command(resume=...) 恢复
+import sqlite3
 import tempfile
-from collections import Counter
 from pathlib import Path
+from typing import TypedDict
 ```
 
-#### 第 2 段 · 原文件第 7～18 行
+#### 第 2 段 · 原文件第 7～9 行
 
 ```python
-REPO = {
-    "yoke/store.py": "class RunStore:\n    def save(self, run_id: str, state: dict) -> None:\n"
-                     "        '''保存运行状态'''\n    def load(self, run_id: str) -> dict:\n        return {}\n",
-    "yoke/tools.py": "def run_tool(name: str, args: dict, timeout: float = 30) -> str:\n"
-                     "    '''执行工具，超时抛错'''\n    return ''\n",
-    "yoke/runner.py": "from yoke.store import RunStore\nfrom yoke.tools import run_tool\n\n"
-                      "class Runner:\n    def __init__(self) -> None:\n        self.store = RunStore()\n"
-                      "    def step(self, run_id: str) -> None:\n        state = self.store.load(run_id)\n"
-                      "        run_tool('search', state)\n        self.store.save(run_id, state)\n",
-    "yoke/api.py": "from yoke.runner import Runner\n\ndef resume(run_id: str) -> None:\n"
-                   "    Runner().step(run_id)\n",
-}
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 ```
 
-#### 第 3 段 · 原文件第 21～24 行
+#### 第 3 段 · 原文件第 12～15 行
 
 ```python
-def sig(f: ast.FunctionDef) -> str:
-    ret = f" -> {ast.unparse(f.returns)}" if f.returns else ""
-    doc = ast.get_docstring(f)
-    return f"def {f.name}({ast.unparse(f.args)}){ret}" + (f"  # {doc}" if doc else "")
+class State(TypedDict):
+    tool: str
+    args: dict
+    result: str
 ```
 
-#### 第 4 段 · 原文件第 27～36 行
+#### 第 4 段 · 原文件第 18 行
 
 ```python
-def outline(tree: ast.Module) -> list[str]:
-    # 只留"签名 + 文档首行"，函数体全部丢掉：上下文能省一大半
-    out = []
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            out.append(f"class {node.name}:")
-            out += ["    " + sig(f) for f in node.body if isinstance(f, ast.FunctionDef)]
-        elif isinstance(node, ast.FunctionDef):
-            out.append(sig(node))
-    return out
+ENTER = {"approve": 0}  # 记录审批节点被进入了几次
 ```
 
-#### 第 5 段 · 原文件第 39～41 行
+#### 第 5 段 · 原文件第 21～23 行
 
 ```python
-def used_names(tree: ast.Module) -> set[str]:
-    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-    return names | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+def fake_llm(state: State) -> dict:
+    # 假模型：固定决定调用危险工具 drop_table
+    return {"tool": "drop_table", "args": {"table": "orders_2023"}}
 ```
 
-#### 第 6 段 · 原文件第 44～49 行
+#### 第 6 段 · 原文件第 26～31 行
 
 ```python
-with tempfile.TemporaryDirectory() as d:
-    root = Path(d)
-    for rel, src in REPO.items():
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text(src)
-    trees = {p.relative_to(root).as_posix(): ast.parse(p.read_text()) for p in sorted(root.rglob("*.py"))}
+def approve(state: State) -> Command:
+    ENTER["approve"] += 1  # 注意：恢复时这个节点会从头再跑一遍
+    decision = interrupt({"question": "允许执行危险工具吗？", "tool": state["tool"], "args": state["args"]})
+    if decision["approved"]:
+        return Command(goto="run_tool")
+    return Command(goto=END, update={"result": f"已拒绝：{decision['reason']}"})
 ```
 
-#### 第 7 段 · 原文件第 51～61 行
+#### 第 7 段 · 原文件第 34～35 行
 
 ```python
-defines = {}                                           # 符号 -> 定义它的文件
-for rel, t in trees.items():
-    for n in ast.walk(t):
-        if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and not n.name.startswith("_"):
-            defines.setdefault(n.name, rel)
-refs = Counter()                                       # 文件被其他文件引用的次数
-for rel, t in trees.items():
-    for name in used_names(t):
-        if name in defines and defines[name] != rel:
-            refs[defines[name]] += 1
-print("引用次数:", sorted(refs.items(), key=lambda kv: (-kv[1], kv[0])))
+def run_tool(state: State) -> dict:
+    return {"result": f"已执行 {state['tool']}({state['args']['table']})"}
 ```
 
-#### 第 8 段 · 原文件第 63～72 行
+#### 第 8 段 · 原文件第 38～44 行
 
 ```python
-query = "断点续跑时 load 状态失败"
-keywords = ["load", "resume", "state"]                 # 真实项目由模型或分词从 query 里抽
-score = {rel: refs[rel] + 2 * sum(k in "\n".join(outline(t)) for k in keywords) for rel, t in trees.items()}
-ranked = sorted(score, key=lambda r: (-score[r], r))
-print("相关度:", [(r, score[r]) for r in ranked])
-print(f"--- Repo Map（问题：{query}，只放前 2 个文件）---")
-for rel in ranked[:2]:
-    print(rel)
-    for line in outline(trees[rel]):
-        print("  " + line)
+g = StateGraph(State)
+g.add_node("llm", fake_llm)
+g.add_node("approve", approve, destinations=("run_tool", END))
+g.add_node("run_tool", run_tool)
+g.add_edge(START, "llm")
+g.add_edge("llm", "approve")
+g.add_edge("run_tool", END)
+```
+
+#### 第 9 段 · 原文件第 46～48 行
+
+```python
+db = Path(tempfile.mkdtemp()) / "hitl.sqlite"
+conn = sqlite3.connect(db, check_same_thread=False)
+app = g.compile(checkpointer=SqliteSaver(conn))
+```
+
+#### 第 10 段 · 原文件第 50～54 行
+
+```python
+for tid in ["t-yes", "t-no"]:
+    out = app.invoke({"tool": "", "args": {}, "result": ""}, {"configurable": {"thread_id": tid}})
+    intr = out["__interrupt__"][0]
+    print(tid, "暂停，等待审批:", intr.value["tool"], intr.value["args"])
+    print(tid, "next =", app.get_state({"configurable": {"thread_id": tid}}).next)
+```
+
+#### 第 11 段 · 原文件第 56～63 行
+
+```python
+# 审批人第二天才点按钮：重新编译图（模拟重启），同一个 thread_id 恢复
+app2 = g.compile(checkpointer=SqliteSaver(conn))
+yes = app2.invoke(Command(resume={"approved": True}), {"configurable": {"thread_id": "t-yes"}})
+no = app2.invoke(Command(resume={"approved": False, "reason": "生产表不能删"}), {"configurable": {"thread_id": "t-no"}})
+print("t-yes 结果:", yes["result"])
+print("t-no 结果:", no["result"])
+print("approve 节点进入次数:", ENTER["approve"])
+conn.close()
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-引用次数: [('yoke/store.py', 3), ('yoke/runner.py', 2), ('yoke/tools.py', 1)]
-相关度: [('yoke/store.py', 7), ('yoke/api.py', 2), ('yoke/runner.py', 2), ('yoke/tools.py', 1)]
---- Repo Map（问题：断点续跑时 load 状态失败，只放前 2 个文件）---
-yoke/store.py
-  class RunStore:
-      def save(self, run_id: str, state: dict) -> None  # 保存运行状态
-      def load(self, run_id: str) -> dict
-yoke/api.py
-  def resume(run_id: str) -> None
+t-yes 暂停，等待审批: drop_table {'table': 'orders_2023'}
+t-yes next = ('approve',)
+t-no 暂停，等待审批: drop_table {'table': 'orders_2023'}
+t-no next = ('approve',)
+t-yes 结果: 已执行 drop_table(orders_2023)
+t-no 结果: 已拒绝：生产表不能删
+approve 节点进入次数: 4
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -229,88 +246,105 @@ yoke/api.py
 
 ```python
 # 运行今天的代码
-print("引用次数:", ...)  # yoke/store.py 被引用几次？
+print("approve 节点进入次数:", ENTER["approve"])
 ```
 
-- A. 1
-- B. 2
-- C. 3
+- A. 2
+- B. 4
+- C. 6
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。runner.py 用到了 RunStore、load、save 三个 store.py 里定义的符号，所以是 3。
+**正确答案：B**。两个 thread，每个都在暂停时进入一次、恢复时从头再进入一次，共 4 次。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 输出的 Repo Map 里，为什么 yoke/api.py 排在 yoke/runner.py 前面？
+```python
+# t-yes 暂停后
+app.get_state({"configurable": {"thread_id": "t-yes"}}).next
+```
 
-- A. api.py 得分更高
-- B. 两者都是 2 分，同分时按文件名排序
-- C. api.py 被引用更多
+- A. ()
+- B. ('run_tool',)
+- C. ('approve',)
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。api.py 命中 resume 得 2 分，runner.py 被引用 2 次也是 2 分；排序 key 是 (-得分, 文件名)，a 在 r 前面。
+**正确答案：C**。图停在 approve 节点里面，这个节点还没完成，所以 next 仍然是 approve，恢复时从它开始。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-用户说"报错 KeyError: run_id 出现在 store.py 第 42 行"，Agent 第一步最合适的是？
+```python
+def approve(state):
+    try:
+        ok = interrupt({"tool": "drop_table"})
+    except Exception:
+        ok = False
+    ...
+# 这样写会怎样？
+```
 
-- A. 对整个仓库做向量检索
-- B. 直接按文件和行号读那一段，再用 rg 搜 run_id 的其他用法
-- C. 把整个仓库读进上下文
+- A. 和不写 try 一样，正常暂停
+- B. 图不会暂停，ok 直接变成 False
+- C. 编译时报错
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。有精确位置和名字时，按行读 + 文本搜索最准最省，向量检索在这里没有优势。
+**正确答案：B**。interrupt 通过抛 GraphInterrupt 实现，它是 Exception 的子类，被 except 吞掉后图就不会暂停。
 
 </details>
 
 ### 4. 先作答
 
-Repo Map 里为什么只放签名不放函数体？
+下面哪段代码放在 interrupt() 之前最危险？
 
-- A. 函数体是机密
-- B. 签名就能让模型判断该看哪个文件，函数体会让 token 成倍增加，需要时再按行读
-- C. ast 拿不到函数体
+- A. 读取 state["tool"] 拼审批文案
+- B. 调用支付接口预扣款
+- C. 计算参数的哈希用于展示
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Map 的作用是全局视野，细节按需读取，和 .d.ts 只放声明是一个道理。
+**正确答案：B**。恢复时节点从头重跑，interrupt 前的扣款会执行两次；只读操作重跑没有问题。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 代码检索的三层分别用什么？</summary>
+<details><summary>1. interrupt 和 Command(resume) 是怎么配合的？</summary>
 
-知道名字用 ripgrep；要结构和调用关系用 AST / 符号索引；只知道意思才用向量检索。实际流程是 Repo Map → 猜关键词 → rg 定位 → 按行读。
+interrupt(value) 让图在节点里暂停并把 value 交给调用方，状态存进 Checkpoint；用同一个 thread_id 调 invoke(Command(resume=x))，节点从头重跑，interrupt 这次直接返回 x。
 
 </details>
 
-<details><summary>2. Repo Map 是什么，怎么排序？</summary>
+<details><summary>2. Human-in-the-loop 最容易踩的坑？</summary>
 
-每个文件的类、函数签名摘要，不含函数体；按被引用次数（核心文件）和与问题的相关度打分，按 token 预算裁剪。
+恢复时节点从头重跑，interrupt 前的副作用会执行两次；except Exception 会吞掉中断；没配 checkpointer 无法恢复；接口不校验状态会被重复审批。
+
+</details>
+
+<details><summary>3. interrupt() 和 interrupt_before 怎么选？</summary>
+
+interrupt() 写在节点里、可按条件触发、能带数据给审批人，用于生产审批；interrupt_before 是编译参数、到节点一律停，用于调试。
 
 </details>
 
 ## 动手任务
 
-改今天的代码：① `outline` 支持 `ast.AsyncFunctionDef`，在 REPO 里加一个 `async def stream(run_id: str)` 验证能显示；② 加一个 `find_callers(symbol)`，返回所有用到该符号的"文件:行号"（用 `node.lineno`）；③ 给 Repo Map 加 token 预算：每行按"字符数 ÷ 4"估算，超过 60 token 就停止输出并打印"已省略 N 个文件"。交付：代码 + 输出。
+在今天代码基础上：① 增加"改参数后批准"：resume 值为 `{"approved": True, "args": {"table": "orders_2023_bak"}}` 时，用 `Command(goto=..., update=...)` 把新参数写进状态再执行；② 在 approve 节点里 interrupt 之前加一行 `print("发送审批通知")`，跑一遍数一数打印了几次，再把通知挪到一个独立的 `notify` 节点里，确认只打印一次；③ 写一个 `pending(app, thread_ids)` 函数，返回所有待审批的 thread 和工具名。交付：代码 + 输出截图。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Coding Agent 的代码检索：ripgrep、Python ast 抽签名、按引用次数和关键词给文件排序生成 Repo Map（粘贴代码和输出）。请你扮演面试官追问：一个 5000 个文件的 monorepo 怎么给模型提供上下文、Repo Map 什么时候需要重新生成、动态调用 AST 看不到怎么办、什么时候值得上向量检索。一次一个问题，只指出问题和给提示，不要替我回答。
+我在学 LangGraph 的 Human-in-the-loop：用 interrupt 暂停、Command(resume=...) 恢复，代码在下面。请你当 Code Reviewer，专门找我这段代码在生产环境会出的问题（重复执行、重复审批、审批超时、多个 interrupt 顺序等）。每次只指出一个问题并问我打算怎么改，等我回答后再点评，不要直接给出修改后的代码。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 240 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

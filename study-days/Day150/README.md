@@ -1,21 +1,20 @@
-# Day 150 · 记忆写入策略与遗忘
+# Day 150 · 忠实度与答案相关性：LLM-as-Judge
 
-> 第 22 周 · Agent Memory ｜ 阶段 P3 · Agent 核心
-> 日期：2027-05-12（周三） ｜ 类型：课程日
+> 第 22 周 · RAG 评测与优化 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-19（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能实现记忆写入的"守门"（值不值得记、敏感信息不记、去重、冲突覆盖），并用"重要度 × 时间衰减 + 访问加分"做自动遗忘
+**今天学完你要能做到**：能用 LLM-as-Judge 算忠实度和答案相关性：拆结论、逐条评审、解析 JSON、处理坏输出，并说清评审模型的偏差和校准方法
 
-**为什么值得学**：记忆系统最常见的失败是"什么都记"：存满闲聊和过期信息，检索全是噪音还泄露隐私；写入策略和遗忘是面试官区分"做过"和"看过"的题
+**为什么值得学**：检索指标只能说明"资料找对了"，答案有没有编、有没有跑题要靠生成指标；M22 要交忠实度数字，面试也常问"LLM 当评委靠谱吗"
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 记忆写入前要过哪几道检查？
-2. 热路径写入和后台写入怎么选？
-3. 记忆怎么遗忘？
+1. 忠实度怎么算？
+2. LLM-as-Judge 有哪些偏差，怎么让它可信？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,76 +22,51 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 写入守门 | 写入前先判断：是不是稳定的事实或偏好、有没有敏感信息、是不是已经记过 |
-| 热路径写入 | 对话过程中由 Agent 调一个 `save_memory` 工具当场写，用户能立刻看到效果 |
-| 后台写入 | 会话结束后由异步任务（第 8 周的任务队列）统一抽取、去重、合并，不拖慢回答 |
-| 冲突覆盖 | 同一个 key 来了新值（以前喜欢 TS，现在说更喜欢 Python），用新的覆盖旧的，旧值留历史 |
-| 时间衰减 | 分数随"多久没用到"按半衰期变小，30 天没用到分数减半 |
-| pinned | 用户明确要求"记住"的，固定不参与自动遗忘 |
+| LLM-as-Judge | 用一个大模型按评分规则给另一个模型的输出打分 |
+| 忠实度 faithfulness | 答案里的结论有几成能被给定资料支持，衡量有没有编 |
+| 答案相关性 answer relevancy | 答案是不是在回答这个问题，衡量有没有跑题 |
+| 结论拆分 claim | 把答案拆成一条条能单独判断对错的陈述 |
+| 评分规则 rubric | 写给评审模型的打分标准，越具体越稳定 |
+| 一致率 | 评审模型和人工标注结果相同的比例，用来校准评审 |
 
-**结论**：记忆不是聊天记录的备份。写入时**先过守门**：闲聊不记、敏感信息不记、重复的只加重要度、冲突的用新值覆盖；之后每条记忆有一个分数 = **重要度 × 0.5^(多久没用 / 半衰期) + 访问加分**，定期清理低于阈值的，用户明确要求记住的不删。
+**结论**：**忠实度 = 被资料支持的结论数 / 结论总数**，衡量幻觉；**答案相关性**衡量答非所问。两者都用 LLM 评审，但评审本身会出错，所以要：二元判断而不是 1～10 打分、给明确规则、输出 JSON 并校验、解析失败按不通过算、定期和人工标注对一致率。
 
-**1. 今天代码的 7 条消息分别发生了什么**
+**1. 忠实度怎么算（今天代码）**
 
-| 消息 | 结果 | 规则 |
+1. **拆结论**：把答案按句拆成 3 条。真实项目里让 LLM 拆，因为一句话可能包含两个结论。
+2. **逐条评审**：每条结论 + 资料发给评审模型，问"资料是否支持这条结论"，只能回答 supported / unsupported。
+3. **算分**：今天 3 条里"赠送优惠券"资料没提，忠实度 = 2/3 = 0.67。
+
+注意第 2 条结论的评审输出带了 markdown 围栏 ```` ```json ````，第 3 条第一次输出了"好的，我认为……"这种非 JSON。代码先剥围栏再解析，解析失败重试一次，还失败就**按不通过算**。评审出错时宁严勿松，不然坏输出会把分数抬高。真实项目里用第 18 周的结构化输出（JSON Schema）能大幅减少格式问题。
+
+**2. 答案相关性怎么算**：Ragas 的做法是让模型**根据答案反推几个问题**，再算这些问题和原问题的 Embedding 相似度平均值。答案切题，反推出来的问题就和原问题很像。今天代码里切题答案得 0.623，跑题答案得 0.141。注意它**不管答案对不对**，只管切不切题，所以要和忠实度一起看。
+
+**3. 四个常用的 RAG 指标（Ragas 的分法）**
+
+| 指标 | 输入 | 回答的问题 |
 | --- | --- | --- |
-| 今天天气不错哈哈 | 跳过 | 抽不出稳定事实 |
-| 我喜欢用TypeScript | 新增 pref.lang | 偏好，重要度 0.8 |
-| 我的手机号是13800138000 | 跳过 | 敏感信息不进长期记忆 |
-| 我在武汉工作 | 新增 profile.city | 稳定事实 |
-| 我喜欢用TypeScript（第二次） | 去重，重要度升到 0.9 | 重复提到说明更重要 |
-| 记住周报每周五发 | 新增 note，pinned | 用户明确要求 |
-| 我更喜欢用Python | 覆盖 pref.lang | 同 key 新值，以新为准 |
+| Context Recall | 标准答案 + 检索片段 | 需要的资料都找到了吗 |
+| Context Precision | 问题 + 检索片段 | 找到的资料里有用的排在前面吗 |
+| Faithfulness | 答案 + 检索片段 | 答案有没有编 |
+| Answer Relevancy | 问题 + 答案 | 答案有没有跑题 |
 
-60 天后：pref.lang 被覆盖后一直没用到，0.8 × 0.25 = 0.20，低于 0.3 被忘掉；profile.city 在第 50 天被用过一次，只"老"了 10 天，还加了访问分，0.61 留下；note 分数 0.23 也低于阈值，但它是 pinned，不删。
+有标准答案时，还可以加**正确性**（答案和标准答案是否一致）。忠实度高不代表正确：资料本身过期了，答案忠实于资料也是错的。
 
-**2. 热路径还是后台**
+**4. 评审模型的偏差和对策**
 
-|  | 热路径（save_memory 工具） | 后台（会话结束后异步抽取） |
+| 偏差 | 表现 | 对策 |
 | --- | --- | --- |
-| 时效 | 当场生效，下一句就能用 | 有延迟，通常下次对话才生效 |
-| 回答时延 | 多一次工具调用，变慢 | 不影响 |
-| 质量 | 模型边聊边判断，容易记多或记错 | 能看完整段对话，去重合并更准 |
-| 适合 | 用户明说"记住" | 从对话里归纳偏好和经验 |
+| 打分漂移 | 1～10 分时同一答案这次 7 分下次 8 分 | 改成二元判断或 3 档，temperature 设 0 |
+| 位置偏差 | 两两比较时偏爱放在前面的 | 交换顺序各评一次，两次一致才算 |
+| 长度偏差 | 偏爱更长、更"完整"的答案 | 规则里写明"长度不加分" |
+| 自我偏好 | 偏爱同一家族模型生成的答案 | 评审用不同厂商或更强的模型 |
+| 随机性 | 边界情况结果摇摆 | 评 3 次取多数（今天代码的投票） |
 
-推荐两者结合：用户明说的走热路径、标 pinned；其他的交给后台任务批量处理。
+**5. 评审也要被评测**：抽 50～100 条让人工标注，算评审模型和人的一致率，低于 85%～90% 就改规则或换模型。规则改了要重新对一致率。评审成本也不低：每题拆出 3～5 条结论，每条一次调用，用便宜模型做初筛、只把边界情况交给强模型。
 
-**3. 用模型做守门（真实项目写法，参考）**
+**在 YokeAgent 里**：评测脚本里的 Judge 走模型网关（第 19 周），固定评审模型和 Prompt 版本，报告里写明"评审模型 + Prompt 版本 + 一致率"，换评审模型时先重测一致率。
 
-```
-class MemoryDecision(BaseModel):          # 第 10 周的结构化输出
-    should_write: bool
-    kind: Literal["semantic", "episodic", "procedural"]
-    key: str = Field(description="稳定的 key，如 pref.lang、profile.city")
-    value: str
-    importance: float = Field(ge=0, le=1)
-    reason: str
-
-# prompt 要写清：只记跨会话仍然成立的事实、偏好、经验；不记一次性问题、情绪、
-# 第三方的隐私、手机号 / 身份证 / 密钥；已有记忆列表一并给出，让模型决定新增还是更新
-```
-
-把"已有记忆"一起给模型，它才能判断是新增、更新还是重复。这一步的成本可以用小模型（第 34 周的模型路由）。
-
-**4. 遗忘的几种方式**
-
-- **TTL**：情景记忆设 90 天过期，到期直接删。LangGraph 的 `store.put(..., ttl=分钟数)` 支持这个（1.3.2 的 put 有 ttl 参数）。
-- **衰减分数**：今天的写法，参考了 Generative Agents 论文里"近因 × 重要度 × 相关性"的打分思路。
-- **容量上限**：每个用户最多 500 条，超出时删分数最低的，类似 LRU。
-- **合并压缩**：10 条零散的"喜欢简洁回答"合并成一条画像字段（明天讲）。
-
-**5. 坑**
-
-- **覆盖不留历史**：用户说"我搬到北京了"，直接覆盖城市没问题；但如果是模型理解错了，没有历史就无法回滚。覆盖时把旧值写进历史表。
-- **访问加分太大**：一条错误记忆被检索得越多就越"长寿"，越删不掉。加分要有上限。
-- **遗忘只删主表**：向量索引、缓存里还有，检索还能召回（第 152 天细讲）。
-- **敏感信息正则只是兜底**：正则挡不住"我的身份证尾号是……"这种说法，模型守门和正则要一起用。
-
-**前端类比**：像浏览器的 HTTP 缓存策略：不是什么都缓存（Cache-Control: no-store 对应敏感信息不记），有过期时间（TTL），容量满了按最近最少使用淘汰（LRU），用户能一键清除。
-
-**在 YokeAgent 里**：对话结束后投递一个 `extract_memories(run_id)` 任务，用小模型输出 MemoryDecision 列表；每天凌晨跑一次遗忘任务，删掉分数低于阈值且不是 pinned 的记忆。
-
-**面试这样答：**记忆不能什么都存，我在写入前做守门：只记跨会话稳定的事实、偏好和经验，闲聊、一次性问题和敏感信息不记；已有记忆一起给模型，让它判断新增、更新还是重复，重复的提高重要度，冲突的用新值覆盖并保留历史。用户明说"记住"的走热路径并固定，其他的会话结束后异步抽取。遗忘用 TTL 加衰减分数：重要度乘以按半衰期衰减的系数再加访问分，低于阈值定期清理，删除时向量索引一起删。
+**面试这样答：**生成质量我主要看忠实度和答案相关性。忠实度是把答案拆成独立结论，逐条让评审模型判断资料是否支持，支持数除以总数；相关性是让模型根据答案反推问题，算和原问题的相似度。LLM 评审有打分漂移、位置偏差、长度偏差和自我偏好，所以我用二元判断、temperature 0、明确规则、JSON 输出并校验，解析失败按不通过算，评审用不同厂商的模型，边界情况多次投票。最重要的是用人工标注集校准，一致率达标才信它的分数。
 
 ## 代码：一行一行敲
 
@@ -102,7 +76,7 @@ class MemoryDecision(BaseModel):          # 第 10 周的结构化输出
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day150_write_and_forget.py` | **你的练习文件**，从空行开始自己敲 |
+| `day94_llm_judge.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -113,157 +87,141 @@ node study-days/day.js 150 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day150_write_and_forget.py
+python day94_llm_judge.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 8 | `def fake_extract()` |
-| 22 | `class Mem` |
-| 32 | `class MemoryStore` |
-| 33 | `def __init__()` |
-| 37 | `def write()` |
-| 50 | `def score()` |
-| 54 | `def recall()` |
-| 60 | `def forget()` |
+| 21 | `def fake_judge()` |
+| 24 | `def parse_verdict()` |
+| 31 | `def judge_claim()` |
+| 39 | `def embed()` |
+| 46 | `def answer_relevancy()` |
 
 ### 分段参考（共 11 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 记忆写入策略（值不值得记、去重、冲突覆盖）+ 遗忘（重要度 × 时间衰减 + 访问加分）
-import re
-from dataclasses import dataclass
+# LLM-as-Judge：忠实度（答案里的每条结论是否被资料支持）+ 答案相关性（答案是否在回答这个问题）
+import hashlib, json, math, re
+from collections import Counter
 ```
 
-#### 第 2 段 · 原文件第 5 行
+#### 第 2 段 · 原文件第 5～7 行
 
 ```python
-DAY, NOW = 86400, 1_700_000_000  # 固定时钟，输出可复现
+CONTEXT = "[1] VIP 用户 30 天内可退款。[2] 退款原路退回，5 个工作日内到账。"
+QUESTION = "VIP 退款多久到账？"
+ANSWER = "VIP 用户 30 天内可以退款。退款 5 个工作日内到账。退款会额外赠送优惠券。"
 ```
 
-#### 第 3 段 · 原文件第 8～18 行
+#### 第 3 段 · 原文件第 9～12 行
 
 ```python
-def fake_extract(msg: str) -> dict | None:
-    # 假模型：把一句话抽取成 {key, value, importance}，抽不出稳定事实就返回 None
-    rules = [
-        (r"记住(.+)", "note", 0.9),
-        (r"我(?:更)?喜欢用?(\w+)", "pref.lang", 0.8),
-        (r"我在(\w+)工作", "profile.city", 0.7),
-    ]
-    for pattern, key, imp in rules:
-        if m := re.search(pattern, msg):
-            return {"key": key, "value": m.group(1), "importance": imp}
-    return None
+JUDGE_PROMPT = """你是严格的评审。只根据<资料>判断<结论>是否被支持，不要用你自己的知识。
+输出 JSON：{{"verdict": "supported" 或 "unsupported", "reason": "一句话"}}
+<资料>{context}</资料>
+<结论>{claim}</结论>"""
 ```
 
-#### 第 4 段 · 原文件第 21～29 行
+#### 第 4 段 · 原文件第 14～22 行
+
+````python
+# 假评审模型：按调用顺序返回脚本化输出，其中故意混入带 markdown 围栏的、格式坏掉的输出
+SCRIPT = iter([
+    '{"verdict": "supported", "reason": "[1] 写了 30 天"}',
+    '```json\n{"verdict": "supported", "reason": "[2] 写了 5 个工作日"}\n```',
+    '好的，我认为这条不被支持',                               # 第一次格式坏了，要重试
+    '{"verdict": "unsupported", "reason": "资料没提优惠券"}',
+])
+def fake_judge(prompt: str) -> str:
+    return next(SCRIPT)
+````
+
+#### 第 5 段 · 原文件第 24～29 行
+
+````python
+def parse_verdict(raw: str) -> dict:
+    raw = re.sub(r"^```(json)?|```$", "", raw.strip(), flags=re.M).strip()
+    data = json.loads(raw)
+    if data.get("verdict") not in {"supported", "unsupported"}:
+        raise ValueError("verdict 取值非法")
+    return data
+````
+
+#### 第 6 段 · 原文件第 31～37 行
 
 ```python
-@dataclass
-class Mem:
-    key: str
-    value: str
-    importance: float
-    created: int
-    last_access: int
-    hits: int = 0
-    pinned: bool = False  # 用户明确说"记住"的，不参与自动遗忘
+def judge_claim(claim: str, retries: int = 2) -> dict:
+    for attempt in range(1, retries + 1):
+        try:
+            return parse_verdict(fake_judge(JUDGE_PROMPT.format(context=CONTEXT, claim=claim))) | {"attempt": attempt}
+        except (json.JSONDecodeError, ValueError):
+            continue
+    return {"verdict": "unsupported", "reason": "评审输出无法解析", "attempt": retries}   # 解析失败按不通过算，宁严勿松
 ```
 
-#### 第 5 段 · 原文件第 32～35 行
+#### 第 7 段 · 原文件第 39～44 行
 
 ```python
-class MemoryStore:  # 半衰期 30 天，分数低于 0.3 就忘掉
-    def __init__(self, half_life_days: float = 30, threshold: float = 0.3) -> None:
-        self.items: dict[str, Mem] = {}
-        self.half_life, self.threshold = half_life_days, threshold
+def embed(t: str, dim: int = 64) -> list[float]:
+    v = [0.0] * dim
+    for i in range(len(t) - 1):
+        v[int(hashlib.md5(t[i:i + 2].encode()).hexdigest(), 16) % dim] += 1
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
 ```
 
-#### 第 6 段 · 原文件第 37～48 行
+#### 第 8 段 · 原文件第 46～49 行
 
 ```python
-    def write(self, msg: str, now: int) -> str:
-        if re.search(r"\d{11}|密码", msg):  # 敏感信息不进长期记忆
-            return "跳过：含敏感信息"
-        fact = fake_extract(msg)
-        if fact is None:
-            return "跳过：闲聊，没有稳定事实"
-        old = self.items.get(fact["key"])
-        if old and old.value == fact["value"]:
-            old.importance = min(1.0, old.importance + 0.1)  # 重复提到 = 更重要
-            return f"去重：{fact['key']} 重要度升到 {old.importance:.1f}"
-        self.items[fact["key"]] = Mem(fact["key"], fact["value"], fact["importance"], now, now, pinned=fact["key"] == "note")
-        return f"{'覆盖' if old else '新增'}：{fact['key']} = {fact['value']}"
+def answer_relevancy(question: str, generated: list[str]) -> float:
+    # 思路同 Ragas：让模型根据答案反推几个问题，和原问题越像，说明答案越切题
+    q = embed(question)
+    return sum(sum(a * b for a, b in zip(q, embed(g))) for g in generated) / len(generated)
 ```
 
-#### 第 7 段 · 原文件第 50～52 行
+#### 第 9 段 · 原文件第 51～56 行
 
 ```python
-    def score(self, m: Mem, now: int) -> float:
-        age_days = (now - m.last_access) / DAY
-        return m.importance * 0.5 ** (age_days / self.half_life) + 0.05 * m.hits
+claims = [s for s in re.split(r"(?<=。)", ANSWER) if s]
+results = [judge_claim(c) for c in claims]
+for c, r in zip(claims, results):
+    print(r["verdict"], f"(第 {r['attempt']} 次)", c, "|", r["reason"])
+supported = sum(r["verdict"] == "supported" for r in results)
+print(f"忠实度 = {supported}/{len(claims)} = {supported / len(claims):.2f}")
 ```
 
-#### 第 8 段 · 原文件第 54～58 行
+#### 第 10 段 · 原文件第 58～62 行
 
 ```python
-    def recall(self, key: str, now: int) -> str | None:
-        if m := self.items.get(key):
-            m.hits, m.last_access = m.hits + 1, now  # 被用到就"续命"
-            return m.value
-        return None
+# 假模型根据两个不同答案反推出的问题（真实项目里同样是一次 LLM 调用）
+on_topic = ["VIP 退款多久能到账？", "VIP 的退款几天到账？", "退款到账要多久？"]
+off_topic = ["VIP 有什么权益？", "优惠券怎么用？", "怎么开发票？"]
+print("相关性（切题答案）:", round(answer_relevancy(QUESTION, on_topic), 3))
+print("相关性（跑题答案）:", round(answer_relevancy(QUESTION, off_topic), 3))
 ```
 
-#### 第 9 段 · 原文件第 60～64 行
+#### 第 11 段 · 原文件第 64～65 行
 
 ```python
-    def forget(self, now: int) -> list[str]:
-        dead = sorted(k for k, m in self.items.items() if not m.pinned and self.score(m, now) < self.threshold)
-        for k in dead:
-            del self.items[k]
-        return dead
-```
-
-#### 第 10 段 · 原文件第 67～70 行
-
-```python
-store = MemoryStore()
-for msg in ["今天天气不错哈哈", "我喜欢用TypeScript", "我的手机号是13800138000", "我在武汉工作",
-            "我喜欢用TypeScript", "记住周报每周五发", "我更喜欢用Python"]:
-    print(msg, "->", store.write(msg, NOW))
-```
-
-#### 第 11 段 · 原文件第 72～77 行
-
-```python
-store.recall("profile.city", NOW + 50 * DAY)  # 第 50 天用到了城市
-later = NOW + 60 * DAY
-for k, m in sorted(store.items.items()):
-    print(f"60 天后 {k} score={store.score(m, later):.2f} pinned={m.pinned}")
-print("遗忘:", store.forget(later))
-print("剩下:", sorted(store.items))
+votes = Counter(["supported", "unsupported", "supported"])   # 同一条结论评 3 次取多数，降低评审的随机性
+print("3 次投票:", dict(sorted(votes.items())), "->", votes.most_common(1)[0][0])
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-今天天气不错哈哈 -> 跳过：闲聊，没有稳定事实
-我喜欢用TypeScript -> 新增：pref.lang = TypeScript
-我的手机号是13800138000 -> 跳过：含敏感信息
-我在武汉工作 -> 新增：profile.city = 武汉
-我喜欢用TypeScript -> 去重：pref.lang 重要度升到 0.9
-记住周报每周五发 -> 新增：note = 周报每周五发
-我更喜欢用Python -> 覆盖：pref.lang = Python
-60 天后 note score=0.23 pinned=True
-60 天后 pref.lang score=0.20 pinned=False
-60 天后 profile.city score=0.61 pinned=False
-遗忘: ['pref.lang']
-剩下: ['note', 'profile.city']
+supported (第 1 次) VIP 用户 30 天内可以退款。 | [1] 写了 30 天
+supported (第 1 次) 退款 5 个工作日内到账。 | [2] 写了 5 个工作日
+unsupported (第 2 次) 退款会额外赠送优惠券。 | 资料没提优惠券
+忠实度 = 2/3 = 0.67
+相关性（切题答案）: 0.623
+相关性（跑题答案）: 0.141
+3 次投票: {'supported': 2, 'unsupported': 1} -> supported
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -271,95 +229,89 @@ print("剩下:", sorted(store.items))
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码
-print("遗忘:", store.forget(later))
+# 今天代码：3 条结论，第 3 条"赠送优惠券"资料里没有
+print(f"{supported / len(claims):.2f}")
 ```
 
-- A. ['note', 'pref.lang']
-- B. ['pref.lang']
-- C. ['profile.city']
+- A. 1.00
+- B. 0.67
+- C. 0.33
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。note 分数 0.23 低于阈值，但它是 pinned 不参与遗忘；pref.lang 0.20 被删；profile.city 第 50 天被访问过，0.61 留下。
+**正确答案：B**。2 条被支持，2/3 = 0.67。
 
 </details>
 
 ### 2. 先作答
 
-重要度 0.8 的记忆，半衰期 30 天，60 天没被访问，衰减后的分数是？
+评审模型连续 2 次都没输出合法 JSON，今天代码怎么处理？
 
-- A. 0.4
-- B. 0.2
-- C. 0.0
+- A. 跳过这条结论，不计入分母
+- B. 按 unsupported 计入，宁严勿松
+- C. 按 supported 计入
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。60 天是两个半衰期，0.8 × 0.5 × 0.5 = 0.2。
+**正确答案：B**。跳过或算通过都会让分数虚高，评审出错时按不通过算更安全。
 
 </details>
 
 ### 3. 先作答
 
-用户第二次说"我喜欢用TypeScript"，今天的代码怎么处理？
+答案是"VIP 有专属客服和免运费券"，问题是"VIP 退款多久到账"。资料里确实写了专属客服和免运费券。哪个指标会低？
 
-- A. 再新增一条相同的记忆
-- B. 去重，把已有记忆的重要度从 0.8 提到 0.9
-- C. 覆盖成同样的值，重要度不变
+- A. 忠实度
+- B. 答案相关性
+- C. 两个都高
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。key 和 value 都相同时视为重复，只提高重要度（上限 1.0）。
+**正确答案：B**。内容都有出处，忠实度高；但完全没回答到账时间，相关性低。
 
 </details>
 
 ### 4. 先作答
 
-下面哪条最不应该写进长期记忆？
+让 LLM 两两比较 A、B 两个答案，怎么减少位置偏差？
 
-- A. 我们团队用 PostgreSQL 16
-- B. 帮我把这段话翻译成英文
-- C. 我习惯先看结论再看细节
+- A. 总是把好的放前面
+- B. 交换顺序各评一次，两次一致才算数
+- C. 让答案更长
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。翻译请求是一次性任务，不是跨会话稳定的事实或偏好。
+**正确答案：B**。评审模型常偏爱第一个，交换顺序后结论仍一致才可信。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 记忆写入前要过哪几道检查？</summary>
+<details><summary>1. 忠实度怎么算？</summary>
 
-是不是跨会话稳定的事实 / 偏好 / 经验；有没有敏感信息；和已有记忆比是新增、重复（提高重要度）还是冲突（新值覆盖、旧值留历史）。
-
-</details>
-
-<details><summary>2. 热路径写入和后台写入怎么选？</summary>
-
-用户明说"记住"走热路径当场写并固定；其他的会话结束后异步抽取，不拖慢回答，能看完整对话去重合并。
+把答案拆成独立结论，逐条让评审模型判断是否被检索资料支持，支持数 / 结论总数。
 
 </details>
 
-<details><summary>3. 记忆怎么遗忘？</summary>
+<details><summary>2. LLM-as-Judge 有哪些偏差，怎么让它可信？</summary>
 
-TTL 到期删除；分数 = 重要度 × 0.5^(未访问天数 / 半衰期) + 有上限的访问分，低于阈值定期清理；容量上限按分数淘汰；pinned 不删。
+打分漂移、位置偏差、长度偏差、自我偏好；用二元判断、temperature 0、明确规则、换厂商模型、多次投票，并和人工标注对一致率。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 覆盖时把旧值存进 `self.history[key]` 列表，打印 pref.lang 的历史；② 访问加分设上限 0.2，写一个用例证明"一条记忆被访问 100 次后分数也不会超过 importance + 0.2"；③ 加一个容量上限 `max_items=3`，写入第 4 条时淘汰分数最低的非 pinned 记忆。交付：代码 + 输出截图。
+在今天的代码上：① 写一个 `split_claims` 的改进版：遇到"，并且"或"；"时也拆成两条结论；② 准备 6 条结论，自己当"人工标注"写下 supported / unsupported，再和 `fake_judge` 脚本化的结果比，算出一致率；③ 让一致率故意低于 80%，打印一行"评审不可信，需要改规则"。交付：代码 + 输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天实现了 Agent 记忆的写入守门和遗忘（去重、冲突覆盖、敏感信息过滤、半衰期衰减、pinned），代码在下面。请你扮演产品经理兼面试官，给我出几个两难问题，比如"用户说的偏好前后矛盾""一条记忆是错的但经常被检索到""用户说别记这个"。每次只问一个，让我先给方案，你再从用户体验和实现成本两个角度追问，不要直接给出答案。
+我今天学了 LLM-as-Judge，实现了忠实度和答案相关性的计算（粘贴代码和评审 Prompt）。请你扮演评测负责人，挑我评审 Prompt 的毛病：每次指出一个可能导致评审不准的地方（比如规则模糊、没说怎么处理部分支持），问我怎么改，等我回答后再指出下一个，不要直接给改好的 Prompt。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 150 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

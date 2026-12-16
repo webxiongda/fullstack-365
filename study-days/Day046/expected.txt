@@ -1,6 +1,8 @@
-穿透-无保护 查库次数: 100
-穿透-空值缓存 查库次数: 1
-击穿-无保护 查库次数: 50
-击穿-互斥锁 查库次数: 1 结果都一致: True
-雪崩-固定 TTL 同一秒最多过期: 1000
-雪崩-随机 TTL 同一秒最多过期: 25 过期时间范围: 300 ~ 360
+INNER JOIN        → [bear-101, bear-102, panda-103]，比较 12 次
+走索引的 JOIN     → [bear-101, bear-102, panda-103]，查找 3 次
+LEFT JOIN         → [bear-120, bear-50, panda-300, koala-NULL]
+条件写 WHERE      → [bear-120, panda-300]
+条件写 ON         → [bear-120, panda-300, koala-NULL]
+IN 子查询         → [bear, panda]
+NOT EXISTS        → [koala]
+amount > (AVG=135.0) → [103]

@@ -1,8 +1,6 @@
-子图 retrieve | rewrite -> {'question': '如何做断点续跑'}
-子图 retrieve | search -> {'docs': ['doc:如何做断点续跑#1', 'doc:如何做断点续跑#2']}
-父图 | retrieve -> {'question': '如何做断点续跑', 'docs': ['doc:如何做断点续跑#1', 'doc:如何做断点续跑#2'], 'answer': ''}
-父图 | answer -> {'answer': '如何做断点续跑：见 2 篇文档'}
-子图 review | lint -> {'issues': ['缺少引用来源']}
-父图 | review -> {'answer': '如何做断点续跑：见 2 篇文档（来源：doc:如何做断点续跑#1、doc:如何做断点续跑#2）'}
-最终答案: 如何做断点续跑：见 2 篇文档（来源：doc:如何做断点续跑#1、doc:如何做断点续跑#2）
-父图节点: ['answer', 'retrieve', 'review']
+全库相似度 top3: ['a1', 'g3', 'a2']
+post-filter: ['a1']
+pre-filter : ['a1', 'a3']
+加 dept=人事: ['a3']
+admin 查人事: ['a2', 'a3']
+无租户: 没有租户上下文，拒绝检索

@@ -1,6 +1,26 @@
-IVFFlat probes=1: recall@10=0.84 平均扫描 105 / 3000 个向量
-IVFFlat probes=3: recall@10=1.00 平均扫描 301 / 3000 个向量
-IVFFlat probes=8: recall@10=1.00 平均扫描 793 / 3000 个向量
-HNSW ef_search=10: recall@10=0.94 平均计算 173 次距离
-HNSW ef_search=40: recall@10=0.96 平均计算 230 次距离
-HNSW ef_search=100: recall@10=1.00 平均计算 269 次距离
+== 三次握手 ==
+客户端 发送 [SYN] seq=100 ack=0
+  客户端    CLOSED      -> SYN_SENT
+服务端 发送 [SYN,ACK] seq=300 ack=101
+  服务端    LISTEN      -> SYN_RCVD
+客户端 发送 [ACK] seq=101 ack=301
+  客户端    SYN_SENT    -> ESTABLISHED
+  服务端    SYN_RCVD    -> ESTABLISHED
+== 传输 5 字节 ==
+客户端 发送 [PSH,ACK] seq=101 ack=301
+服务端 发送 [ACK] seq=301 ack=106
+== 四次挥手 ==
+客户端 发送 [FIN] seq=106 ack=301
+  客户端    ESTABLISHED -> FIN_WAIT_1
+服务端 发送 [ACK] seq=301 ack=107
+  服务端    ESTABLISHED -> CLOSE_WAIT
+  客户端    FIN_WAIT_1  -> FIN_WAIT_2
+  （服务端还能继续发剩余数据，发完才关）
+服务端 发送 [FIN] seq=301 ack=107
+  服务端    CLOSE_WAIT  -> LAST_ACK
+客户端 发送 [ACK] seq=107 ack=302
+  客户端    FIN_WAIT_2  -> TIME_WAIT
+  服务端    LAST_ACK    -> CLOSED
+  客户端等待 2MSL，防止最后的 ACK 丢失
+  客户端    TIME_WAIT   -> CLOSED
+SYN_SENT 收到 PSH 合法吗：false

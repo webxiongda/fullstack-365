@@ -1,59 +1,68 @@
-# 上下文压缩与缓存命中：模拟厂商的前缀缓存（Prefix Caching），比较三种 Prompt 排法的命中率和费用
-PRICE_IN, PRICE_CACHED, PRICE_OUT = 2.0, 0.5, 8.0       # 元 / 百万 token（假价格，只看相对大小）
-MIN_PREFIX, BLOCK = 1024, 128                         # 前缀至少 1024 token 才缓存，按 128 token 一块命中
+# 部署前自检：① 用规则检查 Dockerfile 常见坑 ② 按 depends_on 算出 compose 的启动顺序
+from graphlib import TopologicalSorter
+
+BAD_DOCKERFILE = """\
+FROM python:latest
+ENV OPENAI_API_KEY=sk-xxxx
+COPY . /app
+RUN pip install -r /app/requirements.txt
+CMD python main.py
+"""
+
+GOOD_DOCKERFILE = """\
+FROM python:3.12-slim AS base
+COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /bin/uv
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev
+COPY src ./src
+RUN useradd -m app
+USER app
+CMD ["/app/.venv/bin/uvicorn", "yoke.main:app", "--host", "0.0.0.0", "--port", "8000"]
+"""
 
 
-class FakeProvider:
-    def __init__(self) -> None:
-        self.cache: list[list[str]] = []                # 之前请求过的 prompt（真实厂商几分钟后过期）
-
-    def call(self, tokens: list[str]) -> tuple[int, int]:
-        best = 0
-        for old in self.cache:
-            n = 0
-            while n < min(len(old), len(tokens)) and old[n] == tokens[n]:
-                n += 1                                # 只认"从头开始完全一样"的部分
-            best = max(best, n)
-        hit = best // BLOCK * BLOCK if best >= MIN_PREFIX else 0
-        self.cache.append(tokens)
-        return hit, len(tokens)
-
-
-def seg(name: str, n: int) -> list[str]:
-    return [f"{name}{i}" for i in range(n)]           # 用"名字+序号"代表一段 token
-
-
-def build(layout: str, step: int, history: list[str]) -> list[str]:
-    system, tools = seg("sys", 1200), seg("tool", 800)
-    now = seg(f"time{step}-", 20)                     # 每次都不一样的动态内容，比如当前时间、请求 ID
-    if layout == "动态信息放最前":
-        return now + system + tools + history
-    return system + tools + history + now             # 稳定的放前面，变化的放最后
+def lint(dockerfile: str) -> list[str]:
+    lines = [l.strip() for l in dockerfile.splitlines() if l.strip()]
+    issues: list[str] = []
+    first_from = next(l for l in lines if l.startswith("FROM"))
+    if ":latest" in first_from or ":" not in first_from.split()[1]:
+        issues.append("基础镜像要固定版本，别用 latest")
+    if any(l.startswith(("ENV", "ARG")) and ("KEY" in l or "SECRET" in l or "PASSWORD" in l) for l in lines):
+        issues.append("密钥不能写进镜像，运行时用环境变量 / secrets 注入")
+    copy_all = next((i for i, l in enumerate(lines) if l.startswith("COPY . ")), None)
+    install = next((i for i, l in enumerate(lines) if "install" in l or "uv sync" in l), None)
+    if copy_all is not None and install is not None and copy_all < install:
+        issues.append("先 COPY 依赖清单再装依赖，最后 COPY 源码，才能命中层缓存")
+    if not any(l.startswith("USER") for l in lines):
+        issues.append("没有 USER，容器会以 root 运行")
+    cmd = next((l for l in lines if l.startswith("CMD")), "")
+    if cmd and not cmd.startswith('CMD ["'):
+        issues.append("CMD 用 exec 格式 [...]，否则进程收不到 SIGTERM，无法优雅退出")
+    return issues
 
 
-def run(layout: str, compress_at: int | None = None) -> None:
-    p, history, hit_sum, in_sum = FakeProvider(), [], 0, 0
-    for step in range(8):
-        if compress_at is not None and step == compress_at:
-            history = seg("summary", 300)             # 把前面的历史压成 300 token 摘要（会让缓存断一次）
-        hit, total = p.call(build(layout, step, history))
-        hit_sum, in_sum = hit_sum + hit, in_sum + total
-        history = history + seg(f"turn{step}-", 600)  # 每步追加 600 token：工具结果 + 模型回复
-    cost = ((in_sum - hit_sum) * PRICE_IN + hit_sum * PRICE_CACHED + 8 * 200 * PRICE_OUT) / 1e6
-    print(f"{layout + ('+第5步压缩' if compress_at else ''):<16} 输入 {in_sum:>6} token  "
-          f"命中 {hit_sum / in_sum:5.1%}  每千次任务 {cost * 1000:.2f} 元")
+for name, df in [("坏例子", BAD_DOCKERFILE), ("好例子", GOOD_DOCKERFILE)]:
+    found = lint(df)
+    print(f"{name}: {len(found)} 个问题")
+    for i in found:
+        print("  -", i)
 
-
-run("动态信息放最前")
-run("稳定前缀在前")
-run("稳定前缀在前", compress_at=5)
-
-# 工具结果缓存：同样的只读工具 + 同样的参数，直接复用（key 要带租户和工具版本）
-tool_cache: dict[tuple, str] = {}
-hits = 0
-for args in ["退货政策", "发票", "退货政策", "退货政策", "运费"]:
-    key = ("acme", "search_kb@v2", args)
-    if key in tool_cache:
-        hits += 1
-    tool_cache.setdefault(key, f"结果:{args}")
-print(f"工具缓存 5 次调用命中 {hits} 次")
+# compose 里的 depends_on：key 依赖 value 里的服务（condition: service_healthy）
+compose = {
+    "nginx": {"depends_on": ["api"]},
+    "api": {"depends_on": ["postgres", "redis"], "healthcheck": "GET /health"},
+    "worker": {"depends_on": ["postgres", "redis"]},
+    "postgres": {"depends_on": [], "healthcheck": "pg_isready -U yoke"},
+    "redis": {"depends_on": [], "healthcheck": "redis-cli ping"},
+}
+ts = TopologicalSorter({k: v["depends_on"] for k, v in compose.items()})
+ts.prepare()
+batch_no = 1
+while ts.is_active():
+    ready = sorted(ts.get_ready())  # 同一批可以并行启动
+    print(f"第 {batch_no} 批启动:", ", ".join(ready))
+    ts.done(*ready)
+    batch_no += 1
+need_hc = {d for v in compose.values() for d in v["depends_on"]}
+print("被依赖但没写 healthcheck:", sorted(s for s in need_hc if "healthcheck" not in compose[s]) or "无")

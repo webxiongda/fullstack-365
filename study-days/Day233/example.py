@@ -1,78 +1,75 @@
-# 并行工具调用与推测执行：用"虚拟时钟"跑 asyncio，耗时是算出来的，不受机器快慢影响
+# 重试 + 指数退避 + 幂等 + 死信：asyncio.Queue 当 Broker，假时钟代替真实等待
 import asyncio
 import heapq
 import itertools
 
-
-class VirtualClock:
-    def __init__(self) -> None:
-        self.now = 0
-        self._timers: list[tuple[int, int, asyncio.Future]] = []
-        self._seq = itertools.count()
-
-    async def sleep(self, ms: int) -> None:
-        fut = asyncio.get_running_loop().create_future()
-        heapq.heappush(self._timers, (self.now + ms, next(self._seq), fut))
-        await fut
-
-    async def run(self, coro) -> object:
-        self.now, self._timers = 0, []
-        task = asyncio.ensure_future(coro)
-        while not task.done():
-            for _ in range(20):
-                await asyncio.sleep(0)               # 让所有就绪的协程跑到下一个 sleep
-            if self._timers and not task.done():
-                self.now, _, fut = heapq.heappop(self._timers)   # 时间直接跳到最早的定时器
-                if not fut.done():                       # 被取消的协程，它的定时器直接丢掉
-                    fut.set_result(None)
-        return task.result()
+MAX_RETRIES, BASE, CAP = 3, 2, 30  # 最多重试 3 次；退避 2s、4s、8s…，封顶 30s
+now = 0                              # 假时钟（秒）
+done_keys: set[str] = set()          # 幂等表：真实项目用唯一索引或 Redis SET NX
+dead_letters: list[dict] = []        # 死信队列：人工排查 / 修复后重放
+side_effects: list[str] = []         # 真正产生的副作用（扣费、发邮件……）
+fail_plan = {"call_llm": 2, "bad_pdf": 99}  # 前 N 次执行会失败
+crash_once = {"charge"}              # 执行成功但 ack 前 Worker 崩了 → 消息会被重新投递
+delayed: list[tuple[int, int, dict]] = []  # 延迟队列 (到期时间, 序号, 任务)，对应 arq 的 _defer_by
+seq = itertools.count()                    # 到期时间相同时按入队顺序出队
 
 
-clock = VirtualClock()
-LATENCY = {"get_weather": 400, "get_calendar": 300, "search_kb": 600}
-calls: list[str] = []
+def submit(q: asyncio.Queue, name: str, key: str) -> str:
+    if key in done_keys:
+        return f"{key} 已处理过，直接返回"     # 接口层幂等：重复提交不再入队
+    q.put_nowait({"name": name, "key": key, "attempt": 1})
+    return f"{key} 已入队"
 
 
-async def tool(name: str) -> str:
-    calls.append(name)
-    await clock.sleep(LATENCY[name])
-    return f"{name}:ok"
+def run(task: dict) -> None:
+    if fail_plan.get(task["name"], 0) >= task["attempt"]:
+        raise RuntimeError("上游 503")
+    side_effects.append(task["key"])
 
 
-async def serial(names: list[str]) -> list[str]:
-    return [await tool(n) for n in names]
-
-
-async def parallel(names: list[str], limit: int) -> list[str]:
-    sem = asyncio.Semaphore(limit)                   # 并发上限：别把下游打爆，也受模型 API 限流约束
-
-    async def one(n: str) -> str:
-        async with sem:
-            return await tool(n)
-    return list(await asyncio.gather(*(one(n) for n in names)))   # 结果顺序和传入顺序一致
-
-
-async def agent_turn(speculate: str | None, model_wants: str) -> str:
-    # 模型规划要 800ms；推测执行：规划的同时先跑"大概率会用到"的只读工具
-    pre = asyncio.ensure_future(tool(speculate)) if speculate else None
-    await clock.sleep(800)                          # 假模型思考中，最后决定调用 model_wants
-    if pre and speculate == model_wants:
-        return await pre                              # 猜对了：结果可能已经好了
-    if pre:
-        pre.cancel()                                  # 猜错了：取消，浪费的调用要记账
-    return await tool(model_wants)
+async def worker(q: asyncio.Queue) -> None:
+    global now
+    while not q.empty() or delayed:
+        if q.empty():                          # 没有就绪任务：时钟跳到最近一个重试的到期时间
+            now = delayed[0][0]
+            while delayed and delayed[0][0] <= now:
+                q.put_nowait(heapq.heappop(delayed)[2])
+        task = q.get_nowait()
+        tag = f"t={now:>2}s {task['name']}#{task['attempt']}"
+        if task["key"] in done_keys:           # 消费端幂等：重复投递的消息直接丢弃
+            print(tag, "重复消息，跳过")
+            continue
+        try:
+            run(task)
+        except RuntimeError as e:
+            if task["attempt"] > MAX_RETRIES:
+                dead_letters.append(task | {"error": str(e)})
+                print(tag, "失败，超过重试次数 → 死信")
+                continue
+            delay = min(CAP, BASE * 2 ** (task["attempt"] - 1))
+            print(tag, f"失败：{e}，{delay}s 后重试")
+            retry = task | {"attempt": task["attempt"] + 1}
+            heapq.heappush(delayed, (now + delay, next(seq), retry))
+            continue
+        if task["name"] in crash_once:
+            crash_once.discard(task["name"])
+            print(tag, "执行完但 ack 前崩溃 → 消息重新投递")
+            done_keys.add(task["key"])         # 业务结果和幂等键在同一个事务里写入
+            q.put_nowait(task)
+            continue
+        done_keys.add(task["key"])
+        print(tag, "成功")
+        await asyncio.sleep(0)
 
 
 async def main() -> None:
-    names = list(LATENCY)
-    for label, make in [("串行", lambda: serial(names)), ("并行 limit=3", lambda: parallel(names, 3)),
-                        ("并行 limit=2", lambda: parallel(names, 2))]:
-        result = await clock.run(make())
-        print(f"{label:<12} 耗时 {clock.now:>4}ms  结果 {result}")
-    for label, guess in [("不推测", None), ("推测对了", "search_kb"), ("推测错了", "get_weather")]:
-        calls.clear()
-        await clock.run(agent_turn(guess, "search_kb"))
-        print(f"{label:<8} 耗时 {clock.now:>4}ms  实际发起的调用 {calls}")
+    q: asyncio.Queue[dict] = asyncio.Queue()
+    for name, key in [("send_email", "mail-1"), ("call_llm", "llm-1"), ("charge", "pay-1"), ("bad_pdf", "pdf-1")]:
+        print("提交:", submit(q, name, key))
+    await worker(q)
+    print("提交:", submit(q, "send_email", "mail-1"))
+    print("副作用:", side_effects)
+    print("死信:", [(d["key"], d["attempt"], d["error"]) for d in dead_letters])
 
 
 asyncio.run(main())

@@ -1,13 +1,6 @@
-search_docs({'q': '退款规则'}) 已执行
-update_ticket({'id': 12, 'status': '处理中'}) 已执行
-拒绝：member 不能调用 danger 级工具 refund
-拒绝：viewer 不能调用 write 级工具 update_ticket
-已暂停：refund 需要人工确认，审批单 ap-1（run 状态 -> waiting_approval）
-refund({'order': 'O-1', 'amount': 99}) 已执行
-已暂停：drop_table 需要人工确认，审批单 ap-2（run 状态 -> waiting_approval）
-拒绝：ap-2 审批的参数和现在要执行的不一致
-已暂停：drop_table 需要人工确认，审批单 ap-3（run 状态 -> waiting_approval）
-DBA-李 拒绝了 ap-3，把"用户拒绝"作为工具结果回传给模型
-审计日志:
-  alice update_ticket {"id": 12, "status": "处理中"}
-  财务-王 批准 bob refund {"order": "O-1", "amount": 99}
+生成的 Schema: {"additionalProperties": false, "description": "工单分诊结果", "properties": {"label": {"enum": ["bug", "feature", "question"], "title": "Label", "type": "string"}, "priority": {"description": "1 最低，5 最高", "maximum": 5, "minimum": 1, "title": "Priority", "type": "integer"}, "summary": {"maxLength": 30, "title": "Summary", "type": "string"}}, "required": ["label", "priority", "summary"], "title": "Triage", "type": "object"}
+tool 参数里的必填字段: ['label', 'priority', 'summary']
+第 1 次: 失败 1 处 -> (root): json_invalid
+第 2 次: 失败 3 处 -> label: literal_error; priority: less_than_equal; confidence: extra_forbidden
+第 3 次: 通过 -> {'label': 'bug', 'priority': 4, 'summary': '登录接口报 500'}
+最终 priority: 4

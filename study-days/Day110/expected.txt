@@ -1,17 +1,11 @@
-POST /api/chat/stream  5217ms
-  nginx -> uvicorn  2ms
-  auth: 校验 JWT + 租户  1ms
-  rate_limit: Redis 令牌桶  2ms
-  session: 读历史 + 裁剪  6ms
-  rag  275ms
-    query_rewrite: 小模型改写  180ms
-    retrieve: BM25 + pgvector 并行  35ms
-    rerank: Top20 -> Top5  60ms
-  context.build: 拼 Prompt  3ms
-  gateway: 主模型 prefill  420ms
-  stream: 180 个 delta  4500ms
-  persist: 消息 + 引用 + 用量  8ms
-TTFT = 709ms，总耗时 = 5217ms
-  首 token 前大头：gateway 420ms，占 TTFT 59%
-  首 token 前大头：query_rewrite 180ms，占 TTFT 25%
-  首 token 前大头：rerank 60ms，占 TTFT 8%
+问题 | Recall@3 | Hit@3 | RR
+HikariCP 默认最大连接数 | 1.00 | ✓ | 1.00
+事务为什么失效 | 0.50 | ✓ | 1.00
+深分页怎么优化 | 1.00 | ✓ | 0.33
+Redis 持久化方式 | 0.00 | ✗ | 0.00
+平均 Recall@3=0.625  Hit@3=75.0%  MRR=0.583
+忠实度逐句检查：
+    ✓ HikariCP默认maximumPoolSize为10
+    ✓ 连接超时默认30秒
+    ✗ 无依据 官方推荐设置为CPU核数乘4
+忠实度 = 0.67

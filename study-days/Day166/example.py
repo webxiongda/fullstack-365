@@ -1,57 +1,74 @@
-# 多 Agent 的账：成功率会连乘、token 会翻倍，所以要算清楚"多花的钱换来了多少成功率"
-PRICE_PER_1K = 0.002   # 假设每 1K token 0.002 元（只为演示量级）
+# 子图：检索子图共享父图的 key，直接当节点挂上去；审查子图状态不同，在节点函数里做输入输出转换
+import operator
+from typing import Annotated, TypedDict
+
+from langgraph.graph import END, START, StateGraph
 
 
-def chain_success(p: float, n: int, retries: int = 0) -> float:
-    # 每一步成功率 p，允许重试 retries 次；n 步串行，必须全部成功
-    step = 1 - (1 - p) ** (retries + 1)
-    return step ** n
+class Parent(TypedDict):
+    question: str
+    docs: Annotated[list[str], operator.add]
+    answer: str
 
 
-print("1) 串行链路的成功率（每步 95%）")
-for n in (1, 3, 5, 10):
-    print(f"   {n:>2} 步: 不重试 {chain_success(0.95, n):.1%}，每步可重试 1 次 {chain_success(0.95, n, 1):.1%}")
+# ---- 子图 1：检索（和父图共享 question / docs）----
+def rewrite(s: Parent) -> dict:
+    return {"question": s["question"].replace("咋", "如何")}  # 假模型：查询改写
 
 
-def single_agent_tokens(turns: int, sys: int = 1500, per_turn: int = 600) -> int:
-    # 单 Agent：一个上下文越滚越长，每轮输入 = 系统提示 + 之前所有轮
-    return sum(sys + per_turn * i for i in range(1, turns + 1))
+def search(s: Parent) -> dict:
+    return {"docs": [f"doc:{s['question']}#1", f"doc:{s['question']}#2"]}
 
 
-def multi_agent_tokens(workers: int, turns_each: int, sys: int = 1500, per_turn: int = 600,
-                       handoff: int = 800) -> int:
-    # Supervisor 每次调度都读一遍汇总；每个子 Agent 有自己的系统提示，还要收一份交接上下文
-    sup = sum(sys + handoff * i for i in range(1, workers + 2))
-    each = sum(sys + handoff + per_turn * i for i in range(1, turns_each + 1))
-    return sup + workers * each
+rg = StateGraph(Parent)
+rg.add_node("rewrite", rewrite)
+rg.add_node("search", search)
+rg.add_edge(START, "rewrite")
+rg.add_edge("rewrite", "search")
+retrieve_graph = rg.compile()
 
 
-single = single_agent_tokens(turns=9)
-multi = multi_agent_tokens(workers=3, turns_each=3)
-print("2) 同一个任务的 token")
-print(f"   单 Agent 9 轮: {single} token，约 {single / 1000 * PRICE_PER_1K:.3f} 元")
-print(f"   Supervisor + 3 个子 Agent 各 3 轮: {multi} token，约 {multi / 1000 * PRICE_PER_1K:.3f} 元")
-print(f"   多 Agent / 单 Agent = {multi / single:.2f} 倍")
-
-print("3) 值不值：每个任务成功的业务价值 5 元（成功率是评测集上的假设值）")
-for name, succ, tokens in [("单 Agent", 0.70, single), ("多 Agent", 0.82, multi)]:
-    cost = tokens / 1000 * PRICE_PER_1K
-    print(f"   {name}: 成功率 {succ:.0%}，单次成本 {cost:.3f} 元，期望收益 {succ * 5 - cost:.3f} 元")
+# ---- 子图 2：审查（自己的状态，和父图没有公共 key）----
+class Review(TypedDict):
+    draft: str
+    issues: list[str]
 
 
-class Budget:
-    # 稳定性兜底：一次 Run 的 token 预算 + 子 Agent 调用次数上限，超了就熔断
-    def __init__(self, max_tokens: int, max_calls: int) -> None:
-        self.max_tokens, self.max_calls, self.tokens, self.calls = max_tokens, max_calls, 0, 0
-
-    def charge(self, agent: str, tokens: int) -> str:
-        if self.calls + 1 > self.max_calls or self.tokens + tokens > self.max_tokens:
-            return f"熔断：{agent} 想再用 {tokens}，已用 {self.tokens}/{self.max_tokens}，调用 {self.calls}/{self.max_calls}"
-        self.tokens, self.calls = self.tokens + tokens, self.calls + 1
-        return f"{agent} 扣 {tokens}，累计 {self.tokens}"
+def lint(s: Review) -> dict:
+    return {"issues": [] if "来源" in s["draft"] else ["缺少引用来源"]}
 
 
-print("4) 预算熔断")
-b = Budget(max_tokens=12000, max_calls=4)
-for agent, t in [("supervisor", 2300), ("researcher", 4200), ("coder", 4500), ("reviewer", 3000)]:
-    print("  ", b.charge(agent, t))
+vg = StateGraph(Review)
+vg.add_node("lint", lint)
+vg.add_edge(START, "lint")
+review_graph = vg.compile()
+
+
+# ---- 父图 ----
+def answer(s: Parent) -> dict:
+    return {"answer": f"{s['question']}：见 {len(s['docs'])} 篇文档"}
+
+
+def review(s: Parent) -> dict:
+    out = review_graph.invoke({"draft": s["answer"], "issues": []})  # 父状态 → 子状态
+    fixed = s["answer"] + "（来源：" + "、".join(s["docs"]) + "）" if out["issues"] else s["answer"]
+    return {"answer": fixed}  # 子状态 → 父状态
+
+
+pg = StateGraph(Parent)
+pg.add_node("retrieve", retrieve_graph)  # 编译好的子图直接当节点
+pg.add_node("answer", answer)
+pg.add_node("review", review)
+pg.add_edge(START, "retrieve")
+pg.add_edge("retrieve", "answer")
+pg.add_edge("answer", "review")
+pg.add_edge("review", END)
+app = pg.compile()
+
+for ns, update in app.stream({"question": "咋做断点续跑", "docs": [], "answer": ""}, stream_mode="updates", subgraphs=True):
+    where = "父图" if not ns else "子图 " + ns[0].split(":")[0]  # ns 里带随机 task id，只取节点名
+    print(where, "|", list(update)[0], "->", list(update.values())[0])
+
+final = app.invoke({"question": "咋做断点续跑", "docs": [], "answer": ""})
+print("最终答案:", final["answer"])
+print("父图节点:", sorted(n for n in app.get_graph().nodes if not n.startswith("__")))

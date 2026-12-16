@@ -1,63 +1,70 @@
-# Handoff：当前 Agent 调用 transfer_to_xxx 工具，把"对话控制权 + 过滤后的历史"交给另一个 Agent
-from dataclasses import dataclass, field
+# StateGraph 三件套：State（共享状态）、Node（函数，返回要改的字段）、Edge（下一步去哪），以 langgraph==1.3.2 为准
+from typing import TypedDict
 
-MAX_HANDOFFS = 3
-
-
-@dataclass
-class Agent:
-    name: str
-    tools: list[str]
-    script: dict[str, dict] = field(default_factory=dict)   # 假模型：关键词 -> 固定的 tool_call / 回复
-
-    def respond(self, user_msg: str) -> dict:
-        for kw, out in self.script.items():
-            if kw in user_msg:
-                return out
-        return {"content": f"[{self.name}] 这个问题我处理不了"}
+from langgraph.graph import END, START, StateGraph
 
 
-def transfer(to: str) -> dict:
-    return {"tool_call": {"name": f"transfer_to_{to}", "arguments": {"reason": f"需要 {to} 处理"}}}
+class State(TypedDict):  # 整张图共享的一份状态，像一个全局 store
+    question: str
+    intent: str
+    answer: str
+    steps: int
 
 
-AGENTS = {
-    "triage": Agent("triage", ["transfer_to_billing", "transfer_to_tech"],
-                    {"退款": transfer("billing"), "报错": transfer("tech")}),
-    "billing": Agent("billing", ["refund", "transfer_to_triage"],
-                     {"退款": {"content": "[billing] 订单 1024 已退款 99 元"}, "报错": transfer("triage")}),
-    "tech": Agent("tech", ["search_logs", "transfer_to_billing"],
-                  {"报错": transfer("billing")}),   # 故意写错：tech 把报错又推给 billing
-}
+class Input(TypedDict):  # 调用方只需要传 question
+    question: str
 
 
-def handoff_filter(history: list[dict]) -> list[dict]:
-    # 交接时只带用户消息和交接说明，丢掉上一个 Agent 的内部工具细节，省 token 也防串味
-    return [m for m in history if m["role"] in ("user", "handoff")]
+class Output(TypedDict):  # 调用方只看到 answer
+    answer: str
 
 
-def run(user_msg: str) -> None:
-    current, history, hops = "triage", [{"role": "user", "content": user_msg}], []
-    while True:
-        out = AGENTS[current].respond(user_msg)
-        call = out.get("tool_call")
-        if not call:
-            print(f"  {' -> '.join(['triage', *hops])} | {out['content']}")
-            return
-        target = call["name"].removeprefix("transfer_to_")
-        if f"transfer_to_{target}" not in AGENTS[current].tools:
-            print(f"  拒绝：{current} 没有交接给 {target} 的权限")
-            return
-        if len(hops) >= MAX_HANDOFFS:
-            print(f"  交接 {len(hops)} 次仍未解决，转人工：{' -> '.join(['triage', *hops])}")
-            return
-        history.append({"role": "tool", "content": f"{current} 内部推理和工具结果"})
-        history.append({"role": "handoff", "content": f"{current} -> {target}：{call['arguments']['reason']}"})
-        hops.append(target)
-        current = target
-        print(f"  {target} 收到 {len(handoff_filter(history))} 条上下文（原始 {len(history)} 条）")
+def classify(s: State) -> dict:
+    intent = "refund" if "退款" in s["question"] else "chat"
+    return {"intent": intent, "steps": s.get("steps", 0) + 1}  # 只返回要改的字段，其余保持不变
 
 
-for q in ["我要退款，订单 1024", "页面报错 500", "你们公司在哪"]:
-    print(f"用户：{q}")
-    run(q)
+def answer(s: State) -> dict:
+    text = "退款 7 天内原路返回" if s["intent"] == "refund" else "你好，我是 YokeAgent"
+    return {"answer": text, "steps": s["steps"] + 1}
+
+
+def build(with_schema: bool = False) -> StateGraph:
+    g = StateGraph(State, input_schema=Input, output_schema=Output) if with_schema else StateGraph(State)
+    g.add_node("classify", classify)  # 节点 = 名字 + 普通函数
+    g.add_node("answer", answer)
+    g.add_edge(START, "classify")  # 边 = 固定的下一步
+    g.add_edge("classify", "answer")
+    g.add_edge("answer", END)
+    return g
+
+
+app = build().compile()  # compile 时检查结构：节点是否存在、有没有走不到的点
+print("完整状态:", app.invoke({"question": "我要退款"}))
+print("对外接口:", build(with_schema=True).compile().invoke({"question": "在吗"}))
+
+print("逐步更新:")
+for chunk in app.stream({"question": "我要退款"}, stream_mode="updates"):
+    print("  ", chunk)
+
+
+# 坑 1：原地修改 state 不会生效，只有 return 的字段才会写回
+def bad_node(s: State) -> dict:
+    s["answer"] = "我是原地改的"
+    return {"steps": 1}
+
+
+g = StateGraph(State)
+g.add_node("bad", bad_node)
+g.add_edge(START, "bad")
+g.add_edge("bad", END)
+print("原地修改:", g.compile().invoke({"question": "q", "answer": "原值"}))
+
+# 坑 2：边指向不存在的节点，compile 时就报错
+g = StateGraph(State)
+g.add_node("classify", classify)
+g.add_edge(START, "clasify")  # 拼错
+try:
+    g.compile()
+except ValueError as e:
+    print("compile 报错:", e)

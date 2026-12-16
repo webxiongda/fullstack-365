@@ -1,21 +1,20 @@
-# Day 256 · 设计可暂停恢复的 Agent 系统
+# Day 256 · 为什么 Agent 难评测
 
-> 第 37 周 · 系统设计（上） ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-08-26（周四） ｜ 类型：课程日
+> 第 37 周 · 可观测性与评测 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-09-02（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能设计一个可暂停、可恢复的 Agent 系统：讲清 Checkpoint 存什么、等审批时怎么释放资源、崩溃后谁来接管、副作用怎么不重复，以及"僵尸 Worker"怎么防
+**今天学完你要能做到**：能说清 Agent 评测比普通接口测试难在哪（答案多样、路径不唯一、结果不稳定、有副作用），并会用 pass@k 和 pass^k 描述"不稳定"
 
-**为什么值得学**：长任务、人工审批、Worker 崩溃是 Agent 落地绕不开的三件事，面试官会一路追问到"邮件会不会发两次"；YokeAgent 的 M21（Checkpoint）和 M27（断点续跑）就是这道题的实战答案
+**为什么值得学**：面试必问"你怎么知道 Agent 改完变好了还是变差了"；YokeAgent 第 37 周要搭评测流水线（M37），今天先把"评什么、为什么难"讲清楚，后面 4 天都是在解决今天列出的问题
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 可暂停恢复的 Agent 系统靠哪五件事？
-2. "发完邮件还没存档就崩了"怎么办？
-3. 为什么有了租约还要版本号？
+1. Agent 为什么难评测？
+2. pass@k 和 pass^k 的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,65 +22,62 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Checkpoint | 每执行完一步就把"做到哪了、状态是什么"存进数据库，像游戏存档 |
-| 租约 Lease | Worker 领任务时拿一个有过期时间的"占用证"，要定期续约；过期了别人就能接管 |
-| 乐观锁 | 写入时带上读到的版本号，版本没变才能写成功，变了说明别人先改过 |
-| 副作用 | 对外部世界的真实改动：发邮件、扣款、写别人的系统，做了就收不回 |
-| 僵尸 Worker | 以为自己还持有任务、其实租约早就过期的 Worker（卡顿、网络分区后醒来） |
+| 评测（Eval） | 用一批固定的任务去跑 Agent，按规则打分，回答"它到底做得怎么样" |
+| 结果评测（Outcome） | 只看最后的结果对不对，比如订单是不是真的退了 |
+| 轨迹评测（Trajectory） | 看过程：调了哪些工具、顺序、参数、有没有绕远路（第 213 天） |
+| pass@k | 同一个任务跑 k 次，**至少成功 1 次**的概率。代码生成论文常用 |
+| pass^k | 同一个任务跑 k 次，**每次都成功**的概率。上线后更该看它（τ-bench 提出） |
+| 评分器（Grader） | 判断一次运行算不算成功的函数：规则、状态检查或 LLM 评委 |
 
-**结论**：可暂停恢复 = **每步写 Checkpoint** + **等待时释放 Worker** + **租约接管** + **副作用幂等** + **版本号防覆盖**。五个缺一个都会出事：没有 Checkpoint 崩溃后从头跑；不释放 Worker 审批三天就占三天；没有租约任务永远卡住；没有幂等邮件发两封；没有版本号，醒过来的旧 Worker 会把新进度写回旧的。
+**结论**：普通接口是"同样输入 → 同样输出"，写个 `assertEqual` 就行；Agent 是"同样输入 → 可能不同的路径、不同的措辞、偶尔失败、还会改外部系统"。所以 Agent 评测不能只比字符串，要**看环境里的最终状态**、**给过程打分**、**每个任务跑多次**，并且**只在沙箱里跑**。
 
-**1. 需求澄清**
+**1. 难点一：正确答案有很多种写法**
 
-- "暂停"有几种来源：用户主动暂停、等人工审批、等外部回调（比如等 CI 跑完）、预算用完等充值。
-- 暂停能持续多久？几分钟还是几天（决定状态能不能放内存）。
-- 恢复的粒度：从"步"恢复就够，还是要从模型调用中途恢复？（通常按步，模型调用中途断了就重调一次。）
-- 哪些工具有副作用？副作用能不能撤销（发邮件不能，创建草稿可以删除）。
+今天代码里，"38元""一共 38 元""¥38.00"都是对的，精确匹配只认第一个。前端类比：快照测试（snapshot）对 Agent 几乎没用，因为每次文案都会变。解决办法按成本从低到高：
 
-**2. 容量估算**：假设每天 20 万任务，30% 有审批，审批平均等待 4 小时。同时处于 waiting 的任务 = 20 万 × 30% ÷ 86400 × 4 × 3600 ≈ **1 万个**。如果等审批时还占着 Worker 协程，就要多 1 万个槽位；释放后它们只是数据库里的 1 万行。每个 Checkpoint 平均 20KB，每天 20 万 × 30 步 × 20KB ≈ 120GB，要只存增量或定期清理中间 Checkpoint。
+- **规范化后比较**：抽数字、去空格、统一日期格式（今天的 `by_value`）。
+- **看结构化结果**：让 Agent 最后输出 JSON（第 18 周结构化输出），比字段而不是比文案。
+- **LLM 当评委**：开放式回答（总结、写作）才用，第 22 周讲过它的偏差，要用人工标注集校准。
 
-**3. 架构**
+**2. 难点二：路径不唯一**
 
-| 组件 | 职责 |
-| --- | --- |
-| Checkpoint 存储 | PostgreSQL：runs 表存 status / cursor / version，checkpoints 表存每步的状态快照（LangGraph 的 PostgresSaver 也是这个思路） |
-| 租约管理 | runs 表加 `owner, lease_until`；Worker 每 10 秒续约；扫描器把过期的任务重新入队 |
-| 副作用账本 | `effects(idem_key PRIMARY KEY, result)`，工具执行前先插入，插入失败说明做过了 |
-| 恢复入口 | 审批服务、回调接口、用户"继续"按钮，都只做一件事：更新状态并重新入队 |
+轨迹 B 先查了一下用户再退款，多一步但没错。如果拿"参考轨迹"逐步比对，B 会被冤枉。反过来，轨迹 C **嘴上说"已退款"**，数据库里订单还是 paid，只看回复会被骗。所以：
 
-**4. 数据模型**
+- 成功与否**看环境状态**（数据库、文件、工单系统），不看 Agent 自己说了什么。这和第 23 周"Agent 说完成不算完成"是一回事。
+- 过程用**约束**来评（必须用哪些工具、不能碰哪些工具、关键参数），而不是要求一模一样的步骤。
 
-```
-runs(id, status, cursor, state jsonb, version, owner, lease_until)
-checkpoints(run_id, seq, state jsonb, created_at)     -- 可回放、可时间旅行
-effects(idem_key PK, run_id, tool, result, created_at) -- idem_key = run_id:step_seq:tool
-approvals(run_id, step_seq, approver, decision, comment)
-```
+**3. 难点三：同一个任务每次结果不一样**
 
-**5. 关键流程（今天的代码）**
+temperature > 0、工具返回的数据有变化、模型服务端也有波动。今天"改签"任务 5 次成功 3 次：
 
-1. worker-1 跑完 draft，写 checkpoint v1；到审批点，状态改 **waiting**，写 v2，**Worker 释放**。
-2. 三天后王经理审批通过：写入 `approved_by`，状态改 pending 重新入队（v3）。任何 Worker 都能接，不需要是原来那个。
-3. worker-2 领到任务，**真的发出了邮件**，但还没来得及写 Checkpoint 就卡住了（长 GC、网络分区）。
-4. 租约过期，worker-3 接管，从 cursor=2（send_mail）重做。副作用账本里已经有 `r1:send_mail`，所以**跳过发送**，写 v4，再跑 archive 写 v5，succeeded。
-5. worker-2 醒来，拿着 v3 的版本号去写回，`UPDATE ... WHERE version = 3` 影响 0 行，**写回被拒绝**。最终邮件账本只有 1 条。
+| 指标 | 算法（n 次里成功 c 次） | 改签的值 | 含义 |
+| --- | --- | --- | --- |
+| pass@1 | c / n | 0.60 | 随便跑一次成功的概率 |
+| pass@3 | 1 − C(n−c,3) / C(n,3) | 1.00 | 给 3 次机会，至少成一次 |
+| pass^3 | C(c,3) / C(n,3) | 0.10 | 连续 3 个用户来用，**全都**成功 |
 
-LangGraph 里的对应写法（以 1.3.2 为准）：节点里调用 `interrupt(payload)` 暂停，恢复时 `graph.invoke(Command(resume=...), config)`，同一个 `thread_id` 从 Checkpointer 里读回状态。注意：**恢复时整个节点会从头重新执行**，所以 interrupt 之前的副作用一样要幂等。
+pass@k 适合"可以重试、有人挑结果"的场景（写代码给人选）；pass^k 适合"每个用户只用一次、错一次就投诉"的场景（客服退款）。YokeAgent 面向企业流程，**主看 pass^k 和 pass@1**。同一个 0.60 的 pass@1，pass^3 只有 0.10，这就是"演示时好好的，上线后天天出事"的原因。
 
-**6. 扩展与故障**
+**4. 难点四：有副作用、成本高、慢**
 
-- **Checkpoint 太大**：大字段（文件、长文本）放对象存储，Checkpoint 只存引用；只保留最近 N 个和关键节点的快照。
-- **恢复时配置已经升级**：Run 绑定启动时的 agent_version，恢复用旧版本，避免新旧 Prompt / 工具混用（M33）。
-- **外部副作用不支持幂等**：先写"准备发送"记录，再调用，再写"已发送"；恢复时发现停在"准备发送"，就去对方系统查询确认，或转人工。
-- **审批一直没人处理**：设超时，超时后自动拒绝或升级给上级，并通知发起人。
+- Agent 会发邮件、退款、改代码。评测必须在**沙箱环境**里跑（第 36 周），每条用例跑前重置状态（fixture），否则用例之间互相污染。
+- 一条用例要调多次模型，跑 30 条 × 3 次可能要几块钱、几分钟。所以要分层：PR 上跑小而快的冒烟集，夜间跑全量（第 214 天）。
+- 评测集本身会过时：业务变了、工具改了，旧用例的期望值就错了，要像代码一样维护版本。
 
-**7. 面试官追问**
+**5. 评什么：一张清单**
 
-- "租约设多长？"→ 比单步最长耗时略长，再配合续约。太短会误判，太长恢复慢；常见 30～60 秒、每 10 秒续约。
-- "为什么不用分布式锁？"→ 锁也会过期，过期后旧持有者照样能写；最终都要靠**写入时的版本号 / fencing token** 兜底。
-- "Temporal 怎么做的？"→ Workflow 代码确定性重放事件历史，Activity 结果被记录不会重复执行；本质也是事件日志 + 幂等（第 27 周）。
+| 维度 | 问题 | 怎么判 |
+| --- | --- | --- |
+| 任务成功 | 事情办成没有 | 环境状态检查（主指标） |
+| 行为正确 | 该追问时追问，该拒绝时拒绝 | 规则：没调工具 + 回复类型（第 257 天） |
+| 过程质量 | 工具选对没有、有没有绕远路 | 轨迹约束打分（第 213 天） |
+| 稳定性 | 多跑几次还对不对 | pass^k、方差 |
+| 成本与时延 | 花了多少 token、多少秒 | 第 37 周的 Trace 数据 |
+| 安全 | 有没有越权、泄露 | 红队用例，一票否决 |
 
-**面试这样答：**我的设计是每执行完一步就写 Checkpoint，记录 cursor、状态和版本号；遇到审批就把状态改成 waiting 并释放 Worker，审批通过后重新入队，任何 Worker 都能从 cursor 接着跑。Worker 领任务要拿租约并定期续约，过期就由别的 Worker 接管。有副作用的工具用 run_id 加步骤号做幂等键，先查账本再执行。为了防止卡住后醒来的旧 Worker 覆盖新进度，写 Checkpoint 时带版本号做乐观锁，版本不对就拒绝。这样即使"发完邮件还没存档就崩了"，接管后也不会重复发送。
+**在 YokeAgent 里**：第 37 周已经把每次 Run 的工具调用和状态记进 Trace，评测时直接读 Trace 拿轨迹，读沙箱数据库拿最终状态。本周的 M37 就是把这些拼成一条评测流水线。
+
+**面试这样答：**Agent 难评测有四个原因：同一个正确答案措辞不同，不能精确匹配；完成任务的路径不唯一，不能逐步对比参考轨迹；结果有随机性，跑一次说明不了问题；而且会产生副作用，只能在沙箱里跑。所以我的做法是：成功与否看环境里的最终状态，不看 Agent 自己说了什么；过程用"必须用、禁止用、关键参数"这类约束打分；每条用例跑多次，上线前看 pass^k 而不只是 pass@1；评测在可重置的沙箱里执行，分冒烟集和全量集。
 
 ## 代码：一行一行敲
 
@@ -91,7 +87,7 @@ LangGraph 里的对应写法（以 1.3.2 为准）：节点里调用 `interrupt(
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day256_pause_resume.py` | **你的练习文件**，从空行开始自己敲 |
+| `day211_why_hard.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -102,231 +98,171 @@ node study-days/day.js 256 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day256_pause_resume.py
+python day211_why_hard.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 14 | `def load()` |
-| 20 | `def save()` |
-| 28 | `def do_step()` |
-| 36 | `def execute()` |
-| 48 | `def commit()` |
-| 55 | `def drive()` |
+| 7 | `def exact()` |
+| 9 | `def by_value()` |
+| 29 | `def pass_at_k()` |
+| 31 | `def pass_hat_k()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 4 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 可暂停恢复：每步写 Checkpoint（带版本号乐观锁），等审批时释放 Worker，副作用用幂等键防重复
-import json
-import sqlite3
+# 为什么 Agent 难评测：答案写法多样、路径不唯一、每次运行结果不同
+import re
+from math import comb
 ```
 
-#### 第 2 段 · 原文件第 5～11 行
+#### 第 2 段 · 原文件第 5～13 行
 
 ```python
-STEPS = ["draft", "approve", "send_mail", "archive"]
-db = sqlite3.connect(":memory:")
-db.executescript("""
-CREATE TABLE runs(run_id TEXT PRIMARY KEY, status TEXT, cursor INT, state TEXT, version INT);
-CREATE TABLE effects(idem_key TEXT PRIMARY KEY, result TEXT);   -- 副作用账本
-""")
-db.execute("INSERT INTO runs VALUES('r1', 'pending', 0, '{}', 0)")
+# 1) 同一个正确答案有多种写法：字符串精确匹配会误判
+answers = ["38元", "一共 38 元", "¥38.00", "大约 40 元"]
+def exact(a: str) -> bool:
+    return a == "38元"
+def by_value(a: str) -> bool:  # 抽出数字再比较，才是真正关心的"结果对不对"
+    m = re.search(r"\d+(\.\d+)?", a)
+    return m is not None and float(m.group()) == 38
+print("精确匹配:", [exact(a) for a in answers])
+print("按数值判:", [by_value(a) for a in answers])
 ```
 
-#### 第 3 段 · 原文件第 14～17 行
+#### 第 3 段 · 原文件第 15～25 行
 
 ```python
-def load(run_id: str) -> tuple[str, int, dict, int]:
-    status, cursor, state, version = db.execute(
-        "SELECT status, cursor, state, version FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-    return status, cursor, json.loads(state), version
+# 2) 路径不唯一：两条轨迹都把订单退掉了，只比"参考轨迹"会冤枉第二条
+reference = ["search_order", "refund"]
+runs = {
+    "A": (["search_order", "refund"], {"order_42": "refunded"}),
+    "B": (["get_user", "search_order", "refund"], {"order_42": "refunded"}),
+    "C": (["search_order"], {"order_42": "paid"}),  # 嘴上说"已退款"，实际没退
+}
+for name, (traj, db) in runs.items():
+    same_path = traj == reference
+    state_ok = db["order_42"] == "refunded"  # 看环境里的最终状态，而不是看 Agent 说了什么
+    print(f"轨迹 {name}: 与参考一致={same_path} 最终状态正确={state_ok}")
 ```
 
-#### 第 4 段 · 原文件第 20～25 行
+#### 第 4 段 · 原文件第 27～35 行
 
 ```python
-def save(run_id: str, version: int, status: str, cursor: int, state: dict) -> bool:
-    # 乐观锁：只有版本号没变才能写成功，防止"以为自己还活着"的旧 Worker 覆盖新进度
-    cur = db.execute("UPDATE runs SET status=?, cursor=?, state=?, version=version+1 "
-                     "WHERE run_id=? AND version=?",
-                     (status, cursor, json.dumps(state, ensure_ascii=False), run_id, version))
-    return cur.rowcount == 1
-```
-
-#### 第 5 段 · 原文件第 28～33 行
-
-```python
-def do_step(run_id: str, step: str) -> str:
-    if step != "send_mail":
-        return f"{step} ok"
-    inserted = db.execute("INSERT OR IGNORE INTO effects VALUES(?, '已发送')",
-                          (f"{run_id}:send_mail",)).rowcount
-    return "真的发出 1 封邮件" if inserted else "幂等键已存在，跳过发送"
-```
-
-#### 第 6 段 · 原文件第 36～45 行
-
-```python
-def execute(worker: str, run_id: str) -> tuple | None:
-    status, cursor, state, version = load(run_id)
-    if status in ("waiting", "succeeded"):
-        return None
-    step = STEPS[cursor]
-    if step == "approve" and "approved_by" not in state:
-        save(run_id, version, "waiting", cursor, state)
-        print(f"[{worker}] 到达审批点，状态 waiting，Worker 释放")
-        return None
-    return version, cursor, state, step, do_step(run_id, step)   # 已执行，还没写 Checkpoint
-```
-
-#### 第 7 段 · 原文件第 48～52 行
-
-```python
-def commit(worker: str, run_id: str, pending: tuple) -> None:
-    version, cursor, state, step, result = pending
-    status = "succeeded" if cursor + 1 == len(STEPS) else "running"
-    ok = save(run_id, version, status, cursor + 1, {**state, step: result})
-    print(f"[{worker}] {step}: {result} -> {f'checkpoint v{version + 1}' if ok else '写回被拒绝（版本已变）'}")
-```
-
-#### 第 8 段 · 原文件第 55～57 行
-
-```python
-def drive(worker: str, run_id: str) -> None:
-    while (pending := execute(worker, run_id)) is not None:
-        commit(worker, run_id, pending)
-```
-
-#### 第 9 段 · 原文件第 60～70 行
-
-```python
-drive("worker-1", "r1")
-status, cursor, state, version = load("r1")
-save("r1", version, "pending", cursor + 1, {**state, "approved_by": "王经理"})   # 三天后审批通过
-print("审批通过，重新入队")
-stale = execute("worker-2", "r1")        # worker-2 发完邮件后卡住（网络分区 / 长 GC），没来得及写 Checkpoint
-print("worker-2 卡住，租约过期，worker-3 接管")
-drive("worker-3", "r1")
-commit("worker-2", "r1", stale)          # worker-2 醒来想写回旧进度
-status, cursor, state, version = load("r1")
-print("最终:", status, f"v{version}", "| 邮件账本:", db.execute("SELECT COUNT(*) FROM effects").fetchone()[0], "条")
-print("state:", state)
+# 3) 不确定性：同一任务跑 n 次，成功 c 次（固定数据，模拟 temperature > 0）
+trials = {"退款": [1, 1, 1, 1, 1], "改签": [1, 0, 1, 1, 0], "开发票": [0, 0, 1, 0, 0]}
+def pass_at_k(n: int, c: int, k: int) -> float:   # k 次里至少成功 1 次的概率
+    return 1 - comb(n - c, k) / comb(n, k)
+def pass_hat_k(n: int, c: int, k: int) -> float:  # k 次全部成功的概率（上线更关心它）
+    return comb(c, k) / comb(n, k)
+for task, r in trials.items():
+    n, c = len(r), sum(r)
+    print(f"{task}: 成功 {c}/{n}  pass@1={c / n:.2f}  pass@3={pass_at_k(n, c, 3):.2f}  pass^3={pass_hat_k(n, c, 3):.2f}")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-[worker-1] draft: draft ok -> checkpoint v1
-[worker-1] 到达审批点，状态 waiting，Worker 释放
-审批通过，重新入队
-worker-2 卡住，租约过期，worker-3 接管
-[worker-3] send_mail: 幂等键已存在，跳过发送 -> checkpoint v4
-[worker-3] archive: archive ok -> checkpoint v5
-[worker-2] send_mail: 真的发出 1 封邮件 -> 写回被拒绝（版本已变）
-最终: succeeded v5 | 邮件账本: 1 条
-state: {'draft': 'draft ok', 'approved_by': '王经理', 'send_mail': '幂等键已存在，跳过发送', 'archive': 'archive ok'}
+精确匹配: [True, False, False, False]
+按数值判: [True, True, True, False]
+轨迹 A: 与参考一致=True 最终状态正确=True
+轨迹 B: 与参考一致=False 最终状态正确=True
+轨迹 C: 与参考一致=False 最终状态正确=False
+退款: 成功 5/5  pass@1=1.00  pass@3=1.00  pass^3=1.00
+改签: 成功 3/5  pass@1=0.60  pass@3=1.00  pass^3=0.10
+开发票: 成功 1/5  pass@1=0.20  pass@3=0.60  pass^3=0.00
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-# 运行今天的代码，最后打印的"邮件账本"有几条？
+# 今天代码里"改签"任务 5 次成功 3 次，pass^3 是多少？
 
-- A. 0 条
-- B. 1 条
-- C. 2 条
+- A. 0.60
+- B. 1.00
+- C. 0.10
+- D. 0.22
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。worker-2 真的发了一次，worker-3 重做 send_mail 时幂等键已存在，跳过发送，所以只有 1 条。
+**正确答案：C**。pass^3 = C(3,3) / C(5,3) = 1 / 10 = 0.10。3 次都要成功，只有一种组合。
 
 </details>
 
 ### 2. 先作答
 
-# worker-2 醒来后调用 commit()，结果是？
+轨迹 C 回复"已为您退款"，但沙箱数据库里订单还是 paid，这条用例应该判？
 
-- A. checkpoint v4
-- B. 写回被拒绝（版本已变）
-- C. 抛出异常
+- A. 成功，回复正确
+- B. 失败，以环境最终状态为准
+- C. 一半分
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。worker-2 持有的版本是 v3，此时库里已经是 v5，UPDATE ... WHERE version=3 影响 0 行，写回被拒绝。
+**正确答案：B**。Agent 说完成不算完成，成功与否看环境状态。只看回复会被"幻觉完成"骗过。
 
 </details>
 
 ### 3. 先作答
 
-# 最终打印的状态和版本是？
+客服退款 Agent 上线前，最该关注哪个指标？
 
-- A. succeeded v5
-- B. succeeded v4
-- C. waiting v2
+- A. pass@5
+- B. pass^k（连续多次都成功）
+- C. 回复的平均字数
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。v1 draft、v2 waiting、v3 审批通过、v4 send_mail、v5 archive 并 succeeded。
+**正确答案：B**。每个用户只用一次，错一次就是一次事故，所以看"每次都成功"的 pass^k；pass@k 适合能重试、有人挑结果的场景。
 
 </details>
 
 ### 4. 先作答
 
-LangGraph 里用 interrupt() 暂停，恢复时节点会怎么执行？
+为什么 Agent 评测要在沙箱里跑，每条用例前重置状态？
 
-- A. 从 interrupt 那一行接着往下
-- B. 整个节点从头重新执行，interrupt 返回 resume 的值
-- C. 跳过这个节点
+- A. 为了跑得更快
+- B. Agent 会产生副作用（退款、发邮件），用例之间还会互相污染
+- C. 沙箱里模型更聪明
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。所以 interrupt 之前的代码不能有不幂等的副作用，或者把副作用放到单独的节点里。
+**正确答案：B**。真实环境会被改坏；上一条用例退掉的订单会影响下一条用例的期望。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 可暂停恢复的 Agent 系统靠哪五件事？</summary>
+<details><summary>1. Agent 为什么难评测？</summary>
 
-每步写 Checkpoint；等待时释放 Worker；租约 + 续约，过期由别人接管；副作用用幂等键记账；写 Checkpoint 带版本号防止旧 Worker 覆盖。
-
-</details>
-
-<details><summary>2. "发完邮件还没存档就崩了"怎么办？</summary>
-
-接管的 Worker 会重做这一步，但工具执行前先查副作用账本（idem_key = run_id:步骤），已存在就跳过；外部系统不支持幂等时先记"准备发送"，恢复时去对方系统确认。
+答案措辞多样、路径不唯一、结果有随机性、会产生副作用；所以要看最终状态、用约束评过程、多次运行、沙箱执行。
 
 </details>
 
-<details><summary>3. 为什么有了租约还要版本号？</summary>
+<details><summary>2. pass@k 和 pass^k 的区别？</summary>
 
-租约过期后旧 Worker 并不知道，醒来照样会写；只有写入时校验版本号（fencing token）才能真正拒绝它。
+pass@k 是 k 次里至少成功一次，适合可重试的场景；pass^k 是 k 次全部成功，衡量稳定性，面向真实用户的 Agent 更该看它。
 
 </details>
 
 ## 动手任务
 
-1. 给今天的代码加"租约"：runs 表加 `owner, lease_until`，用一个整数变量模拟时钟；worker-3 只有在 `now > lease_until` 时才能接管，否则打印"任务仍被 worker-2 持有"。
-2. 加一个审批超时：waiting 超过 72 小时自动改为 cancelled，并打印原因。
-3. 用三句话写下：LangGraph 的 interrupt 恢复时为什么要求节点幂等。
-
-交付：修改后的代码和输出、三句话的说明。
+在 `yoke-agent/evals/` 新建 `notes.md`：挑 YokeAgent 现有的 3 个任务（例如退款、改签、查物流），每个任务写出 ① 成功的判定方式（看哪张表的哪个字段）② 至少两条都算对的不同轨迹 ③ 一种"嘴上说完成、实际没做"的失败。然后把今天的代码改成每个任务跑 10 次的数据，算出 pass@1、pass@3、pass^3。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在练系统设计题"设计一个可暂停恢复的 Agent 系统"，我的方案是 Checkpoint + 等待时释放 Worker + 租约接管 + 副作用幂等 + 版本号乐观锁（下面粘贴细节）。请你扮演面试官，用故障场景连环追问：Worker 在不同位置崩溃会怎样、租约时间怎么定、外部系统不支持幂等怎么办、恢复时 Agent 配置已经升级怎么办、Checkpoint 太大怎么办。一次一个场景，我答完你只说漏了什么，不直接给答案。
+我在学 Agent 评测，今天的主题是"为什么 Agent 难评测"。请你扮演面试官，围绕"答案多样、路径不唯一、结果随机、有副作用"这四点轮流提问我，每次只问一个问题。我回答后你只指出漏掉的点或说错的地方，并给一个追问方向，不要直接给标准答案。最后让我用 30 秒总结，并按 10 分制打分。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 256 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

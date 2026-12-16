@@ -1,61 +1,65 @@
-# 流式事件：同一次运行同时拿 updates（节点完成）、custom（进度）、messages（模型 token）
-import json
-from typing import TypedDict
+# 查询改写（指代消解 + 多查询扩展）+ 多路召回（BM25 + 向量）+ RRF 融合
+import hashlib, json, math
+from collections import Counter
 
-from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage
-from langgraph.config import get_stream_writer
-from langgraph.graph import END, START, StateGraph
+DOCS = {
+    "d1": "YokePro 会员退款政策：购买后 30 天内可全额退款",
+    "d2": "普通版退款政策：购买后 7 天内可无理由退款",
+    "d3": "YokePro 会员价格：每月 99 元，年付 899 元",
+    "d4": "退款到账时间：原路退回，3 到 5 个工作日到账",
+    "d5": "发票开具：在订单页申请电子发票",
+}
 
-# 假模型：固定回复，stream 时按空格切成多个 token 块
-llm = GenericFakeChatModel(messages=iter([AIMessage(content="断点 续跑 靠 Checkpoint")]))
+def grams(t: str) -> list[str]:
+    t = t.lower().replace(" ", "")
+    return [t[i:i + 2] for i in range(len(t) - 1)]   # 中文按字二元组切词，演示够用；生产用 jieba / 分词器
 
+class BM25:
+    def __init__(self, docs: dict[str, str], k1: float = 1.5, b: float = 0.75):
+        self.tf = {d: Counter(grams(t)) for d, t in docs.items()}
+        self.avg = sum(sum(c.values()) for c in self.tf.values()) / len(docs)
+        df = Counter(g for c in self.tf.values() for g in c)
+        self.idf = {g: math.log(1 + (len(docs) - n + 0.5) / (n + 0.5)) for g, n in df.items()}
+        self.k1, self.b = k1, b
+    def search(self, q: str, k: int = 3) -> list[str]:
+        def score(d: str) -> float:
+            c, L = self.tf[d], sum(self.tf[d].values())
+            return sum(self.idf.get(g, 0) * c[g] * (self.k1 + 1) / (c[g] + self.k1 * (1 - self.b + self.b * L / self.avg)) for g in grams(q))
+        return sorted((d for d in self.tf if score(d) > 0), key=lambda d: (-score(d), d))[:k]
 
-class State(TypedDict):
-    question: str
-    docs: list[str]
-    answer: str
+def embed(t: str, dim: int = 64) -> list[float]:
+    v = [0.0] * dim
+    for g in grams(t):
+        v[int(hashlib.md5(g.encode()).hexdigest(), 16) % dim] += 1
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
 
+def vector_search(q: str, k: int = 3) -> list[str]:
+    qv = embed(q)
+    sim = {d: sum(a * b for a, b in zip(qv, embed(t))) for d, t in DOCS.items()}
+    return sorted(sim, key=lambda d: (-sim[d], d))[:k]
 
-def retrieve(state: State) -> dict:
-    writer = get_stream_writer()  # 自定义事件通道，前端可以画进度条
-    docs = []
-    for i in range(1, 4):
-        docs.append(f"doc{i}")
-        writer({"progress": f"检索 {i}/3"})
-    return {"docs": docs}
+def fake_llm_rewrite(history: list[str], question: str) -> str:
+    # 假模型：真实项目里是一次 LLM 调用，要求返回 JSON；这里按脚本返回固定结果
+    return json.dumps({"standalone": "YokePro 会员能退款吗，退款多久到账",
+                       "queries": ["YokePro 会员退款政策", "退款到账时间"]}, ensure_ascii=False)
 
+def rrf(rankings: list[list[str]], k: int = 60) -> list[tuple[str, float]]:
+    score: Counter = Counter()
+    for r in rankings:
+        for rank, d in enumerate(r, 1):
+            score[d] += 1 / (k + rank)      # 只看名次不看原始分数，不同量纲的召回可以直接合并
+    return sorted(score.items(), key=lambda x: (-x[1], x[0]))
 
-def generate(state: State) -> dict:
-    msg = llm.invoke(f"根据 {state['docs']} 回答 {state['question']}")
-    return {"answer": msg.content}
-
-
-g = StateGraph(State)
-g.add_node("retrieve", retrieve)
-g.add_node("generate", generate)
-g.add_edge(START, "retrieve")
-g.add_edge("retrieve", "generate")
-g.add_edge("generate", END)
-app = g.compile()
-
-tokens: list[str] = []
-counts: dict[str, int] = {}
-for part in app.stream({"question": "怎么续跑", "docs": [], "answer": ""},
-                       stream_mode=["updates", "custom", "messages"], version="v2"):
-    kind, data = part["type"], part["data"]
-    counts[kind] = counts.get(kind, 0) + 1
-    if kind == "custom":
-        print("[custom ]", data["progress"])
-    elif kind == "messages":
-        chunk, meta = data  # (消息块, 元数据)
-        tokens.append(chunk.content)
-        print("[token  ]", repr(chunk.content), "来自节点", meta["langgraph_node"])
-    elif kind == "updates":
-        node, update = next(iter(data.items()))
-        print("[updates]", node, "完成 ->", update)
-
-print("前端拼出来的答案:", "".join(tokens))
-print("各类事件条数:", dict(sorted(counts.items())))
-# 转成 SSE 推给前端：event 用 type，data 用 JSON
-print("SSE 示例:", repr(f"event: updates\ndata: {json.dumps({'answer': '...'})}\n\n"))
+bm25 = BM25(DOCS)
+history = ["用户：YokePro 会员多少钱？", "助手：每月 99 元。"]
+question = "那它能退吗，多久到账？"
+print("原问题 BM25:", bm25.search(question), "向量:", vector_search(question))
+plan = json.loads(fake_llm_rewrite(history, question))
+queries = [plan["standalone"], *plan["queries"]]
+rankings = []
+for q in queries:
+    b, v = bm25.search(q, k=2), vector_search(q, k=2)
+    rankings += [b, v]
+    print(f"{q} -> BM25 {b} 向量 {v}")
+print("RRF 融合 top3:", [(d, round(s, 4)) for d, s in rrf(rankings)[:3]])

@@ -1,6 +1,0 @@
-{'type': 'start', 'run_id': 'r1', 'agent': 'researcher'}
-{'type': 'step', 'index': 1, 'action': 'search', 'output': 'search done'}
-{'type': 'step', 'index': 2, 'action': 'read', 'output': 'read done'}
-{'type': 'end', 'status': 'succeeded', 'steps': 2}
-{'type': 'end', 'status': 'stopped', 'reason': 'max_steps'} 2
-{'name': 'researcher', 'model': 'deepseek-chat', 'tools': ('search', 'read'), 'max_steps': 2} True

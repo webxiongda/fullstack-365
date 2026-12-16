@@ -1,64 +1,55 @@
-# Day 189 · 复盘日：持久化执行（闭卷 + 模拟面试）
+# Day 189 · 复盘日：Python 速通（对照 TS）（闭卷 + 模拟面试）
 
-> 第 27 周 · 持久化执行 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-06-20（周日） ｜ 类型：复盘日
+> 第 27 周 · Python 速通（对照 TS） ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-06-27（周日） ｜ 类型：复盘日
 
 ## 先说结论
 
-**今天学完你要能做到**：闭卷复盘第 27 周：长任务的问题、Run 状态机、断点续跑与幂等键、Temporal 重放原理、事件溯源，以及 M27 的租约接管
+**今天学完你要能做到**：闭卷复盘第 27 周「Python 速通（对照 TS）」，能讲清 5 个主题并说出本周项目证据
 
-**为什么值得学**："Worker 挂了怎么办、会不会重复执行"是 Agent 平台岗的必考题，这一周的内容就是一整套标准答案，复盘时要做到不看资料讲清楚
+**为什么值得学**：不复盘就会“学过但讲不出”；面试考的是提取和表达，不是重读
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 4 个问题：
 
-1. 本周的一条主线怎么讲？
-2. 检查点、租约、幂等键各保证什么？
+1. uv、.venv、pyproject.toml 分别对应前端的什么？
+2. 装了包却报 ModuleNotFoundError，最常见原因？
+3. .venv 和 node_modules 最大的区别？
+4. Python 里哪些值是假？和 JS 最大的不同？
 
 都能说清 → 直接跳到「自测题」和「动手任务」，用闭卷作答验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-今天是**复盘日（约 2 小时）**，**先闭卷，再看笔记**：
-
-1. **10 分钟**：白纸画出 M27 的时序：A 领取 → 心跳 → 卡死 → 租约过期 → B 领取（version+1）→ 幂等命中 → A 醒来写入失败；再画出六态状态机的转换图。
-2. **15 分钟**：做下面的周测，再到"复习"页把本周回忆卡过一遍。
-3. **15 分钟**：对照第 183～188 天内容，找出白纸上漏掉的点和做错的题。
-4. **30 分钟**：到"面试"页做一轮 **Agent 架构** 模拟面试（重点持久化执行），时间够再做一轮 **数据库与中间件**，让面试官追问 SKIP LOCKED、条件更新和事件日志表设计。
-5. **10 分钟**：错题写进错题本，补完 M27 没做完的验收项。
+**今天不学新知识**，把第 27 周「Python 速通（对照 TS）」闭卷过一遍。判断标准只有一个：能不能不看资料，把下面 5 个主题讲给一个前端同事听。
 
 #### 本周知识地图
 
-| 天 | 必须能说出来的 | 最常见的错 |
-| --- | --- | --- |
-| 183 长任务的问题 | 崩溃、重跑、超时；异步化 + 每步落库 + 幂等 + 状态机租约；至少一次 + 幂等 | 在接口里 await 整个 Agent；以为能做到严格恰好一次 |
-| 184 状态机 | 六态与终态；转换表；条件更新 WHERE status；同事务写事件；参数化测试 | 到处直接 SET status；把 failed 改回 running 当重试 |
-| 185 断点续跑与幂等 | 检查点存结果和模型回复；崩溃窗口；幂等键由 run + step + tool 组成；去重表先占位 | 幂等键用 uuid；重启后重新调模型 |
-| 186 Temporal | Workflow 编排可重放、Activity 干活有重试；History；确定性；patched 版本化 | Workflow 里调模型、用系统时间；以为 Activity 恰好一次 |
-| 187 事件溯源 | 只追加；纯函数折叠；快照是缓存；投影；seq 乐观并发；状态表 + 事件日志的折中 | 修改历史事件；apply 里做 IO |
-| 188 M27 | SKIP LOCKED 领取；心跳 1/3 租约；fencing version；数据库时间；幂等工具 | 续约失败不停止；只有租约没有 fencing |
+1. uv、虚拟环境与第一个 Python 项目
+2. 变量、类型与真假值：和 JS 不一样的坑
+3. list / dict / set / tuple 与推导式
+4. 函数：默认参数陷阱、*args / **kwargs、作用域
+5. 模块、包与 import 机制
 
-#### 三个"保证"别混
+#### 闭卷三问（先作答，再看回忆卡）
 
-| 机制 | 保证什么 | 保证不了什么 |
-| --- | --- | --- |
-| 检查点 | 已完成的步骤不重做 | 崩溃窗口里的那一步 |
-| 租约 + fencing | 同一时刻只有一个 Worker 的写入有效 | 旧 Worker 已经发出去的外部请求 |
-| 幂等键 | 外部副作用重复调用只生效一次 | 下游不支持且你没建去重表的情况 |
+1. uv、.venv、pyproject.toml 分别对应前端的什么？
+2. 装了包却报 ModuleNotFoundError，最常见原因？
+3. .venv 和 node_modules 最大的区别？
 
-三者叠加，才是"Worker 随便挂，结果和副作用都正确"。
+#### 复盘流程（2 小时）
 
-#### 怎么判断自己掌握了
+1. 30 分钟：闭卷做下面的 5 道题，不查资料。
+2. 30 分钟：把错题和没讲清的概念写成 3 条「下周要补」。
+3. 30 分钟：更新项目页 / 简历：这周新增了什么证据、什么数据。
+4. 30 分钟：做一轮 AI 模拟面试，重点讲这周的项目和取舍。
 
-- 能不看资料写出领取任务的 SQL（含 `SKIP LOCKED` 和租约过期条件），并解释为什么用数据库时间。
-- 能用 30 秒讲清 Temporal 的重放原理，并用 React Hooks 的调用顺序做类比。
-- 面试官说"Worker 发完邮件就 OOM 了"，能一步步讲出接下来发生什么、为什么邮件不会发两封。
-- 周测 6 题对 5 题以上。
+#### 下周预习
 
-#### 模拟面试建议
+下周主题是「Python 进阶语法」。先花 10 分钟看标题，写下 3 个你猜会讲的问题，带着问题上课。
 
-去"面试"页选 **Agent 架构**。常见追问链："长任务怎么做 → Worker 挂了怎么办 → 怎么知道它挂了 → 它没挂只是卡住了呢 → 重做会不会重复扣款 → 为什么不直接用 Temporal"。每题先给一句结论，再讲你在 M27 里的具体做法，最后主动说一个局限，比如"去重表里开始了但没结果的记录，我目前是查下游状态后再决定，个别下游查不到时只能转人工"。
+**面试这样答：**我能把「Python 速通（对照 TS）」讲成一条线：为什么需要、怎么做、失败了怎么办、在 140 万用户业务里怎么取舍。每个点都有一个项目或数据作为证据。
 
 ## 今天没有新代码
 
@@ -68,115 +59,134 @@
 
 ### 1. 先作答
 
-用户发起一个预计 5 分钟的 Agent 任务，接口怎么设计？
+刚 git clone 一个 uv 项目（有 pyproject.toml 和 uv.lock），第一条命令应该敲什么？
 
-- A. 接口里 await 整个 Agent，超时时间调到 10 分钟
-- B. 创建 pending 的 Run，立即返回 202 + run_id，Worker 执行，前端用 SSE 或轮询看进度
-- C. 前端 setTimeout 5 分钟后再请求结果
+- A. pip install -r requirements.txt
+- B. uv sync
+- C. uv init
+- D. source .venv/bin/activate
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。异步化是长任务的第一步，网关超时和发版重启都不会影响任务本身。
+**正确答案：B**。uv sync 按 uv.lock 创建 .venv 并装好依赖，相当于 pnpm install。uv init 是新建项目；.venv 还不存在，没东西可激活。
 
 </details>
 
 ### 2. 先作答
 
-TRANSITIONS 里没有 (succeeded, start)，fire(db, "r1", "start") 会？
+print(bool("False"), not [])
 
-- A. 把 r1 改成 running
-- B. 抛出 IllegalTransition
-- C. 新建一个 Run
+- A. False True
+- B. True True
+- C. True False
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。终态不可逆，表里没有的转换一律拒绝。
+**正确答案：B**。非空字符串都是真，哪怕内容是 "False"；空列表是假，not [] 为 True。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-下面哪种幂等键在崩溃重跑时会失效？
+```python
+m = [[1, 2], [3, 4]]
+copy = m[:]
+copy[0].append(9)
+print(m)
+```
 
-- A. f"{run_id}:{step}:send_email"
-- B. 已落库的 tool_call_id
-- C. 调用前现生成的 uuid4()
+- A. [[1, 2], [3, 4]]
+- B. [[1, 2, 9], [3, 4]]
+- C. [[1, 2], [3, 4], 9]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。现生成的 uuid 每次都不同，下游无法识别重复请求。
+**正确答案：B**。切片是浅拷贝，外层是新列表，但子列表还是同一个对象。
 
 </details>
 
-### 4. 先作答
+### 4. 看代码，猜输出
 
-Temporal Workflow 重放时，已经有结果的 Activity 会？
+```python
+def run(task, *, dry_run=False): ...
 
-- A. 重新执行一遍
-- B. 直接返回 History 里的结果，不执行
-- C. 跳过且返回 None
+下面哪个调用合法？
+```
+
+- A. run("a", True)
+- B. run("a", dry_run=True)
+- C. run(task="a", True)
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。重放靠历史结果"快进"，只有历史里没有的步骤才真正执行。
+**正确答案：B**。* 之后的参数只能按关键字传；位置参数也不能写在关键字参数后面。
 
 </details>
 
-### 5. 先作答
+### 5. 看代码，猜输出
 
-事件溯源里发现一条 StepCompleted 的 tokens 记多了 300，怎么处理？
+```python
+# config.py
+MAX = 3
 
-- A. UPDATE 那条事件
-- B. 追加一条 TokensAdjusted(delta=-300) 更正事件
-- C. 删除那条事件重新写
+# main.py
+from config import MAX
+import config
+config.MAX = 10
+print(MAX, config.MAX)
+```
 
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。事件不可修改，像会计一样追加冲正记录，历史可追溯。
-
-</details>
-
-### 6. 先作答
-
-Worker A 卡了 40 秒后醒来（租约 30 秒，已被 B 接管），A 写进度时怎么被挡住？
-
-- A. 靠 SKIP LOCKED
-- B. 靠写入时带上领取时的 version（fencing），version 已变，写入影响 0 行
-- C. 靠心跳
+- A. 10 10
+- B. 3 10
+- C. 3 3
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。SKIP LOCKED 只用在领取时；挡住旧 Worker 写入靠 fencing token。
+**正确答案：B**。from import 把当时的值绑定到 main 的 MAX 上，后续改 config.MAX 不影响它。和 ESM 的实时绑定不同。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 本周的一条主线怎么讲？</summary>
+<details><summary>1. uv、.venv、pyproject.toml 分别对应前端的什么？</summary>
 
-长任务会崩溃和超时 → 接口异步化 → 状态机管理生命周期 → 每步检查点断点续跑 → 副作用幂等 → 租约心跳 + fencing 让别的 Worker 安全接手 → 事件日志可审计可回放；Temporal 是把这些做成平台。
+uv ≈ pnpm + nvm；.venv ≈ node_modules（但带解释器）；pyproject.toml ≈ package.json，uv.lock ≈ pnpm-lock.yaml。
 
 </details>
 
-<details><summary>2. 检查点、租约、幂等键各保证什么？</summary>
+<details><summary>2. 装了包却报 ModuleNotFoundError，最常见原因？</summary>
 
-检查点保证已完成步骤不重做；租约 + fencing 保证同一时刻只有一个 Worker 的写入有效；幂等键保证外部副作用只生效一次。
+用错了解释器（比如系统 python3），没用项目 .venv 里的。用 uv run 执行就不会错。
+
+</details>
+
+<details><summary>3. .venv 和 node_modules 最大的区别？</summary>
+
+Python 按当前解释器的 site-packages 找包，不会逐级向上找；一个环境里每个包只能有一个版本。
+
+</details>
+
+<details><summary>4. Python 里哪些值是假？和 JS 最大的不同？</summary>
+
+0、0.0、""、None、空容器（[]、{}、set()）是假。JS 里空数组和空对象是真。
 
 </details>
 
 ## 动手任务
 
-在 `yoke-agent/docs/review/week27.md` 写周复盘：① 画出（或文字描述）Run 六态状态机和 M27 的接管时序；② 用自己的话写"检查点、租约、fencing、幂等键"各保证什么、保证不了什么；③ 用一段话比较"自研状态机 + 租约"和 Temporal，写清你为什么选现在的方案；④ 周测和模拟面试答错的题，每题写"错在哪 + 正确说法"；⑤ M27 验收标准完成情况，没完成的写原因和补做时间。push 到 GitHub。
+1. 闭卷做 5 道题，错题写进 mistakes.md。
+2. 写 300 字周复盘：学会了什么、哪里卡住、下周怎么改。
+3. 更新项目页 M27 的证据；做一轮模拟面试。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位 AI Agent 平台研发岗的面试官，现在对我做"持久化执行"方向的模拟面试，时长 20 分钟。范围：长任务的崩溃和超时、Run 状态机设计、断点续跑与幂等键、Temporal 的 Workflow / Activity 与重放、事件溯源与执行日志，以及我做的 M27（PostgreSQL 租约 + 心跳 + fencing + 幂等键）。规则：一次只问一个问题，根据我的回答连环追问 2～3 层（例如"Worker 挂了怎么办 → 只是卡住呢 → 醒来后会怎样"）；我答完不要立刻给标准答案，最后统一打分（满分 10 分），列出我答得最差的 3 个点和改进方向。
+你是资深技术面试官。今天复盘第 27 周「Python 速通（对照 TS）」，范围是：uv、虚拟环境与第一个 Python 项目；变量、类型与真假值：和 JS 不一样的坑；list / dict / set / tuple 与推导式；函数：默认参数陷阱、*args / **kwargs、作用域；模块、包与 import 机制。请一次只问一个问题，先问概念，再追项目里的落地和失败场景。我答完你再指出漏洞，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 4 张回忆卡能不看资料说清楚
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）
 - [ ] 能用自己的话向一个前端同事解释今天的内容

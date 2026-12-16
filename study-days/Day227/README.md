@@ -1,20 +1,21 @@
-# Day 227 · 模型升级的回归风险
+# Day 227 · Redis 数据结构与缓存
 
-> 第 33 周 · 版本与配置管理 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-28（周三） ｜ 类型：课程日
+> 第 33 周 · 鉴权与 Redis ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-04（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清换模型（或升级模型快照）会带来哪几类回归，并写出"逐条对比 + P0 用例零退化 + 成本涨幅"的上线门禁，而不是只看平均成功率
+**今天学完你要能做到**：会选 Redis 的 5 种基本数据结构，能写出 Cache-Aside 读路径并设置合理的过期时间
 
-**为什么值得学**：厂商每隔几个月就发新快照、旧快照会下线，"换模型后 Agent 变差了怎么发现"是 Agent 岗必问题；今天的门禁就是 M33 里"评测结果绑定版本、不达标不能灰度"的规则
+**为什么值得学**：Redis 是后端面试必考中间件；YokeAgent 里的缓存、限流、分布式锁、任务队列都建在 Redis 上
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 换模型会带来哪些回归？
-2. 模型升级的上线门禁怎么定？
+1. Redis 为什么快？
+2. Cache-Aside 怎么读、怎么写？
+3. 5 种基本结构各举一个用途？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,50 +23,68 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 模型快照 snapshot | 带日期的固定模型版本，例如 model-a-2026-06；不带日期的别名会被厂商悄悄指向新版本 |
-| 回归 regression | 原来能做对的事，改动之后做不对了 |
-| 翻转 flip | 同一条评测用例，新旧版本结果不同：通过变失败叫退化，失败变通过叫变好 |
-| P0 用例 | 出错就是线上事故的关键用例，比如退款工具、给下游的 JSON 格式 |
-| 上线门禁 gate | 几条必须同时满足的规则，不满足就不允许进入灰度 |
-| 弃用 deprecation | 厂商宣布旧快照在某天下线，到期前必须迁移 |
+| Redis | 跑在内存里的键值数据库，单线程执行命令，读写一次通常不到 1 毫秒 |
+| TTL | Time To Live，key 的剩余寿命，到期自动删除 |
+| Cache-Aside 旁路缓存 | 读：先查缓存，没有再查库并回填；写：先改库再删缓存。最常用的缓存模式 |
+| 命中率 | 命中次数 / 总读取次数，缓存有没有用就看这个数 |
+| 惰性删除 + 定期删除 | Redis 删过期 key 的两种方式：访问时发现过期就删 + 后台定期随机抽查 |
+| maxmemory-policy | 内存满了淘汰谁，缓存场景常用 allkeys-lru |
 
-**结论**：换模型是 Agent 平台风险最大的改动之一，因为模型的变化是**全方位的**：输出格式、工具调用习惯、啰嗦程度、拒答倾向、时延都会变。防守方法是**固定快照 + 同一评测集跑新旧两版 + 逐条对比**，门禁至少看三件事：总成功率不明显下降、P0 用例零退化、成本和时延涨幅在范围内。今天的代码里新模型平均成功率和旧模型一样（都是 75%），但还是被拦住了。
+**结论**：Redis 快，是因为数据在内存、单线程没有锁竞争、用 IO 多路复用同时处理大量连接（和 Node 的事件循环是同一个思路）。选数据结构看**访问方式**：整体读写用 String，按字段读写用 Hash，排队用 List / Stream，去重用 Set，排行和按时间排序用 ZSet。
 
-**1. 换模型会坏在哪**
+**1. 5 种基本结构和 YokeAgent 里的用法**
 
-| 回归类型 | 典型表现 | 怎么测 |
-| --- | --- | --- |
-| 输出格式 | JSON 外面多包一层 markdown 代码块，下游 `json.loads` 直接报错 | 结构化输出用 Schema 校验（第 10 周） |
-| 工具调用 | 该调工具时直接回答；工具名或参数写法变了；一次调多个工具 | 轨迹评测：工具选择和参数（第 31 周） |
-| 啰嗦程度 | 输出 token 变多，成本和时延一起涨 | 统计平均输出 token |
-| 拒答 / 安全 | 更爱拒绝，或者更容易被提示注入带跑 | "应拒绝"和注入用例集（第 29、31 周） |
-| 对 Prompt 的敏感度 | 旧 Prompt 里的技巧在新模型上没用，甚至起反作用 | 同一评测集对比 |
+| 结构 | 常用命令 | YokeAgent 里用来干嘛 | 前端类比 |
+| --- | --- | --- | --- |
+| String | SET k v EX 300 / GET / INCR | Agent 详情 JSON 缓存、限流计数器、分布式锁 | localStorage 的一个 key |
+| Hash | HSET / HGET / HGETALL | 一次 Run 的实时状态（status、step、tokens），只改一个字段 | 一个对象 {} |
+| List | LPUSH / RPOP / BRPOP | 简单任务队列（arq 底层其实用 ZSet 按执行时间排队） | 数组 push / shift |
+| Set | SADD / SISMEMBER | 已处理的幂等键、在线用户集合 | new Set() |
+| ZSet | ZADD / ZINCRBY / ZREVRANGE | Agent 调用排行、按时间排序的延迟任务、滑动窗口限流 | 带分数、自动排序的 Map |
 
-**2. 为什么不能只看平均分**：平均成功率是"变好的"和"变坏的"相互抵消后的结果。今天的例子里，`multi_step` 变好了，`json_format` 退化了，平均分不变；但 `json_format` 是 P0，下游服务一解析就崩，这是线上事故。所以对比报告必须**逐条列出翻转**，退化的用例要人看一眼。
+还有 Stream（带消费组的消息队列）、Bitmap（签到）、HyperLogLog（UV 估算），知道用途即可。
 
-**3. 门禁规则怎么定**（今天代码的三条，YokeAgent 实际用的也是这个结构）
+**2. Cache-Aside 的读写**
 
 ```
-成功率下降不超过 2 个点     # 评测集小的时候噪声大，阈值要结合样本量
-P0 用例零退化               # 一条都不能坏
-输出 token 涨幅不超过 20%   # 成本和时延的代理指标
+读：GET yoke:agent:a1 → 命中就返回
+    → 没命中：查 PostgreSQL → SET yoke:agent:a1 <json> EX 300 → 返回
+写：UPDATE agents ... → DEL yoke:agent:a1   （先改库，再删缓存，明天细讲为什么）
 ```
 
-评测集越小，结果的随机波动越大：30 条用例里 1 条翻转就是 3.3 个点。所以要么扩大评测集，要么**每条用例跑 3 次取多数**（模型有随机性），要么把阈值设得宽一点但配合人工复核翻转用例。
+- **key 命名**：`项目:实体:id`，例如 `yoke:agent:a1`、`yoke:run:r1`。冒号分层，Redis 客户端会按层级展示，也方便按前缀排查。
+- **一定要设 TTL**：没有过期时间的缓存只会越积越多，数据不一致时也没有自愈机会。详情类 5～30 分钟，配置类可以更长。
+- **value 存什么**：JSON 字符串最通用；只改个别字段的用 Hash。不要存超大 value（超过 10KB 就要警惕，大 key 会阻塞单线程）。
+- **TTL 返回值**：-2 表示 key 不存在，-1 表示存在但没设过期，正数是剩余秒数。今天的模拟代码按同样规则实现。
 
-**4. 工程上的做法**
+**3. 什么数据适合缓存**：读多写少（Agent 配置、模型列表）、算起来贵（统计报表）、能容忍短暂不一致。余额、库存这类强一致数据不要只靠缓存。
 
-- **固定快照**：配置里写 `model-a-2026-06`，不写 `model-a`。别名会被厂商指向新版本，等于有人在你不知道的时候换了模型。
-- **换模型 = 发布新配置版本**：模型名是配置快照的一部分（昨天），换模型走同样的"评测 → 灰度 → 全量"流程，回滚就是指回旧版本。
-- **Prompt 跟着调**：新模型往往要配合改 Prompt，改完的 Prompt 和新模型一起作为一个新配置版本评测。
-- **提前迁移**：看到弃用公告就开始跑对比，不要等到下线前一周。
-- **线上影子流量**：可以把一部分真实请求复制一份发给新模型（不返回给用户），对比两边的结果，这叫 shadow 测试；注意影子请求不能执行有副作用的工具。
+**4. redis-py 异步写法（项目里用这个）**
 
-**前端类比**：换模型就像**升级 React 大版本**：API 看起来没变，但渲染时机、Strict Mode 行为都可能变。前端的做法是跑完整的 E2E 回归 + 截图对比（视觉回归），看的是"哪些用例变了"，而不是"通过率是多少"。今天的逐条翻转报告就是 Agent 版的视觉回归 diff。
+```
+import json
+import redis.asyncio as redis
 
-**在 YokeAgent 里**：第 31 周的评测流水线在 CI 里跑，结果写进 `eval_result` 表并绑定 `config_version`；发布页点"开始灰度"时先查这张表，不满足门禁就按钮置灰并列出原因。
+r = redis.from_url("redis://localhost:6379/0", decode_responses=True)  # 自带连接池，全局一个实例
 
-**面试这样答：**换模型的回归是全方位的，格式、工具调用、输出长度、拒答都会变。我的做法是配置里固定带日期的模型快照，换模型等于发布一个新的配置版本；用同一个评测集跑新旧两版，逐条列出翻转的用例，门禁要求成功率不明显下降、P0 用例零退化、输出 token 涨幅不超过 20%。只看平均分会被"有的变好有的变坏"抵消掉，我遇到过平均分不变但 JSON 格式变了的情况。评测集小的时候每条跑多次，翻转用例人工复核。
+async def get_agent(agent_id: str) -> dict:
+    key = f"yoke:agent:{agent_id}"
+    if (cached := await r.get(key)) is not None:
+        return json.loads(cached)
+    row = await agent_repo.get(agent_id)
+    await r.set(key, json.dumps(row), ex=300)
+    return row
+
+await r.hset("yoke:run:r1", mapping={"status": "running", "step": 3})
+await r.zincrby("yoke:rank:calls", 1, "a1")
+top = await r.zrevrange("yoke:rank:calls", 0, 9, withscores=True)
+```
+
+FastAPI 里在 lifespan 里创建客户端、关闭时 `await r.aclose()`，通过 Depends 注入，测试时换成假实现（就像今天的 MiniRedis）。
+
+**5. 持久化一句话**：RDB 是定时快照，AOF 是记录每条写命令；缓存场景丢一点无所谓，做锁、队列时建议开 AOF everysec。第 39 周再深入集群和持久化。
+
+**面试这样答：**Redis 基于内存、单线程执行命令、用 IO 多路复用处理连接，所以很快。常用结构有 String、Hash、List、Set、ZSet，我按访问方式选：整体缓存用 String，部分字段更新用 Hash，排行和延迟任务用 ZSet，去重用 Set。缓存用 Cache-Aside：读时未命中查库回填并设 TTL，写时先更新数据库再删除缓存；key 按"项目:实体:id"命名，所有缓存都设过期时间，并监控命中率和大 key。
 
 ## 代码：一行一行敲
 
@@ -75,7 +94,7 @@ P0 用例零退化               # 一条都不能坏
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day227_model_regression.py` | **你的练习文件**，从空行开始自己敲 |
+| `day45_redis_sim.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -86,209 +105,280 @@ node study-days/day.js 227 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day227_model_regression.py
+python day45_redis_sim.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 11 | `def old_model()` |
-| 18 | `def new_model()` |
-| 25 | `def judge()` |
-| 36 | `def run()` |
+| 5 | `class FakeClock` |
+| 9 | `class MiniRedis` |
+| 10 | `def __init__()` |
+| 13 | `def _alive()` |
+| 19 | `def set()` |
+| 24 | `def get()` |
+| 27 | `def ttl()` |
+| 32 | `def hset()` |
+| 35 | `def lpush()` |
+| 38 | `def rpop()` |
+| 42 | `def zincrby()` |
+| 46 | `def zrevrange()` |
+| 56 | `def get_agent()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 16 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# 模型升级回归：同一个评测集跑新旧两个模型，逐条对比，平均分涨了也可能不能上线
+# 用 dict + 假时钟模拟 Redis 的常用结构和过期，再写一个 Cache-Aside 读路径
 import json
 ```
 
-#### 第 2 段 · 原文件第 4～8 行
+#### 第 2 段 · 原文件第 5～6 行
 
 ```python
-# 评测集：每条有 id、是否关键（P0）、验收函数
-CASES = [
-    ("refund_tool", True), ("order_query", True), ("json_format", True), ("faq_return", False),
-    ("faq_invoice", False), ("chitchat", False), ("multi_step", False), ("ambiguous", False),
-]
+class FakeClock:
+    now = 0.0  # 假时钟：测试里手动拨动，不用真的等 300 秒
 ```
 
-#### 第 3 段 · 原文件第 11～15 行
+#### 第 3 段 · 原文件第 9～11 行
 
 ```python
-def old_model(case: str) -> dict:
-    # 假模型：旧快照 model-a-2026-01，两个难题做不好
-    bad = {"multi_step", "ambiguous"}
-    return {"ok_text": case not in bad, "json": '{"intent": "x"}', "tool": "refund" if case == "refund_tool" else None,
-            "out_tokens": 120}
+class MiniRedis:
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock, self.data, self.expire_at = clock, {}, {}
 ```
 
-#### 第 4 段 · 原文件第 18～22 行
-
-````python
-def new_model(case: str) -> dict:
-    # 假模型：新快照 model-a-2026-06，难题变好了，但 JSON 外面多包了一层 markdown，回答也更啰嗦
-    json_text = '```json\n{"intent": "x"}\n```' if case == "json_format" else '{"intent": "x"}'
-    return {"ok_text": case != "ambiguous", "json": json_text, "tool": "refund" if case == "refund_tool" else None,
-            "out_tokens": 165}
-````
-
-#### 第 5 段 · 原文件第 25～33 行
+#### 第 4 段 · 原文件第 13～17 行
 
 ```python
-def judge(case: str, out: dict) -> bool:
-    if case == "json_format":
-        try:
-            json.loads(out["json"])                 # 下游直接 json.loads，格式变了就是线上事故
-        except json.JSONDecodeError:
-            return False
-    if case == "refund_tool" and out["tool"] != "refund":
-        return False
-    return out["ok_text"]
+    def _alive(self, key: str) -> bool:
+        exp = self.expire_at.get(key)
+        if exp is not None and self.clock.now >= exp:  # 惰性删除：访问时才发现过期
+            del self.data[key], self.expire_at[key]
+        return key in self.data
 ```
 
-#### 第 6 段 · 原文件第 36～37 行
+#### 第 5 段 · 原文件第 19～22 行
 
 ```python
-def run(model) -> dict[str, tuple[bool, int]]:
-    return {c: (judge(c, o := model(c)), o["out_tokens"]) for c, _ in CASES}
+    def set(self, key: str, val: str, ex: int | None = None) -> None:
+        self.data[key] = val
+        if ex: self.expire_at[key] = self.clock.now + ex
+        else: self.expire_at.pop(key, None)
 ```
 
-#### 第 7 段 · 原文件第 40～44 行
+#### 第 6 段 · 原文件第 24～25 行
 
 ```python
-old, new = run(old_model), run(new_model)
-rate = lambda r: sum(ok for ok, _ in r.values()) / len(r)
-tokens = lambda r: sum(t for _, t in r.values()) / len(r)
-print(f"旧模型 成功率 {rate(old):.1%}  平均输出 {tokens(old):.0f} token")
-print(f"新模型 成功率 {rate(new):.1%}  平均输出 {tokens(new):.0f} token")
+    def get(self, key: str) -> str | None:
+        return self.data[key] if self._alive(key) else None
 ```
 
-#### 第 8 段 · 原文件第 46～49 行
+#### 第 7 段 · 原文件第 27～30 行
 
 ```python
-for c, p0 in CASES:
-    if old[c][0] != new[c][0]:
-        flip = "变好" if new[c][0] else "退化"
-        print(f"  {c:<12} {flip}{'（P0 关键用例）' if p0 else ''}")
+    def ttl(self, key: str) -> int:
+        if not self._alive(key): return -2           # 和 Redis 一样：不存在返回 -2
+        exp = self.expire_at.get(key)
+        return -1 if exp is None else int(exp - self.clock.now)
 ```
 
-#### 第 9 段 · 原文件第 51～59 行
+#### 第 8 段 · 原文件第 32～33 行
 
 ```python
-# 上线门禁：三条都满足才能放量
-p0_regress = [c for c, p0 in CASES if p0 and old[c][0] and not new[c][0]]
-cost_up = tokens(new) / tokens(old) - 1
-checks = {"成功率不下降超过 2 个点": rate(new) >= rate(old) - 0.02,
-          "P0 用例零退化": not p0_regress,
-          "输出 token 涨幅不超过 20%": cost_up <= 0.20}
-for name, ok in checks.items():
-    print(("✅ " if ok else "❌ ") + name)
-print("结论:", "允许灰度" if all(checks.values()) else f"阻止上线，P0 退化 {p0_regress}，token 涨幅 {cost_up:.1%}")
+    def hset(self, key: str, field: str, val: str) -> None:
+        self.data.setdefault(key, {})[field] = val
+```
+
+#### 第 9 段 · 原文件第 35～36 行
+
+```python
+    def lpush(self, key: str, *vals: str) -> None:
+        for v in vals: self.data.setdefault(key, []).insert(0, v)
+```
+
+#### 第 10 段 · 原文件第 38～40 行
+
+```python
+    def rpop(self, key: str) -> str | None:
+        lst = self.data.get(key) or []
+        return lst.pop() if lst else None
+```
+
+#### 第 11 段 · 原文件第 42～44 行
+
+```python
+    def zincrby(self, key: str, inc: float, member: str) -> None:
+        z = self.data.setdefault(key, {})
+        z[member] = z.get(member, 0) + inc
+```
+
+#### 第 12 段 · 原文件第 46～47 行
+
+```python
+    def zrevrange(self, key: str, n: int) -> list[tuple[str, float]]:
+        return sorted(self.data.get(key, {}).items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+```
+
+#### 第 13 段 · 原文件第 50～53 行
+
+```python
+clock = FakeClock()
+r = MiniRedis(clock)
+DB = {"a1": {"name": "客服助手", "model": "deepseek-chat"}}
+stats = {"hit": 0, "miss": 0}
+```
+
+#### 第 14 段 · 原文件第 56～64 行
+
+```python
+def get_agent(agent_id: str) -> dict:
+    key = f"yoke:agent:{agent_id}"           # key 命名：项目:实体:id
+    if (cached := r.get(key)) is not None:
+        stats["hit"] += 1
+        return json.loads(cached)
+    stats["miss"] += 1
+    row = DB[agent_id]                        # 缓存没有 → 查库 → 回填并设置过期
+    r.set(key, json.dumps(row, ensure_ascii=False), ex=300)
+    return row
+```
+
+#### 第 15 段 · 原文件第 67～72 行
+
+```python
+for _ in range(3): get_agent("a1")
+print("3 次读取:", stats, "TTL:", r.ttl("yoke:agent:a1"))
+clock.now += 301
+print("301 秒后 TTL:", r.ttl("yoke:agent:a1"))
+get_agent("a1")
+print("过期后再读:", stats)
+```
+
+#### 第 16 段 · 原文件第 74～80 行
+
+```python
+r.hset("yoke:run:r1", "status", "running"); r.hset("yoke:run:r1", "step", "3")
+print("Hash:", r.data["yoke:run:r1"])
+r.lpush("yoke:queue", "task1", "task2", "task3")
+print("List 队列先进先出:", r.rpop("yoke:queue"), r.rpop("yoke:queue"))
+for agent, calls in [("a1", 5), ("a2", 9), ("a3", 5)]:
+    r.zincrby("yoke:rank:calls", calls, agent)
+print("ZSet 排行:", r.zrevrange("yoke:rank:calls", 2))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-旧模型 成功率 75.0%  平均输出 120 token
-新模型 成功率 75.0%  平均输出 165 token
-  json_format  退化（P0 关键用例）
-  multi_step   变好
-✅ 成功率不下降超过 2 个点
-❌ P0 用例零退化
-❌ 输出 token 涨幅不超过 20%
-结论: 阻止上线，P0 退化 ['json_format']，token 涨幅 37.5%
+3 次读取: {'hit': 2, 'miss': 1} TTL: 300
+301 秒后 TTL: -2
+过期后再读: {'hit': 2, 'miss': 2}
+Hash: {'status': 'running', 'step': '3'}
+List 队列先进先出: task1 task2
+ZSet 排行: [('a2', 9), ('a1', 5)]
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，新旧模型的成功率分别是？
+```python
+# 运行今天的代码
+for _ in range(3): get_agent("a1")
+print(stats)
+```
 
-- A. 旧 75.0%，新 87.5%
-- B. 旧 75.0%，新 75.0%
-- C. 旧 62.5%，新 75.0%
+- A. {'hit': 3, 'miss': 0}
+- B. {'hit': 2, 'miss': 1}
+- C. {'hit': 0, 'miss': 3}
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。旧模型错 multi_step 和 ambiguous；新模型修好了 multi_step，但 json_format 退化，ambiguous 仍错，也是 6/8。
+**正确答案：B**。第一次缓存里没有，查库回填（miss 1），后两次命中（hit 2）。
 
 </details>
 
 ### 2. 先作答
 
-# 新模型 json_format 用例的输出是 ```json\n{"intent": "x"}\n```，judge 为什么判失败？
+Redis 里 TTL 某个 key 返回 -1，说明什么？
 
-- A. intent 的值不对
-- B. json.loads 解析外面包了 markdown 的文本会抛 JSONDecodeError
-- C. 输出太长
+- A. key 不存在
+- B. key 存在但没有设置过期时间
+- C. key 已经过期
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。多包的那层代码块标记不是合法 JSON，下游直接解析就会出错，所以它是 P0 退化。
+**正确答案：B**。-2 是不存在（含已过期被删），-1 是永不过期。缓存 key 出现 -1 往往是忘了设 EX。
 
 </details>
 
 ### 3. 先作答
 
-配置里写 model: "model-a"（不带日期的别名）有什么风险？
+要实时更新一次 Run 的 status 和 step 两个字段，其他字段不动，用哪种结构？
 
-- A. 没有风险，总能用到最新最好的
-- B. 厂商把别名指向新快照时，等于没经过评测就换了模型
-- C. 别名调用更贵
+- A. String 存整个 JSON
+- B. Hash
+- C. Set
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。要写带日期的快照，换模型必须作为新配置版本走评测和灰度。
+**正确答案：B**。Hash 可以只改单个字段；String 存 JSON 要读出来改完再整体写回，并发时还会互相覆盖。
 
 </details>
 
-### 4. 先作答
+### 4. 看代码，猜输出
 
-评测集只有 30 条，新版本成功率从 80% 变成 76.7%，最合理的处理？
+```python
+ZINCRBY rank 5 a1
+ZINCRBY rank 9 a2
+ZINCRBY rank 5 a3
+ZREVRANGE rank 0 0
+```
 
-- A. 直接判定新版本更差
-- B. 看翻转的是哪条、每条多跑几次，结合 P0 和成本一起判断
-- C. 忽略，差别太小
+- A. a1
+- B. a2
+- C. a3
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。30 条里 1 条翻转就是 3.3 个点，噪声很大；要看具体翻转用例并重复运行。
+**正确答案：B**。ZREVRANGE 按分数从高到低，取第 0 个，a2 分数最高。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 换模型会带来哪些回归？</summary>
+<details><summary>1. Redis 为什么快？</summary>
 
-输出格式、工具调用习惯、输出长度（成本和时延）、拒答和安全、对原 Prompt 的敏感度。
+数据在内存；单线程执行命令没有锁竞争；IO 多路复用同时处理大量连接。
 
 </details>
 
-<details><summary>2. 模型升级的上线门禁怎么定？</summary>
+<details><summary>2. Cache-Aside 怎么读、怎么写？</summary>
 
-固定快照；同一评测集跑新旧两版逐条对比；成功率不明显下降、P0 用例零退化、token 涨幅在阈值内；翻转用例人工复核。
+读：先查缓存，未命中查库并回填带 TTL；写：先更新数据库，再删除缓存。
+
+</details>
+
+<details><summary>3. 5 种基本结构各举一个用途？</summary>
+
+String 缓存和计数；Hash 对象字段；List 简单队列；Set 去重；ZSet 排行和延迟任务。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 给 `new_model` 加随机性模拟（用 `random.Random(42)` 固定种子），让 `ambiguous` 用例 50% 概率通过；② 每条用例跑 5 次，按"3 次以上通过才算通过"计算结果；③ 生成一份 Markdown 对比报告（成功率、平均 token、翻转用例表、门禁结论），打印出来。交付：代码 + 报告输出 + 一句话说明为什么要多次运行。
+在今天的 `MiniRedis` 上加两个命令：① `incr(key)`，key 不存在时从 0 开始；② `expire(key, sec)`。然后用它们实现"每个 IP 每分钟最多 5 次"的固定窗口计数：key 为 `yoke:rl:{ip}:{分钟数}`，第一次 INCR 时 EXPIRE 60。用假时钟验证第 6 次被拒、过了一分钟恢复。交付：代码 + 输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天写了模型升级的回归对比：同一评测集跑新旧两个假模型，逐条列翻转，门禁是成功率不降超 2 点、P0 零退化、token 涨幅不超过 20%（代码粘贴在下面）。请你扮演负责模型迁移的 Agent 平台负责人，追问我：评测集多大才够、模型随机性怎么处理、影子流量怎么做才安全、新模型需要改 Prompt 时怎么评测、厂商下线旧快照前的迁移计划。一次一个问题，等我回答再追问，不要直接给答案。
+我今天学了 Redis 的数据结构和 Cache-Aside。请你给我 5 个业务场景（比如"展示每个 Agent 的调用排行""记录一次运行的实时进度"），让我说用哪种 Redis 结构、key 怎么命名、TTL 设多久。一次给一个场景，我回答后你再点评有没有更好的选择，不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 227 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

@@ -1,4 +1,6 @@
-懒加载被拦截: 'Run.steps' is not available
-预加载: 写周报 [(1, 'search'), (2, 'write')]
-每个 run 的步数: [('写周报', 2), ('查数据', 1)]
-更新后: succeeded
+{"code":0,"msg":"ok","data":"Bear"}
+{"code":40400,"msg":"用户不存在","data":null}
+{"code":40000,"msg":"参数错误：id 必须大于 0","data":null}
+{"code":40901,"msg":"余额不足","data":null}
+  [ERROR 日志] NullPointerException，完整堆栈写进日志文件
+{"code":50000,"msg":"系统繁忙，请稍后再试","data":null}

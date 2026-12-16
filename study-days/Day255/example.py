@@ -1,54 +1,56 @@
-# 1000 个 Agent 任务同时涌入：用按秒推进的模拟，看 Worker 并发数、模型限额和公平调度各起什么作用
-from collections import deque
-from itertools import zip_longest
+# Token 与成本看板：从 generation 记录里算钱，按租户 / 模型汇总，算缓存省了多少，检查预算
+from collections import defaultdict
+from decimal import ROUND_HALF_UP, Decimal
 
-CALLS, CALL_SECONDS = 5, 2          # 每个任务 5 次模型调用，每次 2 秒（I/O 等待）
-TENANTS = {"A": 700, "B": 200, "C": 50, "D": 50}
-FIFO = [(t, i) for t, n in TENANTS.items() for i in range(n)]   # 先来先服务：A 的 700 个排最前
+# 示例价格（美元 / 百万 token），真实价格以厂商官网为准，存配置表，按生效日期取
+PRICES = {
+    "big-4o": {"input": Decimal("2.50"), "cached": Decimal("1.25"), "output": Decimal("10.00")},
+    "mini": {"input": Decimal("0.15"), "cached": Decimal("0.075"), "output": Decimal("0.60")},
+}
+BUDGET = {"t-acme": Decimal("0.05"), "t-wuhan": Decimal("0.015")}  # 每个租户本周期预算（美元）
 
-
-def fair_order() -> list[tuple[str, int]]:
-    # 按租户轮转：A0 B0 C0 D0 A1 B1 ...，小租户不会被大租户饿死
-    lanes = [[(t, i) for i in range(n)] for t, n in TENANTS.items()]
-    return [x for group in zip_longest(*lanes) for x in group if x]
-
-
-def simulate(workers: int, rps: int, order: list[tuple[str, int]]) -> dict:
-    queue = deque(order)
-    running: dict[tuple[str, int], list] = {}    # 任务 -> [剩余调用次数, 本次调用结束时间]
-    done: dict[tuple[str, int], int] = {}
-    t, max_starved = 0, 0
-    while queue or running:
-        tokens = rps                              # 令牌桶：每秒补满 rps 个
-        for task, st in list(running.items()):
-            if st[1] == t:                        # 这次模型调用返回了
-                st[0], st[1] = st[0] - 1, None
-                if st[0] == 0:
-                    done[task] = t
-                    del running[task]
-        while queue and len(running) < workers:   # 有空闲 Worker 槽位就从队列取任务
-            running[queue.popleft()] = [CALLS, None]
-        starved = 0
-        for st in running.values():
-            if st[1] is None:
-                if tokens > 0:
-                    tokens -= 1
-                    st[1] = t + CALL_SECONDS
-                else:
-                    starved += 1                  # 占着 Worker 却拿不到模型额度
-        max_starved = max(max_starved, starved)
-        t += 1
-    last = {name: max(v for k, v in done.items() if k[0] == name) for name in TENANTS}
-    return {"makespan": max(done.values()), "starved": max_starved, "last": last}
+# 每条记录 = 一个 generation span 的 usage（tenant, run, model, 输入, 其中命中缓存, 输出）
+CALLS = [
+    ("t-acme", "run-1", "big-4o", 12000, 8000, 800), ("t-acme", "run-1", "mini", 3000, 0, 200),
+    ("t-acme", "run-2", "big-4o", 9000, 0, 1500), ("t-wuhan", "run-3", "mini", 40000, 30000, 2000),
+    ("t-wuhan", "run-4", "big-4o", 2000, 0, 300), ("t-acme", "run-5", "mini", 5000, 4000, 100),
+]
+M = Decimal(1_000_000)
 
 
-print("1) 模型限额 20 次/秒，只加 Worker：")
-for w in (20, 40, 100, 1000):
-    r = simulate(w, 20, FIFO)
-    print(f"   Worker={w:>4}: 全部完成 {r['makespan']:>3} 秒，最多 {r['starved']:>3} 个任务干等额度")
-print("2) 模型限额翻倍到 40 次/秒：")
-for w in (40, 80):
-    print(f"   Worker={w:>4}: 全部完成 {simulate(w, 40, FIFO)['makespan']} 秒")
-print("3) Worker=40、限额 20 次/秒，各租户最后一个任务完成时间：")
-for label, order in (("FIFO", FIFO), ("租户轮转", fair_order())):
-    print(f"   {label:<4}: {simulate(40, 20, order)['last']}")
+def cost(model: str, inp: int, cached: int, out: int) -> Decimal:
+    p = PRICES[model]
+    return ((inp - cached) * p["input"] + cached * p["cached"] + out * p["output"]) / M
+
+
+def usd(x: Decimal) -> str:
+    return "$" + str(x.quantize(Decimal("0.00001"), rounding=ROUND_HALF_UP))
+
+
+by_tenant: dict[str, Decimal] = defaultdict(Decimal)
+by_model: dict[str, Decimal] = defaultdict(Decimal)
+by_run: dict[str, Decimal] = defaultdict(Decimal)
+saved = Decimal(0)
+tokens = 0
+for tenant, run, model, inp, cached, out in CALLS:
+    c = cost(model, inp, cached, out)
+    by_tenant[tenant] += c
+    by_model[model] += c
+    by_run[run] += c
+    saved += cached * (PRICES[model]["input"] - PRICES[model]["cached"]) / M
+    tokens += inp + out
+
+total = sum(by_tenant.values())
+print(f"总 token {tokens}，总成本 {usd(total)}，缓存省下 {usd(saved)}")
+print("== 按模型")
+for model, c in sorted(by_model.items(), key=lambda kv: -kv[1]):
+    share = int(c / total * 100)
+    print(f"{model:<7} {usd(c):>9} {'█' * (share // 5):<20} {share}%")
+print("== 最贵的 2 次 Run")
+for run, c in sorted(by_run.items(), key=lambda kv: -kv[1])[:2]:
+    print(run, usd(c))
+print("== 预算检查")
+for tenant, c in sorted(by_tenant.items()):
+    ratio = c / BUDGET[tenant]
+    state = "超预算，熔断新任务" if ratio >= 1 else ("告警：超过 80%" if ratio >= Decimal("0.8") else "正常")
+    print(f"{tenant:<8} 已用 {usd(c)} / {usd(BUDGET[tenant])} ({int(ratio * 100)}%) -> {state}")

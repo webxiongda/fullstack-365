@@ -1,21 +1,20 @@
-# Day 201 · 密钥管理与审计日志
+# Day 201 · ruff、pre-commit 与项目规范
 
-> 第 29 周 · 安全与沙箱 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-02（周五） ｜ 类型：课程日
+> 第 29 周 · 类型系统与工程化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-09（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能设计 Agent 的密钥流转：模型和日志里只出现 secret:// 引用，执行时按工具授权注入短期凭据；能写出统一脱敏和哈希链审计日志，并证明篡改能被发现
+**今天学完你要能做到**：用 ruff 做 lint 和格式化，用 pre-commit 在提交前自动检查，把 pyproject.toml 配成团队规范
 
-**为什么值得学**："API Key 放哪、模型会不会把密钥说出去、出了事怎么追责"是平台岗面试的固定题；YokeAgent 要接 GitHub、邮箱、各家模型，密钥一旦进了上下文就可能被注入偷走
+**为什么值得学**：工程规范是高级岗的基本要求；YokeAgent 的 CI（第 34 周）会跑 ruff + pytest + mypy，本地先用 pre-commit 拦住，不把问题带到 CI
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. Agent 平台密钥管理的原则？
-2. 审计日志怎么防篡改？
-3. 发现密钥泄露怎么处理？
+1. ruff 替代了哪些工具？
+2. pre-commit 的作用和局限？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,62 +22,95 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Secret Broker 密钥代理 | Runtime 里唯一能接触明文密钥的组件。模型只看到 secret://github_token 这样的引用，执行工具时才由它换成真值 |
-| Vault / KMS | 专门存密钥的服务（HashiCorp Vault、阿里云 KMS / 凭据管家、AWS Secrets Manager），带权限控制、轮换和访问日志 |
-| 短期凭据 | 有效期以分钟、小时计的 token，比如 GitHub App 安装 token（1 小时）、云厂商 STS 临时凭证。泄露了也很快失效 |
-| 脱敏 Redaction | 写日志、Trace、审计之前把密钥、手机号等敏感内容替换掉 |
-| 审计日志 Audit Log | 记录"谁在什么时候用什么权限做了什么、结果如何"，只追加不修改，用来追责 |
-| 哈希链 | 每条记录带上一条的哈希，改了任何一条，后面的哈希都对不上。和区块链、Git 提交的原理一样 |
+| lint | 检查代码里的可疑写法（未使用的变量、== None），对照 ESLint |
+| formatter | 只管排版（引号、空格、换行），不改逻辑，对照 Prettier |
+| ruff | Astral 公司用 Rust 写的 Python lint + 格式化工具，和 uv 是同一家 |
+| 规则码 | 每条规则的编号，如 F401（未使用的 import）、B006（可变默认参数），字母是规则集 |
+| safe / unsafe fix | 能自动修的问题分两种：安全的直接改；可能改变行为的要加 `--unsafe-fixes` |
+| pre-commit | 一个管理 Git 钩子的工具，`git commit` 时对暂存的文件跑检查，对照 husky + lint-staged |
+| pyproject.toml | Python 项目的统一配置文件，对照 package.json + 各种 rc 文件 |
 
-**结论**：密钥管理的核心是一句话：**密钥永远不进模型上下文**。模型能看到的东西都可能被注入攻击要求它"复述出来"，所以模型只拿引用，执行层按"这个工具能用哪把钥匙"注入真值，日志里再统一脱敏。审计日志解决事后追责，要做到"能证明没被改过"。
+**结论**：**ruff 一个工具替代了 flake8、isort、black、pyupgrade** 等一堆工具，速度快一两个数量级。`ruff check` 管 lint，`ruff format` 管格式；pre-commit 在提交前自动跑它们；配置统一写在 pyproject.toml。
 
-**1. 密钥流转全景**
+**1. 工具对照**
+
+| 职责 | 前端 | Python 老方案 | 现在 |
+| --- | --- | --- | --- |
+| 包管理 / 虚拟环境 | pnpm + nvm | pip + venv + pyenv | uv |
+| lint | ESLint | flake8 + 插件 | `ruff check` |
+| import 排序 | eslint-plugin-import | isort | ruff 的 I 规则 |
+| 格式化 | Prettier | black | `ruff format` |
+| 语法升级 | - | pyupgrade | ruff 的 UP 规则 |
+| 类型检查 | tsc | mypy / pyright | mypy / pyright |
+| 提交前检查 | husky + lint-staged | pre-commit | pre-commit（或 Rust 写的 prek） |
+
+**2. 读懂示例输出**：每行是 `文件:行:列: 规则码 [*] 说明`，带 `[*]` 的能被 `--fix` 自动修。
+
+- `F401` 未使用的 import、`I001` import 没排序、`UP006/UP035/UP045` 老写法 `List`、`Optional`：都是安全修复，`--fix` 直接改掉。
+- `B006` 可变默认参数（第 186 天讲的坑）、`F841` 未使用的变量、`E711` `== None`：修复可能改变行为，属于 unsafe，ruff 只提示不改，需要人判断。
+- `ruff format` 把 `cache[n]=os.getenv( n,'' )` 排成 `cache[n] = os.getenv(n, "")`，只动排版。
+
+**3. 推荐配置**（写进 pyproject.toml）
 
 ```
-模型生成：git_push(repo="yoke/agent", token="secret://github_token")
-   │  模型只知道引用名，不知道真值
-   ▼
-Secret Broker：查授权表 GRANTS[git_push] 包含 github_token？
-   │  是 → 从 Vault 取（或现场签发 1 小时的 GitHub App token）
-   │  否 → 拒绝，并写审计日志
-   ▼
-工具执行：真值只出现在这次 HTTP 请求头里，用完即丢
-   ▼
-日志 / Trace / 审计：统一过 redact()，只留 ghp_*** 这样的前缀
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+# E/F 基础错误，I import 排序，B 常见 bug，UP 新语法，SIM 简化写法
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501"]          # 行长交给 formatter
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B011"]      # 测试里允许 assert False
+
+[tool.ruff.format]
+quote-style = "double"
 ```
 
-今天代码的结果：git_push 拿到 github_token，日志里显示 `Bearer ghp_***`；web_fetch 也想用 github_token，没有授权，被拒绝并记进审计日志。web_fetch 会访问外部网页，如果它能带上 GitHub token，一次注入就能把 token 发给攻击者。
+建议显式写 `select`，不要依赖默认规则集。规则太多一次开不完时，先开 E/F/I，再逐步加。
 
-**2. 存在哪里**
+**4. pre-commit：提交前自动检查**
 
-| 做法 | 评价 |
+```
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.7                  # 和项目里 ruff 版本保持一致
+    hooks:
+      - id: ruff-check
+        args: [--fix]             # 先 lint 并自动修
+      - id: ruff-format           # 再格式化
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: check-added-large-files
+      - id: detect-private-key    # 防止私钥进 Git
+```
+
+```
+uv add --dev pre-commit ruff
+uv run pre-commit install          # 装到 .git/hooks/pre-commit
+uv run pre-commit run --all-files  # 第一次对全仓库跑一遍
+```
+
+- 只检查**暂存区的文件**（和 lint-staged 一样），钩子改了文件时这次提交会失败，`git add` 后再提交一次即可。
+- **本地钩子能被 `git commit --no-verify` 跳过**，所以 CI 里必须再跑一遍 `ruff check`、`ruff format --check`、`mypy`、`pytest`，CI 才是最后防线。
+- mypy 不建议放 pre-commit（它需要项目依赖，环境对不上容易误报），放 CI 或 `uv run` 的本地脚本里。
+
+**5. 项目规范清单**（YokeAgent 照这个来）
+
+| 项 | 约定 |
 | --- | --- |
-| 写在代码或 .env 提交到 Git | 绝对禁止，Git 历史删不干净 |
-| 环境变量注入到 Runtime | 可以用于平台自己的密钥，但**不能透传给沙箱**（第 199 天清空环境变量的原因） |
-| 数据库里加密存用户的第三方 token | 用 KMS 的数据密钥做信封加密，数据库里只有密文 |
-| Vault 动态密钥 / 短期凭据 | 最好：每次现场签发，自动过期，有访问日志 |
+| 目录 | `src/yoke/` 放代码，`tests/` 放测试，src 布局避免误导入 |
+| 依赖 | `uv add` 管理，提交 `uv.lock`，开发依赖用 `--dev` |
+| 命名 | 模块和函数 snake_case，类 PascalCase，常量 UPPER_CASE |
+| 检查 | ruff check + ruff format --check + mypy --strict + pytest，全绿才能合并 |
+| 密钥 | 只放 `.env`（加入 .gitignore），提交 `.env.example` |
 
-前端类比：这和"前端代码里不能放 API Key、要走 BFF 代理"是同一个道理。浏览器是不可信环境，模型上下文也是。
-
-**3. 统一脱敏**：所有出口（日志 handler、Trace 导出、审计、返回给前端的错误信息）都经过同一个 `redact()`，不要指望每个开发者记得手动处理。规则至少覆盖：已知格式的 key（`sk-`、`ghp_`、`AKIA`）、Authorization 头、JWT、手机号、身份证号。还有一个更可靠的办法：Broker 知道自己发出去了哪些真值，可以在输出里**精确查找这些值**并替换，不依赖正则。
-
-**4. 审计日志要防篡改**
-
-- **记什么**：时间、actor（user:xxx 或 agent:xxx，代表谁）、tenant、run_id、动作、使用的权限 / 密钥名、结果（ok / denied / error）、审批人。不记密钥真值。
-- **只追加**：数据库账号只给 INSERT 权限，不给 UPDATE / DELETE。
-- **哈希链**：每条记录的 hash = sha256(本条内容 + 上一条 hash)。今天代码把第 2 条的 denied 改成 ok，校验立刻报"第 2 条被篡改"。
-- **锚定**：有数据库写权限的人可以把整条链重新算一遍。所以要定期把最新 hash 写到别处（对象存储的 Object Lock / WORM、另一个账号的库、甚至发到群里），或者用 KMS 里的密钥做 HMAC，改的人拿不到密钥就算不出合法的 hash。
-
-**5. 轮换和泄露处理**：密钥要能随时轮换而不停服（同时支持新旧两把，切换完再废旧的）。一旦发现泄露：立即吊销、轮换、查审计日志看被用了几次、做了什么。这也是为什么审计日志里要记"用了哪把钥匙"。
-
-**6. 常见坑**
-
-- 把 API Key 放进系统提示，让模型"调用时带上"。
-- 工具报错把完整请求（含 Authorization 头）原样回传给模型，模型又写进了最终回答。
-- Trace 里记录了 HTTP 请求头，Langfuse 里人人可见。下周的 Trace 也要走同一个脱敏函数。
-- 审计日志和业务日志混在一起，按天清理时把审计也删了。审计要单独存，保留期按合规要求定。
-
-**面试这样答：**我的原则是密钥永远不进模型上下文。模型只生成 secret:// 引用，执行时由 Secret Broker 按工具授权表判断这个工具能不能用这把钥匙，能用才从 Vault 取或现场签发短期 token，真值只出现在那次请求里。所有出口统一脱敏，Broker 还会按发出去的真值做精确替换。审计日志记录谁、代表哪个用户、用了什么权限、结果如何，只追加，用哈希链防篡改，并定期把最新哈希锚定到 WORM 存储或用 KMS 密钥做 HMAC，防止有库权限的人整条重算。
+**面试这样答：**我们项目用 ruff 统一做 lint 和格式化，它替代了 flake8、isort、black、pyupgrade，速度很快，配置都在 pyproject.toml 里，显式选择 E、F、I、B、UP 等规则集。能安全修复的问题用 --fix 自动改，可能改变行为的 unsafe 修复由人判断。提交前用 pre-commit 对暂存文件跑 ruff，但本地钩子可以被 --no-verify 跳过，所以 CI 里会再跑一遍 ruff、mypy 和 pytest，CI 是最后的防线。
 
 ## 代码：一行一行敲
 
@@ -88,7 +120,7 @@ Secret Broker：查授权表 GRANTS[git_push] 包含 github_token？
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day201_secrets_audit.py` | **你的练习文件**，从空行开始自己敲 |
+| `day19_ruff.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -99,217 +131,217 @@ node study-days/day.js 201 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day201_secrets_audit.py
+uv run --no-project --python 3.12 --with ruff==0.17.7 python day19_ruff.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 10 | `def resolve_secret()` |
-| 20 | `def redact()` |
-| 24 | `class AuditLog` |
-| 25 | `def __init__()` |
-| 28 | `def append()` |
-| 34 | `def verify()` |
+| 22 | `def load()` |
+| 32 | `def ruff()` |
 
 ### 分段参考（共 10 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～4 行
+#### 第 1 段 · 原文件第 1～6 行
 
 ```python
-# 密钥管理：模型只看到 secret:// 引用，执行时由 Broker 按工具授权注入；日志统一脱敏；审计日志用哈希链防篡改
-import hashlib
-import json
-import re
+"""ruff：一个工具同时做 lint（对照 ESLint）和格式化（对照 Prettier）。
+脚本在临时目录里造一个"脏"文件，依次跑 check → check --fix → format，打印结果。"""
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 ```
 
-#### 第 2 段 · 原文件第 6～7 行
+#### 第 2 段 · 原文件第 8～11 行
 
 ```python
-VAULT = {"github_token": "ghp_demo1234567890abcdef", "openai_key": "sk-demo-abcdefghijklmnop"}  # 假值，模拟 Vault
-GRANTS = {"git_push": {"github_token"}, "llm_call": {"openai_key"}}  # 哪个工具能用哪把钥匙
+PYPROJECT = """
+[tool.ruff]
+line-length = 100
+target-version = "py312"
 ```
 
-#### 第 3 段 · 原文件第 10～14 行
+#### 第 3 段 · 原文件第 13～15 行
 
 ```python
-def resolve_secret(tool: str, ref: str) -> str:
-    name = ref.removeprefix("secret://")
-    if name not in GRANTS.get(tool, set()):
-        raise PermissionError(f"{tool} 无权使用 {name}")
-    return VAULT[name]
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]  # 规则集：pycodestyle、pyflakes、isort、bugbear、pyupgrade
+"""
 ```
 
-#### 第 4 段 · 原文件第 17 行
+#### 第 4 段 · 原文件第 17～19 行
 
 ```python
-SECRET_RE = re.compile(r"(ghp_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9-]{8,})")
+BAD = '''import sys
+import os
+from typing import List, Optional
 ```
 
-#### 第 5 段 · 原文件第 20～21 行
+#### 第 5 段 · 原文件第 22～29 行
 
 ```python
-def redact(text: str) -> str:
-    return SECRET_RE.sub(lambda m: m.group(0)[:4] + "***", text)
+def load(names: List[str], cache: dict = {}) -> Optional[str]:
+    unused = 1
+    for n in names:
+        if n == None:
+            continue
+        cache[n]=os.getenv( n,'' )
+    return cache.get(names[0])
+'''
 ```
 
-#### 第 6 段 · 原文件第 24～26 行
+#### 第 6 段 · 原文件第 32～34 行
 
 ```python
-class AuditLog:
-    def __init__(self) -> None:
-        self.rows: list[dict] = []
+def ruff(*args: str, cwd: Path) -> str:
+    r = subprocess.run([sys.executable, "-m", "ruff", *args], cwd=cwd, capture_output=True, text=True)
+    return (r.stdout + r.stderr).strip()
 ```
 
-#### 第 7 段 · 原文件第 28～32 行
+#### 第 7 段 · 原文件第 37～40 行
 
 ```python
-    def append(self, actor: str, action: str, result: str) -> None:
-        prev = self.rows[-1]["hash"] if self.rows else "0" * 64
-        row = {"seq": len(self.rows) + 1, "actor": actor, "action": redact(action), "result": result, "prev": prev}
-        row["hash"] = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        self.rows.append(row)
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d)
+    (root / "pyproject.toml").write_text(PYPROJECT)
+    (root / "bad.py").write_text(BAD)
 ```
 
-#### 第 8 段 · 原文件第 34～42 行
+#### 第 8 段 · 原文件第 42～43 行
 
 ```python
-    def verify(self) -> str:
-        prev = "0" * 64
-        for r in self.rows:
-            body = {k: v for k, v in r.items() if k != "hash"}
-            digest = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-            if r["prev"] != prev or r["hash"] != digest:
-                return f"第 {r['seq']} 条被篡改"
-            prev = r["hash"]
-        return f"完整，共 {len(self.rows)} 条"
+    print("== ruff check ==")
+    print(ruff("check", "--no-cache", "--output-format", "concise", "bad.py", cwd=root))
 ```
 
-#### 第 9 段 · 原文件第 45～52 行
+#### 第 9 段 · 原文件第 45～46 行
 
 ```python
-log = AuditLog()
-for tool, ref in [("git_push", "secret://github_token"), ("web_fetch", "secret://github_token")]:
-    try:
-        token = resolve_secret(tool, ref)
-        log.append("agent:yoke-dev", f"{tool} 使用 {ref}，Authorization: Bearer {token}", "ok")
-    except PermissionError as e:
-        log.append("agent:yoke-dev", f"{tool} 申请 {ref}", f"denied: {e}")
-log.append("user:polarbear", "审批通过 run-42 的 send_email", "ok")
+    print("== ruff check --fix ==")
+    print(ruff("check", "--no-cache", "--fix", "--output-format", "concise", "bad.py", cwd=root))
 ```
 
-#### 第 10 段 · 原文件第 54～58 行
+#### 第 10 段 · 原文件第 48～51 行
 
 ```python
-for r in log.rows:
-    print(r["seq"], r["actor"], r["action"], "|", r["result"], "|", r["hash"][:12])
-print("校验:", log.verify())
-log.rows[1]["result"] = "ok"   # 有人想把"被拒绝"改成"成功"，掩盖越权
-print("篡改后校验:", log.verify())
+    print("== ruff format ==")
+    print(ruff("format", "--no-cache", "bad.py", cwd=root))
+    print("== 修复后的文件 ==")
+    print((root / "bad.py").read_text().rstrip())
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-1 agent:yoke-dev git_push 使用 secret://github_token，Authorization: Bearer ghp_*** | ok | 7d0c1b534720
-2 agent:yoke-dev web_fetch 申请 secret://github_token | denied: web_fetch 无权使用 github_token | 9a8d3db733f2
-3 user:polarbear 审批通过 run-42 的 send_email | ok | 9b25dd1785eb
-校验: 完整，共 3 条
-篡改后校验: 第 2 条被篡改
+== ruff check ==
+bad.py:1:1: I001 [*] Import block is un-sorted or un-formatted
+bad.py:1:8: F401 [*] `sys` imported but unused
+bad.py:3:1: UP035 `typing.List` is deprecated, use `list` instead
+bad.py:6:17: UP006 [*] Use `list` instead of `List` for type annotation
+bad.py:6:42: B006 Do not use mutable data structures for parameter defaults
+bad.py:6:49: UP045 [*] Use `X | None` for type annotations
+bad.py:7:5: F841 Local variable `unused` is assigned to but never used
+bad.py:9:17: E711 Comparison to `None` should be `cond is None`
+Found 8 errors.
+[*] 4 fixable with `--fix` (3 unsafe fixes available with `--fix --unsafe-fixes`).
+== ruff check --fix ==
+bad.py:4:42: B006 Do not use mutable data structures for parameter defaults
+bad.py:5:5: F841 Local variable `unused` is assigned to but never used
+bad.py:7:17: E711 Comparison to `None` should be `cond is None`
+Found 8 errors (5 fixed, 3 remaining).
+3 unsafe fixes available with `--fix --unsafe-fixes`.
+== ruff format ==
+1 file reformatted
+== 修复后的文件 ==
+import os
+
+
+def load(names: list[str], cache: dict = {}) -> str | None:
+    unused = 1
+    for n in names:
+        if n == None:
+            continue
+        cache[n] = os.getenv(n, "")
+    return cache.get(names[0])
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，第 2 条审计记录的结果是？
+```python
+def load(cache: dict = {}): ...
 
-- A. ok
-- B. denied: web_fetch 无权使用 github_token
-- C. 没有第 2 条
+# ruff check --fix 会自动修掉 B006 吗？
+```
+
+- A. 会，直接改成 None
+- B. 不会，属于 unsafe fix，只提示不改
+- C. ruff 不检查这个
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。GRANTS 里 web_fetch 没有任何密钥授权，resolve_secret 抛 PermissionError，被拒绝的申请也要记审计。
+**正确答案：B**。示例实际输出：--fix 后 B006 仍在 remaining 里，提示 "unsafe fixes available with --fix --unsafe-fixes"。
 
 </details>
 
 ### 2. 先作答
 
-# 把第 2 条的 result 改成 "ok" 之后，verify() 输出？
+ruff check 和 ruff format 的分工是？
 
-- A. 完整，共 3 条
-- B. 第 2 条被篡改
-- C. 第 3 条被篡改
+- A. 完全一样
+- B. check 找可疑写法（对照 ESLint），format 只管排版（对照 Prettier）
+- C. format 会删除未使用的 import
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 2 条内容变了，重新计算的 hash 和存的 hash 对不上，在第 2 条就发现了。
+**正确答案：B**。删 import 是 check --fix 做的（F401），format 只改空格、引号、换行。
 
 </details>
 
 ### 3. 先作答
 
-有数据库写权限的内部人员把第 2 条改了，并把第 2、3 条的 hash 全部重新算好写回。哈希链还能发现吗？
+团队配了 pre-commit，CI 里还需要跑 ruff 吗？
 
-- A. 能，哈希链不可能被伪造
-- B. 不能，除非最新 hash 定期锚定到别处，或者 hash 用只有 KMS 能用的密钥做 HMAC
-- C. 能，因为 sha256 很安全
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。普通 sha256 谁都能算。要么把链头锚定到改不了的地方，要么用 HMAC 让伪造者算不出合法值。
-
-</details>
-
-### 4. 先作答
-
-以下哪种做法会让密钥进入模型上下文？
-
-- A. 工具参数里写 secret://openai_key
-- B. 工具报错时把完整的请求头原样作为 tool 结果回传
-- C. Broker 在执行时注入 Authorization 头
+- A. 不需要，本地已经拦住了
+- B. 需要，本地钩子可以被 --no-verify 跳过，也可能没安装
+- C. 只在 main 分支需要
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。错误信息也是工具结果，会进上下文和 Trace。返回给模型之前必须脱敏。
+**正确答案：B**。pre-commit 是第一道关，CI 才是最后防线。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Agent 平台密钥管理的原则？</summary>
+<details><summary>1. ruff 替代了哪些工具？</summary>
 
-密钥不进模型上下文：模型只用 secret:// 引用，执行层按工具授权注入真值，优先短期凭据；所有出口统一脱敏。
-
-</details>
-
-<details><summary>2. 审计日志怎么防篡改？</summary>
-
-只追加（库账号只给 INSERT），哈希链串起每条记录，并定期把链头锚定到 WORM 存储或用 KMS 密钥做 HMAC。
+flake8（lint）、isort（import 排序）、black（格式化）、pyupgrade（语法升级）等，配置统一在 pyproject.toml。
 
 </details>
 
-<details><summary>3. 发现密钥泄露怎么处理？</summary>
+<details><summary>2. pre-commit 的作用和局限？</summary>
 
-立即吊销和轮换，查审计日志确认被用了几次、做了什么，修复泄露路径（通常是日志、Trace 或错误回传）。
+git commit 时对暂存文件自动跑检查，对照 husky + lint-staged；可以被 --no-verify 跳过，所以 CI 必须再跑一遍。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 给 `SECRET_RE` 补上手机号和 `Authorization: Bearer xxx` 的规则，加一条包含手机号的审计记录验证；② 把 hash 改成 `hmac.new(KEY, ...)`，KEY 从环境变量读（不要写死在代码里），再演示"整条重算"攻击在没有 KEY 时失败；③ 写一个 `redact_exact(text, issued)`：按 Broker 发出过的真值精确替换，处理正则漏掉的格式。交付：代码 + 运行输出，以及一段话说明 YokeAgent 的审计日志表结构。
+在你的 YokeAgent 仓库里：① pyproject.toml 加上 ruff 配置（select E/F/I/B/UP）；② 加 `.pre-commit-config.yaml`（ruff-check --fix + ruff-format）；③ `uv run pre-commit install` 后故意写一个有 F401 和 B006 的文件提交，观察被拦下；④ 修好后提交成功。交付：被拦下时的终端输出 + 最终的两个配置文件。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我设计了 YokeAgent 的密钥流转（secret:// 引用 + Secret Broker + 工具授权表）和哈希链审计日志（粘贴代码和设计）。请你扮演公司的安全负责人做评审，从"密钥会通过哪些路径泄露（上下文、错误回传、日志、Trace、沙箱环境变量）"和"审计日志能不能被内部人员篡改"两个方向逐个追问。每次只问一个问题，等我回答后指出漏洞，不要直接给完整方案。
+我在给 Python 项目搭工程规范（uv、ruff、pre-commit、mypy、pytest）。我会贴出我的 pyproject.toml 和 .pre-commit-config.yaml，请你像技术负责人一样审查：规则选得是否合理、有没有遗漏的检查、本地和 CI 的分工对不对、有没有安全隐患（如密钥）。只指出问题和理由，问我打算怎么改，不要直接给完整配置。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 201 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

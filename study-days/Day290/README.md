@@ -1,105 +1,79 @@
-# Day 290 · FastAPI 与 Web 闭卷
+# Day 290 · 开放平台与 API 网关
 
-> 第 42 周 · Python 八股二轮 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-29（周三） ｜ 类型：课程日
+> 第 42 周 · 系统设计（下） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-10-06（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：闭卷答清 FastAPI 与 Web 的 10 道高频题（ASGI、async def 与 def、路由顺序、参数来源、响应模型与 422、Depends、中间件顺序、lifespan、CORS 与鉴权、后台任务与流式响应），并用 TestClient 验证 3 个最容易答错的点
+**今天学完你要能做到**：能设计一个开放平台和 API 网关，讲清 AppKey / Secret 签名、时间戳 + nonce 防重放、限流计量和 Webhook 回调
 
-**为什么值得学**：YokeAgent 的 API 层就是 FastAPI，面试官会顺着你的项目问"依赖注入怎么做鉴权、流式接口怎么写、为什么 async 里不能用 requests"；这些在第 5 周学过，现在要能脱口而出
+**为什么值得学**：把知识库问答开放给第三方调用，就是一个开放平台；"签名为什么要带时间戳和 nonce"是安全类高频追问
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 路由写 def 和 async def 的区别？
-2. Depends 的两个关键特性？
-3. 请求体校验失败返回什么？
+1. 开放平台 API 签名怎么做？
+2. API 网关负责哪些事？
+3. Webhook 回调怎么保证可靠？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-**今天怎么用**：先闭卷，每题 30 秒，再对照；错的写进错题本，标上第 5 周（FastAPI）或第 7 周（鉴权）。代码以 fastapi 0.167.0、httpx 0.29.0 为准，用 TestClient 在进程内调用，不起服务。
+| 名词 | 一句话人话解释 |
+| --- | --- |
+| 令牌桶 | 桶里按固定速度放令牌，请求拿到令牌才放行，允许短时突发 |
+| KMS | 云上的密钥管理服务：Secret 加密保存，业务要用时再解密 |
+| 熔断 | 下游连续出错就暂停调用一段时间、直接快速失败，像电路保险丝 |
+| WebFlux | Spring 的非阻塞 Web 框架，少量线程扛大量连接，像 Node 事件循环 |
+| ClickHouse | 列式分析数据库，擅长对海量日志做统计聚合 |
+| OpenResty / APISIX | 基于 Nginx + Lua 的高性能网关，可以写插件做鉴权、限流 |
 
-**今天代码演示了什么**：Q1 先注册 `/runs/{run_id}`，`GET /runs/latest` 被它匹配，"latest"转 int 失败返回 422 `int_parsing`，固定路径先注册就正常；Q2 `/me` 和 `get_quota` 都依赖 `get_tenant`，同一个请求里只执行 1 次；Q3 请求体字段超范围返回 **422** 而不是 400，`loc` 是 `['body', 'max_steps']`。
+**结论**：开放平台的入口是 **API 网关**，它把所有接口都要做的事集中处理：**验签、防重放、限流、计量、路由**。签名用 **HMAC-SHA256**（Secret 不在网络上传输），**时间戳**限定有效期，**nonce** 保证同一个请求只能用一次。
 
-#### 高频题
+**① 需求澄清**：功能：开发者注册应用拿到 AppKey / Secret；调用问答、文档上传等 API；按应用限流和计费；异步结果通过 Webhook 回调；文档和沙箱环境。非功能：网关额外延迟在几毫秒内；网关不能成为单点。
 
-**Q1. FastAPI 由什么组成？ASGI 和 WSGI 有什么区别？**
+**② 容量估算**：接入 1000 个应用，峰值 5000 QPS。每个请求网关做一次 HMAC（微秒级）、一次 Redis nonce 写入、一次限流判断，单台网关几千～上万 QPS，部署 3～4 台并留余量。调用日志每天约 1 亿条（每条 300 字节 ≈ 30 GB），写入 ClickHouse 这类分析库做计量和报表。
 
-**30 秒答：**FastAPI = Starlette（路由、中间件、请求响应、WebSocket）+ Pydantic（校验和序列化）+ 基于类型注解的依赖注入和 OpenAPI 生成，运行在 uvicorn 这样的 ASGI 服务器上。WSGI 是同步接口，一个请求占一个线程；ASGI 是异步接口，一个进程里的事件循环同时处理很多请求，还支持 WebSocket 和流式响应。
+**③ 核心架构**：调用方 → 负载均衡 → **API 网关集群**（过滤器链）→ 后端服务；管理后台写配置（路由、应用、限流规则），配置中心推送到网关，热更新不重启。网关选型：Spring Cloud Gateway（基于 WebFlux 非阻塞）、Nginx / OpenResty、APISIX。
 
-- 追问：生产怎么部署？→ uvicorn 多 worker（或 gunicorn 管理 uvicorn worker），前面 Nginx 反向代理，worker 数一般按 CPU 核数。
-- 追问：FastAPI 为什么"快"？→ 快指的是 IO 并发高和开发快，CPU 密集的逻辑并不会因为它变快。
+**④ 数据模型**：
 
-**Q2. 路由写 def 和 async def 有什么区别？**
+```
+app(app_key, secret_cipher, tenant_id, status, qps_limit, scopes, callback_url)
+api_route(id, path, method, upstream, timeout_ms, need_scope)
+call_log(app_key, api, status, latency_ms, tokens, ts)   -- 异步写入，用于计量计费
+```
 
-**30 秒答：**async def 直接在事件循环里执行，里面必须全是非阻塞调用；def 会被放进线程池执行，里面可以调同步库，不会卡住事件循环，但线程池有上限（默认 40 个），并发高时会排队。规则：用异步库就写 async def，只能用同步库就写 def，千万不要在 async def 里调 requests 或 time.sleep。
+Secret 加密存储（KMS），支持一个应用同时有新旧两个 Secret，方便开发者平滑轮换。
 
-- 追问：依赖函数也遵守这个规则吗？→ 是的，def 依赖也会在线程池里执行。
-- 追问：同一个路由里既要调同步库又要 await？→ 写 async def，同步部分用 await asyncio.to_thread()。
+**⑤ 关键流程**（网关过滤器链，按顺序）：
 
-**Q3. 路由匹配的顺序是怎样的？**
+| 过滤器 | 做什么 | 失败返回 |
+| --- | --- | --- |
+| AppKey 校验 | 应用存在且未禁用（本地缓存应用信息） | 401 |
+| 时间戳 | 和服务器时间相差不超过 5 分钟 | 401 已过期 |
+| 验签 | 参数按 key 排序拼成字符串，用 Secret 做 HMAC，**常量时间比较** | 401 签名错误 |
+| 防重放 | Redis `SET nonce NX EX 300`，已存在就拒绝 | 401 重放 |
+| 权限 | 应用的 scopes 包含这个接口 | 403 |
+| 限流 | 每个应用一个令牌桶（Redis + Lua 做集群限流） | 429 |
+| 路由 + 熔断 | 转发到后端，超时和熔断保护后端 | 502 / 503 |
+| 计量日志 | 异步记录调用结果和用量 | - |
 
-**30 秒答：**按注册顺序逐个匹配，第一个匹配上的生效。带参数的路径 `/runs/{run_id}` 能匹配 `/runs/latest`，如果它注册在前面，latest 会被当作 run_id，类型是 int 时返回 422（今天代码 Q1）。固定路径要写在参数路径前面，或者给参数加更严格的类型。
+示例代码演示了五种情况：正常通过、原样重放被拒、篡改金额签名不对、10 分钟前的请求过期、伪造 AppKey。**为什么时间戳和 nonce 都要**：只有 nonce，服务端要永久保存所有 nonce；只有时间戳，5 分钟内可以无限重放。两者配合，nonce 只需保存 5 分钟。
 
-- 追问：APIRouter 拆到多个文件后顺序怎么算？→ 按 include_router 的顺序和每个 router 内部的注册顺序。
-- 追问：对照前端？→ 和 React Router v5 的 Switch、Express 的路由一样，先到先得。
+**签名和 OAuth2 的区别**：签名证明"是哪个应用在调"，适合服务器对服务器；OAuth2 是用户授权第三方应用"代表我"访问我的数据，比如"用飞书账号登录"。开放平台两者常常同时存在。
 
-**Q4. FastAPI 怎么判断一个参数来自路径、查询还是请求体？**
+**Webhook 回调**：平台回调开发者时同样要签名（让对方能验证是平台发的）；对方没返回 2xx 就按指数退避重试（1 分钟、5 分钟、30 分钟……），并带上事件 id，要求对方**幂等处理**。
 
-**30 秒答：**名字出现在路径模板里的是路径参数；类型是 Pydantic 模型的是请求体；其余的简单类型（int、str、list）是查询参数；要从 Header、Cookie 取就显式写 `Header()`、`Cookie()`。都可以用 `Annotated[int, Query(ge=1)]` 加校验规则。
+**⑥ 扩展与瓶颈**：网关无状态、横向扩展，配置走推送 + 本地缓存，配置中心挂了网关仍按最后一份配置运行；Redis 挂了时限流降级为单机令牌桶，nonce 校验按策略选择放行或拒绝；大客户单独的限流和路由实现隔离。
 
-- 追问：请求体只有一个简单字段怎么写？→ 用 `Body(embed=True)`，否则会被当成查询参数。
-- 追问：文件上传呢？→ UploadFile 配 File()，需要 python-multipart。
+**和前端的对比**：网关的过滤器链就像 Koa / Express 的中间件洋葱模型，每层做一件事，不通过就提前返回。BFF 是为某个前端聚合接口，网关是所有流量的统一入口，两者不冲突。
 
-**Q5. response_model 有什么用？校验失败返回什么？**
+**⑦ 面试追问**：HTTPS 已经加密了，为什么还要签名？（HTTPS 防的是传输中被窃听和篡改；签名证明调用方身份并防重放，HTTPS 不负责身份。）签名比较为什么要常量时间？（普通字符串比较遇到第一个不同字符就返回，耗时差异可能被用来逐位猜签名。）
 
-**30 秒答：**response_model（或返回类型注解）决定响应的结构：只输出模型里的字段，自动过滤密码哈希这类内部字段，同时生成 OpenAPI 文档。请求校验失败返回 422 Unprocessable Entity，detail 里每个错误有 loc（哪个位置哪个字段）、msg、type（今天代码 Q3）。
-
-- 追问：想把 422 改成统一的错误格式怎么办？→ 注册 RequestValidationError 的异常处理器，转成自己的 { code, message, fields } 结构。
-- 追问：返回 ORM 对象能直接用 response_model 吗？→ 能，模型配置 from_attributes=True。
-
-**Q6. Depends 依赖注入是怎么工作的？**
-
-**30 秒答：**路由声明依赖函数，FastAPI 在每个请求里按依赖树解析并注入结果，依赖本身也可以有依赖。同一个请求里同一个依赖默认只执行一次并缓存结果（今天代码 Q2），不想缓存写 `Depends(fn, use_cache=False)`。用 yield 写的依赖可以做清理，比如数据库会话：yield 前开会话，yield 后提交或回滚、关闭。
-
-- 追问：鉴权怎么做？→ get_current_user 依赖解析 JWT，require_role("admin") 返回一个依赖做权限检查，挂在路由或整个 router 上。
-- 追问：测试时怎么替换依赖？→ `app.dependency_overrides[get_db] = fake_db`。
-
-**Q7. 中间件、依赖、异常处理器分别适合做什么？执行顺序是怎样的？**
-
-**30 秒答：**中间件包住所有请求，适合请求 ID、访问日志、计时、CORS、GZip 这种和具体路由无关的事，按洋葱模型执行：后添加的在外层，请求从外往里、响应从里往外。依赖适合和路由相关的事：鉴权、取数据库会话、分页参数。异常处理器把业务异常统一转成错误响应。
-
-- 追问：中间件里能拿到当前用户吗？→ 可以自己解析 token，但通常把鉴权放依赖里，中间件只做通用的事。
-- 追问：对照前端？→ 中间件像 Koa 的洋葱模型、axios 拦截器。
-
-**Q8. lifespan 是什么？为什么不用 on_event？**
-
-**30 秒答：**lifespan 是一个异步上下文管理器，yield 之前做启动工作（建数据库连接池、httpx.AsyncClient、加载配置），yield 之后做关闭清理，资源可以放到 app.state 上。on_event("startup") 已经不推荐，lifespan 把启动和关闭写在一处，资源的生命周期更清楚。
-
-- 追问：httpx.AsyncClient 为什么要全局复用？→ 复用连接池，每个请求新建客户端会重复 TCP 和 TLS 握手。
-- 追问：多 worker 时 lifespan 执行几次？→ 每个 worker 进程各执行一次。
-
-**Q9. CORS 预检请求是什么？前后端分离时怎么配？**
-
-**30 秒答：**浏览器跨域发非简单请求（带 Authorization 头、Content-Type 是 application/json、PUT / DELETE）前，会先发一个 OPTIONS 预检，服务端返回允许的源、方法、头，浏览器才发真正的请求。FastAPI 用 CORSMiddleware 配 allow_origins 白名单；带 cookie 时 allow_credentials=True，此时源不能是 *。
-
-- 追问：预检很多影响性能怎么办？→ 设置 max_age 让浏览器缓存预检结果，或者同域部署走 Nginx 反向代理。
-- 追问：CORS 是安全措施吗？→ 它限制的是浏览器里的脚本读响应，不能防 curl 和服务端调用，鉴权还得靠 token。
-
-**Q10. BackgroundTasks 和任务队列有什么区别？流式响应怎么写？**
-
-**30 秒答：**BackgroundTasks 在响应发出后在同一个进程里执行，适合发通知、写日志这种几百毫秒、丢了也无所谓的小事；进程重启就丢，不能重试。Agent Run 这种长任务要放进任务队列（arq、Celery），持久化、可重试、可以多机消费。流式响应用 StreamingResponse 配 async 生成器，SSE 设 media_type 为 text/event-stream，每条以空行结尾。
-
-- 追问：SSE 经过 Nginx 为什么收不到流？→ Nginx 默认缓冲响应，要关掉 proxy_buffering 或返回 X-Accel-Buffering: no。
-- 追问：客户端断开了生成器还在跑怎么办？→ 在生成器里检查 request.is_disconnected()，或捕获取消，及时停止模型调用。
-
-**前端类比**：Depends 像 React 的 Context + 自定义 Hook，按需注入；中间件像 axios 拦截器；422 的 detail 像表单库的字段级错误；路由顺序和前端路由表一样先到先得。
-
-**面试这样答：**（以"你的 FastAPI 项目怎么组织鉴权和数据库"为例）数据库会话和当前用户都是依赖：get_db 用 yield 写，请求结束自动提交或回滚；get_current_user 解析 JWT，require_role 在它的基础上检查权限，挂在 router 上，同一个请求里依赖只执行一次。连接池和 httpx 客户端在 lifespan 里创建和关闭。路由全部 async def，用异步驱动，不在里面调同步库。请求校验失败默认 422，我注册了异常处理器转成统一格式；Agent 的长任务不用 BackgroundTasks，而是放进任务队列，进度用 SSE 推给前端。
+**面试这样答：**"开放平台我用 API 网关做统一入口，过滤器链依次做 AppKey 校验、时间戳校验、验签、nonce 防重放、权限、限流、路由熔断和异步计量。签名是把参数按 key 排序拼接后用 Secret 做 HMAC-SHA256，Secret 不在网络上传输，服务端用常量时间比较。时间戳限定 5 分钟有效，nonce 用 Redis SET NX 保存 5 分钟，两者配合防重放。限流每个应用一个令牌桶，用 Redis Lua 做集群限流。回调开发者时也签名，失败指数退避重试，要求对方按事件 id 幂等。"
 
 ## 代码：一行一行敲
 
@@ -108,8 +82,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day290_fastapi_closed_book.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `ApiSign.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -120,233 +94,208 @@ node study-days/day.js 290 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 python day290_fastapi_closed_book.py
+java ApiSign.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 13 | `def get_run()` |
-| 18 | `def latest_run()` |
-| 34 | `def get_tenant()` |
-| 39 | `def get_quota()` |
-| 44 | `def me()` |
-| 53 | `class AgentIn` |
-| 59 | `def create_agent()` |
+#### 第 1 段 · 原文件第 1～5 行
 
-### 分段参考（共 13 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～6 行
-
-```python
-# 闭卷自测：FastAPI 最容易答错的 3 个点（TestClient 在进程内调用，不起服务、不联网）
-import warnings
-warnings.filterwarnings("ignore", message=".*httpx2")  # 屏蔽 TestClient 的弃用提示
-from fastapi import Depends, FastAPI
-from fastapi.testclient import TestClient
-from pydantic import BaseModel, Field
+```java
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 8～9 行
+#### 第 2 段 · 原文件第 7～11 行
 
-```python
-# Q1 路由顺序：按注册顺序匹配，/runs/{run_id} 写在前面会先吃掉 /runs/latest
-bad = FastAPI()
+```java
+// 开放平台 API 签名：参数按 key 排序拼接 → HMAC-SHA256；网关校验 AppKey、时间窗口、nonce 防重放、签名
+public class ApiSign {
+    static final Map<String, String> SECRETS = Map.of("app_1001", "demo-secret-only-for-test"); // 生产存 KMS，不进代码
+    static final Set<String> usedNonce = new HashSet<>();      // 生产上是 Redis SET nonce NX EX 300
+    static final long WINDOW = 300;                            // 时间戳允许误差 5 分钟
 ```
 
-#### 第 3 段 · 原文件第 12～14 行
+#### 第 3 段 · 原文件第 13～19 行
 
-```python
-@bad.get("/runs/{run_id}")
-def get_run(run_id: int) -> dict:
-    return {"run_id": run_id}
+```java
+    static String sign(TreeMap<String, String> params, String secret) throws Exception {
+        StringJoiner sj = new StringJoiner("&");
+        params.forEach((k, v) -> { if (!k.equals("sign")) sj.add(k + "=" + v); }); // TreeMap 已按 key 排序
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return HexFormat.of().formatHex(mac.doFinal(sj.toString().getBytes(StandardCharsets.UTF_8)));
+    }
 ```
 
-#### 第 4 段 · 原文件第 17～19 行
+#### 第 4 段 · 原文件第 21～31 行
 
-```python
-@bad.get("/runs/latest")
-def latest_run() -> dict:
-    return {"run_id": "latest"}
+```java
+    static String verify(TreeMap<String, String> p, long now) throws Exception {
+        String secret = SECRETS.get(p.get("app_key"));
+        if (secret == null) return "401 AppKey 不存在";
+        long ts = Long.parseLong(p.get("timestamp"));
+        if (Math.abs(now - ts) > WINDOW) return "401 请求已过期";
+        String expect = sign(p, secret);
+        // 用常量时间比较，防止按"第几个字符开始不同"的耗时差猜出签名
+        if (!MessageDigest.isEqual(expect.getBytes(), p.get("sign").getBytes())) return "401 签名错误";
+        if (!usedNonce.add(p.get("nonce"))) return "401 重放请求";   // 验签通过后再占用 nonce
+        return "200 OK";
+    }
 ```
 
-#### 第 5 段 · 原文件第 22～27 行
+#### 第 5 段 · 原文件第 33～40 行
 
-```python
-r = TestClient(bad).get("/runs/latest")
-print("Q1 先注册 /runs/{run_id} 时 GET /runs/latest ->", r.status_code, r.json()["detail"][0]["type"])
-good = FastAPI()
-good.get("/runs/latest")(latest_run)          # 固定路径先注册
-good.get("/runs/{run_id}")(get_run)
-print("   固定路径先注册 ->", TestClient(good).get("/runs/latest").json())
+```java
+    public static void main(String[] args) throws Exception {
+        long now = 1_767_225_600L;                               // 固定"当前时间"，保证输出确定
+        TreeMap<String, String> req = new TreeMap<>(Map.of(
+                "app_key", "app_1001", "timestamp", String.valueOf(now - 10),
+                "nonce", "n-8f3a", "order_id", "A20260001", "amount", "9900"));
+        req.put("sign", sign(req, SECRETS.get("app_1001")));
+        System.out.println("待签名串：amount=9900&app_key=app_1001&nonce=n-8f3a&order_id=A20260001&timestamp=" + (now - 10));
+        System.out.println("签名前 16 位：" + req.get("sign").substring(0, 16));
 ```
 
-#### 第 6 段 · 原文件第 29～31 行
+#### 第 6 段 · 原文件第 42～43 行
 
-```python
-# Q2 同一个请求里多处依赖同一个 Depends，默认只执行一次（按请求缓存）
-calls: list[str] = []
-app = FastAPI()
+```java
+        System.out.println("① 正常请求：" + verify(new TreeMap<>(req), now));
+        System.out.println("② 原样重放：" + verify(new TreeMap<>(req), now));
 ```
 
-#### 第 7 段 · 原文件第 34～36 行
+#### 第 7 段 · 原文件第 45～47 行
 
-```python
-def get_tenant() -> str:
-    calls.append("get_tenant")               # 真实项目里这里会解析 JWT、查数据库
-    return "t1"
+```java
+        TreeMap<String, String> tampered = new TreeMap<>(req);
+        tampered.put("amount", "1"); tampered.put("nonce", "n-9b2c"); // 中间人把金额改成 1 分
+        System.out.println("③ 篡改金额：" + verify(tampered, now));
 ```
 
-#### 第 8 段 · 原文件第 39～40 行
+#### 第 8 段 · 原文件第 49～52 行
 
-```python
-def get_quota(tenant: str = Depends(get_tenant)) -> int:
-    return 100 if tenant == "t1" else 0
+```java
+        TreeMap<String, String> old = new TreeMap<>(req);
+        old.put("timestamp", String.valueOf(now - 600)); old.put("nonce", "n-0001");
+        old.put("sign", sign(old, SECRETS.get("app_1001")));
+        System.out.println("④ 10 分钟前的请求：" + verify(old, now));
 ```
 
-#### 第 9 段 · 原文件第 43～45 行
+#### 第 9 段 · 原文件第 54～58 行
 
-```python
-@app.get("/me")
-def me(tenant: str = Depends(get_tenant), quota: int = Depends(get_quota)) -> dict:
-    return {"tenant": tenant, "quota": quota}
-```
-
-#### 第 10 段 · 原文件第 48～49 行
-
-```python
-client = TestClient(app)
-print("Q2 /me 依赖了两次 get_tenant ->", client.get("/me").json(), "实际执行次数:", len(calls))
-```
-
-#### 第 11 段 · 原文件第 52～55 行
-
-```python
-# Q3 请求体校验失败返回 422，不是 400；detail 里的 loc 指出具体字段
-class AgentIn(BaseModel):
-    name: str = Field(min_length=1)
-    max_steps: int = Field(ge=1, le=50)
-```
-
-#### 第 12 段 · 原文件第 58～60 行
-
-```python
-@app.post("/agents", status_code=201)
-def create_agent(body: AgentIn) -> AgentIn:
-    return body
-```
-
-#### 第 13 段 · 原文件第 63～65 行
-
-```python
-r = client.post("/agents", json={"name": "coder", "max_steps": 100})
-print("Q3 max_steps=100 ->", r.status_code, [(e["loc"], e["type"]) for e in r.json()["detail"]])
-print("   合法请求 ->", client.post("/agents", json={"name": "coder", "max_steps": 8}).status_code)
+```java
+        TreeMap<String, String> fake = new TreeMap<>(req);
+        fake.put("app_key", "app_9999");
+        System.out.println("⑤ 伪造 AppKey：" + verify(fake, now));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-Q1 先注册 /runs/{run_id} 时 GET /runs/latest -> 422 int_parsing
-   固定路径先注册 -> {'run_id': 'latest'}
-Q2 /me 依赖了两次 get_tenant -> {'tenant': 't1', 'quota': 100} 实际执行次数: 1
-Q3 max_steps=100 -> 422 [(['body', 'max_steps'], 'less_than_equal')]
-   合法请求 -> 201
+待签名串：amount=9900&app_key=app_1001&nonce=n-8f3a&order_id=A20260001&timestamp=1767225590
+签名前 16 位：641d93edfd58cf18
+① 正常请求：200 OK
+② 原样重放：401 重放请求
+③ 篡改金额：401 签名错误
+④ 10 分钟前的请求：401 请求已过期
+⑤ 伪造 AppKey：401 AppKey 不存在
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-# 运行今天的代码，先注册 /runs/{run_id}（run_id: int）后，GET /runs/latest 返回？
+签名请求里只有 nonce、没有时间戳，会有什么问题？
 
-- A. 200 {"run_id": "latest"}
-- B. 422，type 是 int_parsing
-- C. 404
+- A. 没有任何问题
+- B. 签名无法计算
+- C. 服务端要永久保存所有 nonce，存储无限增长
+- D. 无法防篡改
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。参数路径先匹配，"latest" 转 int 失败。
+**正确答案：C**。有了时间戳，超过有效期的请求直接拒绝，nonce 只需保存一个窗口期。
 
 </details>
 
 ### 2. 先作答
 
-# 今天代码里 /me 和 get_quota 都依赖 get_tenant，一个请求里 get_tenant 执行几次？
+示例代码中，中间人把 amount 从 9900 改成 1，网关返回什么？
 
-- A. 2 次
-- B. 1 次
-- C. 0 次
+- A. 401 重放请求
+- B. 429
+- C. 200 OK
+- D. 401 签名错误
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。同一请求内依赖结果默认缓存。
+**正确答案：D**。参数变了，服务端重算的签名和请求里带的不一致。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-@app.get("/slow")
-async def slow():
-    time.sleep(2)
-    return {}
-# 并发 10 个请求会怎样？
-```
+已经用了 HTTPS，开放平台 API 还需要签名吗？
 
-- A. 10 个请求同时在 2 秒左右完成
-- B. 事件循环被阻塞，请求一个接一个处理，总共约 20 秒
-- C. FastAPI 自动把它放进线程池
+- A. 需要：HTTPS 保护传输，签名证明调用方身份并防重放
+- B. 只有 HTTP 才需要
+- C. 签名能代替 HTTPS
+- D. 不需要，HTTPS 已经够了
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。async def 在事件循环里执行，time.sleep 阻塞整个循环；写成 def 才会进线程池。
+**正确答案：A**。两者解决的问题不同，通常同时使用。
 
 </details>
 
 ### 4. 先作答
 
-Agent Run 可能跑 10 分钟，用 BackgroundTasks 执行行不行？
+平台给开发者发 Webhook 回调，对方返回 500，平台应该？
 
-- A. 可以，它就是为长任务设计的
-- B. 不合适，进程重启就丢、不能重试、不能多机消费，应该放任务队列
-- C. 可以，只要加 timeout
+- A. 放弃，记录失败
+- B. 按指数退避重试，带事件 id 让对方幂等处理
+- C. 每秒重试一次直到成功
+- D. 改成同步调用
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。BackgroundTasks 只适合响应后的小事。
+**正确答案：B**。重试一定会带来重复，所以接收方要按事件 id 去重。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 路由写 def 和 async def 的区别？</summary>
+<details><summary>1. 开放平台 API 签名怎么做？</summary>
 
-async def 在事件循环里跑，不能有阻塞调用；def 放进线程池执行，可以调同步库，但线程池有上限。
-
-</details>
-
-<details><summary>2. Depends 的两个关键特性？</summary>
-
-同一请求内同一依赖默认只执行一次（缓存）；yield 依赖可以在请求结束后做清理（提交 / 回滚、关闭会话）。
+参数按 key 排序拼接，用 Secret 做 HMAC-SHA256；带时间戳（5 分钟有效）和 nonce（Redis SET NX 防重放），服务端常量时间比较。
 
 </details>
 
-<details><summary>3. 请求体校验失败返回什么？</summary>
+<details><summary>2. API 网关负责哪些事？</summary>
 
-422，detail 里每个错误有 loc、msg、type；可以注册 RequestValidationError 处理器转成统一格式。
+鉴权验签、防重放、权限、限流、路由、熔断、计量日志、灰度；配置热更新，网关无状态横向扩展。
+
+</details>
+
+<details><summary>3. Webhook 回调怎么保证可靠？</summary>
+
+回调带签名，失败按指数退避重试，带唯一事件 id，接收方幂等处理。
 
 </details>
 
 ## 动手任务
 
-20 分钟闭卷：① 写出 10 道题的关键词并自评；② 改今天的代码：给 Q3 加一个 RequestValidationError 处理器，把 422 转成 `{"code": "INVALID_PARAM", "fields": [...]}`，用 TestClient 打印结果；③ 低于 2 分的题写进错题本。交付：评分表、代码和输出、错题本更新。
+在 `ApiSign.java` 里加一个按应用的令牌桶限流：每个 AppKey 容量 3、每秒补充 1 个（用传入的 now 计算，不读系统时间）。在同一秒连续发 5 个合法请求（nonce 各不相同），打印前 3 个 200、后 2 个 429；再把 now 加 2 秒，验证又能通过 2 个。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是 Python Web 后端面试官，对我做 FastAPI 闭卷快问快答，结合我的 YokeAgent 项目。范围：ASGI 与 WSGI、async def 与 def、路由顺序、参数来源、response_model 与 422、Depends（缓存、yield 清理、dependency_overrides）、中间件顺序、lifespan、CORS 预检、BackgroundTasks 与任务队列、StreamingResponse 与 SSE。规则：一次一题，30 秒回答，答完追问一层"在你项目里怎么用"；答错只给提示不给答案；最后让我现场口述一个带鉴权依赖和 SSE 流式接口的路由该怎么写，并点评。
+我在准备开放平台和 API 网关的设计题。请你扮演面试官，题目是"把公司的 AI 问答能力开放给第三方开发者"。依次追问：签名算法细节、为什么要时间戳和 nonce、Secret 怎么存和轮换、按应用限流怎么做、网关挂了怎么办、Webhook 可靠性。每次一个问题，答完先点评再追问，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

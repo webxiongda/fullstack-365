@@ -9,6 +9,8 @@
 
 | 文件 | 看什么 |
 |---|---|
+| `scripts/route-v3.js` | v3 路线源数据：4 个阶段（Q1 Java 站稳 → Q2 Java + AI → Q3 Python 双栈 → Q4 大厂冲刺）、52 周主题、源语料映射、52 个里程碑 |
+| `scripts/build-route-v3.js` | 用 `v1-java-route` 和 `v2-agent-route` 两套语料 + `route-v3-new-days.js` 生成 `plan.js` / `project.js` / `days/wXX.js`；改路线优先改源数据再重跑 |
 | `web/data/plan.js` | 阶段 `PHASES`、每周主题 `WEEKS`、每天的题目。第 n 天 = 第 ceil(n/7) 周；每周第 1～5 天是课程日，第 6 天项目日，第 7 天复盘日 |
 | `web/data/project.js` | 每周项目日对应的里程碑 `M[周-1]`：标题、技术栈、交付物、验收标准、面试讲法 |
 | `/tmp/fs365-samples/days.js` | **格式和质量样例**（旧路线的第 1～10 天，内容是 Java，只学它的结构、篇幅和写法，不要照抄内容）。第 6 天是项目日样例，第 7 天是复盘日样例 |
@@ -19,12 +21,12 @@
 
 ## 2. 学员是谁
 
-polarBear，7 年以上高级前端 / 全栈（React / TypeScript / Vue3 / Node），Python 基本零基础。
-路线：先打 **AI 全栈基本盘**（Python 后端 + LLM / RAG，第 1～16 周），再深挖 **Agent**（第 17～36 周），最后求职。
-目标：武汉的 **AI Agent 开发工程师 / AI Agent 平台研发工程师**（小米、金山办公、金山云、东风汽车、武汉 AI 创业公司），月薪 30–40K 冲刺。
-主线项目：**YokeAgent**（企业级多 Agent 执行平台），后期在它上面做 **YokeDev**（AI 研发 Agent）。每天的内容尽量说明"这个知识在 YokeAgent 里用在哪"。
+polarBear，8 年以上高级前端 / 全栈（React / TypeScript / Vue3 / Taro / Node），在哈啰 140 万用户 C 端核心业务做多端合一与 JSBridge，正在把 Java 后端补到能独立交付，并做 AI 应用落地。
+路线（v3）：Q1 **Java 业务极速站稳**（第 1～13 周）→ Q2 **Java + AI 生产落地**（第 14～26 周）→ Q3 **Python 双栈与 AI 工程壁垒**（第 27～39 周）→ Q4 **大厂冲刺与履历变现**（第 40～52 周）。
+目标：腾讯、阿里、字节等大厂的 **资深全栈 / AI 应用研发工程师**。
+主线项目：**140 万用户 C 端业务**（多端合一、JSBridge、Java 全栈改造与高并发治理）+ **YokeAgent**（Spring AI / FastAPI Sidecar 生产级 AI 应用平台）。每天的内容尽量说明"这个知识在 140 万用户业务 / YokeAgent 里用在哪"。
 
-- 讲解一律中文、用大白话，先结论后细节，多拿 **JS / TS / Node / 前端** 做对比（例如 asyncio 对照 Event Loop，Pydantic 对照 zod，uv 对照 pnpm，装饰器对照高阶函数）。
+- 讲解一律中文、用大白话，先结论后细节，多拿 **JS / TS / Node / 前端** 做对比（例如 JVM 对照 V8，Spring IoC 对照依赖注入容器，asyncio 对照 Event Loop，Pydantic 对照 zod，uv 对照 pnpm）。
 - 不要 AI 腔（不要"赋能、抓手、深入探讨、让我们、助力"），不要排比堆砌。
 - 内容要达到**社招高级岗面试的深度**，但表达要让小白看懂。
 
@@ -73,12 +75,12 @@ code: { file: 'day17_pydantic.py', verified: true, deps: ['pydantic==2.x.y'], sr
 code: { file: 'day40_redis_lock.py', verified: false, env: '需要本地 Redis 7', src: '...', run: '...', output: '...预期输出...' }
 ```
 
-- 语言：**Python 3.12**（解释器：`uv python find 3.12`）。代码风格：类型注解、`snake_case`、中文注释说明业务逻辑。前端相关的天可以用 `.ts` / `.mjs`（Node 24）。
+- 语言：Q1 / Q2 Java 主线用 **Java 21**（单文件 `java DayX.java` 直接跑，JDK 21）；Python 主线用 **Python 3.12**（`uv python find 3.12`）；前端 / 端侧用 `.ts` / `.mjs`（Node 24）。代码风格：Java 用 record / 小类 + 中文业务注释；Python 用类型注解、`snake_case`。
 - `verified: true` 的条件：**单文件**，能直接运行，且你**已经实际运行过**，`output` 和真实输出**逐行一致**。校验器会重新运行并比对，不一致就报错。
 - 第三方库（pydantic、fastapi、httpx、sqlalchemy、aiosqlite、pytest 等）用 `deps` 声明，**必须是 `包名==版本`**，版本写你实际运行时用的那个。统一用这些版本（2026-12-12 解析）：`pydantic==2.14.4` `fastapi==0.167.0` `httpx==0.29.0` `sqlalchemy==2.1.10` `aiosqlite==0.22.1` `pytest==9.2.0` `pyjwt==2.15.1` `alembic==1.20.1`。FastAPI 用 `fastapi.testclient.TestClient`（需要 `httpx`）在脚本里直接调用接口并打印结果；数据库用 SQLite（`sqlite3` 或 `aiosqlite`）代替 PostgreSQL 演示 ORM 和事务，真实 PostgreSQL 写法放 `theory` 的 `<pre>` 里。
 - 第 9 周以后常用的库（同样 2026-12-12 解析，统一用这些版本）：`openai==3.66.0` `langgraph==1.3.2` `langgraph-checkpoint-sqlite==3.2.0` `langchain-core==1.9.4` `mcp==2.3.0` `numpy==2.5.5` `opentelemetry-sdk==1.46.1` `openai-agents==0.27.0` `rank-bm25==0.2.2` `jsonschema==4.26.0`。这些库的 API 变化快：**写代码前先在本机装上这个版本实际试，不要凭记忆写 API**，theory 里注明"以 X 版本为准"。
 - **不能调用真实大模型、不能联网**。大模型相关的天用"假模型"：写一个按脚本返回固定回复 / 固定 tool_calls 的 FakeLLM 函数或类，或者在脚本里用 `http.server` 起一个本地的 OpenAI 兼容假服务（监听 127.0.0.1 随机端口，SSE 分块返回），再用 httpx / openai SDK 去调它。Embedding 用确定的假向量（例如按字符哈希生成的小维度向量，或手写的几维向量）。LangGraph、MCP（用 SDK 的内存传输 / 同进程 client-server）、OpenAI Agents SDK 都用真实库 + 假模型跑通，标 verified: true。
-- 非技术的天（简历、谈薪、面试复盘、行为面等）可以没有 code，但 theory 要给可直接套用的模板 / 话术 / 表格，task 要具体到交付物；技术复盘类的天（如"面试复盘""薄弱点补强"）用"示例面试题 + 标准答案 + 追问链"的形式写，内容要和前面学过的 Python / LLM / Agent 知识对得上。
+- 非技术的天（简历、谈薪、面试复盘、行为面等）可以没有 code，但 theory 要给可直接套用的模板 / 话术 / 表格，task 要具体到交付物；技术复盘类的天（如"面试复盘""薄弱点补强"）用"示例面试题 + 标准答案 + 追问链"的形式写，内容要和前面学过的 Java / 数据层 / LLM / Agent / Python 知识对得上。
 - 输出必须**确定**：不要打印时间、耗时、随机数、`id()`、对象地址、`set` 的遍历顺序（先 `sorted`）、线程 / 协程交错顺序。并发示例用 `gather` / `join` 后只打印最终结果，或者用 `asyncio.sleep` 制造确定的先后顺序。不要依赖网络。
 - 需要外部环境（PostgreSQL、Redis、Docker、Celery、真实大模型）时：
   - **优先用标准库写一个能运行的"原理模拟"**（例如：用 dict 模拟缓存穿透 / 击穿、用 `hmac` 手写 JWT 签名、令牌桶限流、用 asyncio.Queue 模拟任务队列和重试、模拟幂等键），标 `verified: true`；

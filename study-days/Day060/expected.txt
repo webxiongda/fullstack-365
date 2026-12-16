@@ -1,7 +1,6 @@
-[2 条入参] 你好，记住了。 | finish=stop | tokens 15+7=22
-[4 条入参] 你叫polarBear。 | finish=stop | tokens 27+12=39
-历史角色: ['system', 'user', 'assistant', 'user', 'assistant']
---- 新开一个会话（不带历史）
-[2 条入参] 我不知道你叫什么，你还没告诉我。 | finish=stop | tokens 9+16=25
---- max_tokens 太小
-[6 条入参] 你叫po | finish=length | tokens 44+4=48
+穿透：只用空值缓存，100 次请求查库 1 次
+穿透：布隆过滤器拦截，100 次请求查库 0 次
+正常 id 查两次，查库 1 次（第二次命中缓存）
+击穿：50 并发请求，查库 1 次
+雪崩：固定 TTL 同一秒最多过期 1000 个
+雪崩：随机 TTL 同一秒最多过期 7 个

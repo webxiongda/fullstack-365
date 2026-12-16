@@ -1,20 +1,8 @@
-错误 token: 401 {'detail': '未登录'}
-空消息: 422 string_too_short
-== 发票多久内报销？
-  content-type: text/event-stream; charset=utf-8
-  meta: {"message_id": "msg_1"}
-  delta: {"text": "根据"}
-  delta: {"text": "《报销制度》"}
-  delta: {"text": "，发票需"}
-  delta: {"text": "在 30 天内"}
-  delta: {"text": "提交。"}
-  citations: [{"doc": "报销制度.pdf", "page": 3}]
-  done: {"usage": {"completion_tokens": 5}}
-== 制造一次故障
-  content-type: text/event-stream; charset=utf-8
-  meta: {"message_id": "msg_2"}
-  delta: {"text": "根据"}
-  delta: {"text": "《报销制度》"}
-  delta: {"text": "，发票需"}
-  error: {"code": "UPSTREAM_ERROR", "message": "模型服务中断，已保留部分回答", "detail": "upstream reset"}
-落库结果: {'msg_1': {'status': 'done', 'content': '根据《报销制度》，发票需在 30 天内提交。'}, 'msg_2': {'status': 'failed', 'content': '根据《报销制度》，发票需'}}
+按余弦相似度排序：
+  0.9844  Spring Bean 生命周期
+  0.8759  MySQL 索引与 JVM 调优
+  0.1034  React Hooks 原理
+  0.0000  成都火锅推荐
+同方向不同长度：cos=1.0000  L2=5.6569
+归一化后点积=0.9844  原始余弦=0.9844
+报错：维度不一致：4 vs 3

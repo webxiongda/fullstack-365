@@ -1,64 +1,55 @@
-# Day 042 · 复盘日：PostgreSQL 与 ORM（闭卷 + 模拟面试）
+# Day 042 · 复盘日：Spring Boot 分层与接口规范（闭卷 + 模拟面试）
 
-> 第 6 周 · PostgreSQL 与 ORM ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-24（周日） ｜ 类型：复盘日
+> 第 6 周 · Spring Boot 分层与接口规范 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-31（周日） ｜ 类型：复盘日
 
 ## 先说结论
 
-**今天学完你要能做到**：闭卷复盘第 6 周 PostgreSQL 与 ORM：能讲清建表约束、JOIN 与窗口函数、索引失效、异步 ORM 和迁移事务
+**今天学完你要能做到**：闭卷复盘第 6 周「Spring Boot 分层与接口规范」，能讲清 5 个主题并说出本周项目证据
 
-**为什么值得学**：数据库是后端面试的第二大块；这周的内容直接支撑 M6 项目讲述，复盘日用模拟面试检验能不能讲清楚
+**为什么值得学**：不复盘就会“学过但讲不出”；面试考的是提取和表达，不是重读
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 4 个问题：
 
-1. 用一句话讲清 M6 的数据设计
-2. 本周最容易错的 3 个点？
+1. Spring Boot 配置加载优先级？
+2. @Value 和 @ConfigurationProperties 怎么选？
+3. 数据库密码应该放在哪？
+4. 为什么要分层？
 
 都能说清 → 直接跳到「自测题」和「动手任务」，用闭卷作答验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-今天是**复盘日（约 2 小时）**，**先不要翻笔记**：
-
-1. **10 分钟**：白纸闭卷写出 YokeAgent 的 runs、steps 两张表的 DDL（类型、约束、索引），再写一条"每个 Agent 最近一次运行"的 SQL。
-2. **15 分钟**：做下面的周测，再到"复习"页过一遍本周卡片。
-3. **15 分钟**：对照第 36～40 天和知识地图找漏。
-4. **30 分钟**：到"面试"页选 **数据库与中间件**做一轮模拟面试，要求面试官围绕 M6 追问。
-5. **10 分钟**：写周复盘，把错题记进错题本。
+**今天不学新知识**，把第 6 周「Spring Boot 分层与接口规范」闭卷过一遍。判断标准只有一个：能不能不看资料，把下面 5 个主题讲给一个前端同事听。
 
 #### 本周知识地图
 
-| 天 | 必须能说出来的 | 最常见的错 |
-| --- | --- | --- |
-| 36 | 两层校验；timestamptz / identity / numeric / jsonb；JSONB 和普通列怎么选；-> 和 ->> | SQLite 忘开外键；把要筛选的字段塞进 JSONB |
-| 37 | SQL 执行顺序；LEFT JOIN 防丢行；WHERE vs HAVING；row_number / rank / dense_rank | LEFT JOIN 后用 count(*)；在 WHERE 里用窗口函数结果 |
-| 38 | B-Tree、联合索引最左前缀、覆盖索引；读执行计划；慢查询排查 | 对索引列做运算；EXPLAIN ANALYZE 直接跑 DELETE |
-| 39 | select() + Session；工作单元；selectinload；raise_on_sql；Session 生命周期 | 异步里懒加载报 MissingGreenlet；漏装 sqlalchemy[asyncio]；跨协程共享 Session |
-| 40 | alembic_version 和版本链；autogenerate 要人工检查；大表加列三步走；事务与保存点 | 改列名被生成 drop + add；事务里调用大模型 |
-| 41 | JSONB variant；(run_id, seq) 唯一索引；分页；UNIQUE 兜底并发 | 只靠先查再插防重复；密码写进 compose 文件 |
+1. 配置文件、Profile 与环境隔离
+2. Controller / Service / Manager / Mapper 分层
+3. 拦截器、过滤器与 CORS
+4. 统一返回体与全局异常处理
+5. Swagger / Knife4j 与接口契约
 
-#### M6 一分钟讲法（白纸写完对照）
+#### 闭卷三问（先作答，再看回忆卡）
 
-```
-数据层用 PostgreSQL + SQLAlchemy 2.0 异步 + Alembic。
-Run 和 Step 一对多：Step 的输入输出因工具而异，用 JSONB 整块存；
-按 (run_id, seq) 建唯一联合索引，回放时走索引顺序读，同时防止重复序号。
-状态等要筛选的字段是普通列加 CHECK 约束。
-repository 实现同一个 Protocol，内存版换 PG 版时 router 和 service 没改。
-迁移都经过人工检查，本地验证 upgrade / downgrade 可来回。
-```
+1. Spring Boot 配置加载优先级？
+2. @Value 和 @ConfigurationProperties 怎么选？
+3. 数据库密码应该放在哪？
 
-#### 怎么判断自己真的掌握了
+#### 复盘流程（2 小时）
 
-- 周测 6 题对 5 题以上，错题能说清原因。
-- 能不看资料写出"每组取最新一条"的两种写法（窗口函数、DISTINCT ON）。
-- 能讲出 3 种索引失效原因并各举一个 YokeAgent 里的例子。
+1. 30 分钟：闭卷做下面的 5 道题，不查资料。
+2. 30 分钟：把错题和没讲清的概念写成 3 条「下周要补」。
+3. 30 分钟：更新项目页 / 简历：这周新增了什么证据、什么数据。
+4. 30 分钟：做一轮 AI 模拟面试，重点讲这周的项目和取舍。
 
-#### 模拟面试建议
+#### 下周预习
 
-去"面试"页选 **数据库与中间件**。本周重点练"场景 → 方案 → 取舍"的答法：比如被问"Step 表很大回放变慢怎么办"，先说看执行计划，再说索引设计，最后说分区或归档的取舍。答不出的题记成"知识点：正确答案"，会自动变成复习卡。
+下周主题是「MySQL 基础与索引」。先花 10 分钟看标题，写下 3 个你猜会讲的问题，带着问题上课。
+
+**面试这样答：**我能把「Spring Boot 分层与接口规范」讲成一条线：为什么需要、怎么做、失败了怎么办、在 140 万用户业务里怎么取舍。每个点都有一个项目或数据作为证据。
 
 ## 今天没有新代码
 
@@ -66,113 +57,124 @@ repository 实现同一个 Protocol，内存版换 PG 版时 router 和 service 
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-Run 的 status 和 Step 的工具输出，分别应该怎么存？
+```python
+application.yml:      server.port: 8080
+application-prod.yml: server.port: 80
+启动：java -jar app.jar --spring.profiles.active=prod --server.port=9000
+最终端口是？
+```
 
-- A. 都放 JSONB
-- B. status 普通列 + CHECK，工具输出 JSONB
-- C. 都拆成普通列
+- A. 8080
+- B. 80
+- C. 9000
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 36 天：要筛选和约束的字段建普通列；结构不固定、整块读写的数据用 JSONB。
+**正确答案：C**。命令行参数优先级最高，覆盖 profile 文件和默认文件。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-agents LEFT JOIN runs 统计每个 Agent 的运行次数，应该用？
+```python
+@GetMapping("/{id}")
+public UserEntity get(...) { return mapper.selectById(id); }
+// 这样写最大的问题是？
+```
 
-- A. count(*)
-- B. count(r.id)
+- A. 性能差
+- B. 把密码哈希等内部字段直接返回给前端
+- C. 编译不通过
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 37 天：没有 run 的 Agent 会补一行 NULL，count(*) 会数成 1。
+**正确答案：B**。Entity 和表字段一一对应，含敏感字段。应该转成 VO 再返回。
 
 </details>
 
 ### 3. 先作答
 
-联合索引 (run_id, seq)，下面哪条查询能用上？
+allowCredentials(true) 同时 allowedOrigins("*")，会怎样？
 
-- A. WHERE seq = 3
-- B. WHERE run_id = 42 ORDER BY seq
-- C. WHERE run_id + 0 = 42
+- A. 所有域名都能带 Cookie 访问
+- B. Spring 处理跨域请求时抛 IllegalArgumentException，必须写具体域名或改用 allowedOriginPatterns
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 38 天：最左前缀；对列做运算也会失效。
+**正确答案：B**。规范禁止带凭证时用通配符。Spring 在处理跨域请求、校验 CORS 配置时直接抛 IllegalArgumentException，请求返回 500，轮不到浏览器拒绝。需要多个域名时用 allowedOriginPatterns。
 
 </details>
 
 ### 4. 先作答
 
-异步 SQLAlchemy 里查列表后要用每个 run 的 steps，正确做法？
+同时有 @ExceptionHandler(BizException.class) 和 @ExceptionHandler(Exception.class)，抛出 NotFoundException extends BizException，由哪个处理？
 
-- A. 直接访问 run.steps
-- B. select(Run).options(selectinload(Run.steps))
+- A. Exception 那个
+- B. BizException 那个
+- C. 两个都执行
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 39 天：异步不能懒加载，要显式预加载。
+**正确答案：B**。选继承关系最近的处理器。
 
 </details>
 
 ### 5. 先作答
 
-改了模型里的列名，autogenerate 生成的迁移要怎么处理？
+自定义注解没加 @Retention(RetentionPolicy.RUNTIME)，运行时 m.getAnnotation(Op.class) 返回？
 
-- A. 直接 upgrade
-- B. 人工改成 alter_column 改名，否则会丢数据
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。第 40 天：autogenerate 会把改名识别成删列 + 加列。
-
-</details>
-
-### 6. 先作答
-
-事务里先写 run，再调用大模型（10 秒），再写 step。问题是？
-
-- A. 没问题
-- B. 事务长时间占着连接和锁，应先调模型再开短事务
+- A. 正常拿到注解
+- B. null
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 40 天：事务要短，慢的外部调用放在事务外面。
+**正确答案：B**。默认保留策略是 CLASS，注解在字节码里但运行时反射读不到。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 用一句话讲清 M6 的数据设计</summary>
+<details><summary>1. Spring Boot 配置加载优先级？</summary>
 
-Run 与 Step 一对多，Step 输入输出用 JSONB，(run_id, seq) 唯一联合索引支撑回放和防重复，表结构由 Alembic 管理。
+命令行参数 &gt; 系统属性 &gt; 环境变量 &gt; application-{profile}.yml &gt; application.yml，高的覆盖低的同名配置。
 
 </details>
 
-<details><summary>2. 本周最容易错的 3 个点？</summary>
+<details><summary>2. @Value 和 @ConfigurationProperties 怎么选？</summary>
 
-LEFT JOIN 后用 count(*)、异步 ORM 懒加载报错、autogenerate 把改名生成删列加列。（写出你自己的版本）
+零散值用 @Value；一组配置用 @ConfigurationProperties，类型安全、能加校验、有 IDE 提示。
+
+</details>
+
+<details><summary>3. 数据库密码应该放在哪？</summary>
+
+不进 Git。yml 只写占位符，用环境变量、配置中心或 K8s Secret 注入。
+
+</details>
+
+<details><summary>4. 为什么要分层？</summary>
+
+职责单一、方便测试和复用，换数据库或换接口形式时只改一层，上层依赖下层接口。
 
 </details>
 
 ## 动手任务
 
-在 YokeAgent 仓库写 `docs/weekly/week06.md`：① 本周掌握了什么（附 runs / steps 的 DDL 和 ER 图）；② 周测和模拟面试错题及原因；③ M6 完成情况；④ 下周目标：JWT、RBAC 和 Redis。push 到 GitHub。
+1. 闭卷做 5 道题，错题写进 mistakes.md。
+2. 写 300 字周复盘：学会了什么、哪里卡住、下周怎么改。
+3. 更新项目页 M6 的证据；做一轮模拟面试。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位武汉大厂的后端面试官，专门考察数据库。我是前端转 AI 全栈，刚用 PostgreSQL + SQLAlchemy 2.0 异步 + Alembic 给 Agent 平台做了数据层（runs / steps 表，steps 用 JSONB 存工具输入输出）。请对我做 20 分钟模拟面试：先让我 1 分钟讲数据设计，然后围绕约束与 JSONB、JOIN 和窗口函数、索引与执行计划、ORM 的 N+1 和异步懒加载、迁移和事务追问，每次只问一个问题，至少追问两层。结束后按"准确性、深度、表达"各打 10 分制分数，指出最弱的 3 个点，面试过程中不要给答案。
+你是资深技术面试官。今天复盘第 6 周「Spring Boot 分层与接口规范」，范围是：配置文件、Profile 与环境隔离；Controller / Service / Manager / Mapper 分层；拦截器、过滤器与 CORS；统一返回体与全局异常处理；Swagger / Knife4j 与接口契约。请一次只问一个问题，先问概念，再追项目里的落地和失败场景。我答完你再指出漏洞，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 4 张回忆卡能不看资料说清楚
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）
 - [ ] 能用自己的话向一个前端同事解释今天的内容

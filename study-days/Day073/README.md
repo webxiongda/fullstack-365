@@ -1,21 +1,21 @@
-# Day 073 · Fallback 与模型路由
+# Day 073 · Sentinel 限流、熔断与降级
 
-> 第 11 周 · 模型网关 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-02-24（周三） ｜ 类型：课程日
+> 第 11 周 · 微服务协作、MQ 与幂等 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-03-03（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能设计模型路由规则和 Fallback 链，并用熔断器让持续故障的模型暂时下线
+**今天学完你要能做到**：能分清限流、熔断、降级，手写滑动窗口限流和熔断器的三态状态机
 
-**为什么值得学**：单一模型一挂整个产品就挂；路由决定成本和效果，Fallback 和熔断决定可用性。面试问"模型网关怎么做高可用"，答的就是这三件事
+**为什么值得学**：大模型这种慢且贵的依赖最容易拖垮系统；"熔断器有哪几个状态、怎么切换"和"限流算法对比"是必考题
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 模型路由一般看哪些维度？
-2. Fallback 什么时候切、什么时候不切？
-3. 熔断器的三种状态怎么转换？
+1. 限流、熔断、降级的区别？
+2. 熔断器的三个状态怎么切换？
+3. 常见限流算法？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,54 +23,61 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 模型路由 | 按任务类型、上下文长度、租户套餐等规则，决定这次请求用哪个模型 |
-| Fallback 降级链 | 主模型失败就按顺序换下一个，全失败再返回友好提示 |
-| 熔断器 Circuit Breaker | 某个上游连续失败就先"拉闸"一段时间，期间直接跳过它，不再浪费请求 |
-| closed / open / half_open | 熔断器三种状态：正常放行 / 拉闸跳过 / 到点后放一个探测请求试试 |
-| 上下文窗口 | 模型一次能接收的最大 token 数，请求超过它直接报错 |
-| 语义路由 | 用一个小模型或 Embedding 先判断问题类型，再选模型 |
+| QPS | 每秒请求数；见第 208 天 |
+| LeapArray | Sentinel 内部的环形数组，每格是一个时间小窗口，用来做滑动窗口统计 |
+| BlockException | Sentinel 限流或熔断拦下请求时抛出的异常，降级方法会收到它 |
 
-**结论**：路由回答"该用谁"，Fallback 回答"它挂了用谁"，熔断回答"它一直挂着还要不要试"。三者组合，网关才能在某家模型故障时自动绕开，用户基本无感。
+**结论**：三个词各管一件事。**限流**在入口保护自己，请求太多就拒绝；**熔断**在出口保护自己，下游一直出错就暂时别调了；**降级**是被限流或熔断后返回什么，比如缓存、默认值、备用服务。
 
-**1. 路由规则怎么定**
+| 限流算法 | 做法 | 特点 |
+| --- | --- | --- |
+| 固定窗口 | 每秒一个计数器，到点清零 | 简单；窗口交界处可能瞬间放过 2 倍流量 |
+| **滑动窗口** | 1 秒拆成多个小格，统计最近 1 秒所有小格之和 | 平滑，Sentinel 的 LeapArray 就是这个 |
+| 漏桶 | 请求进桶，按固定速率流出 | 输出绝对平稳，不允许突发 |
+| 令牌桶 | 按速率往桶里放令牌，拿到令牌才能过 | 允许一定突发（Guava RateLimiter） |
 
-| 维度 | 规则举例 |
-| --- | --- |
-| 任务类型 | 分类、抽取、改写用小模型；写代码、复杂推理用大模型 |
-| 上下文长度 | 估算的输入 token × 1.2（给输出留余量）超过窗口的模型直接剔除 |
-| 能力要求 | 要工具调用、要 JSON Schema 输出、要看图，就只选支持的模型 |
-| 租户套餐 | 免费用户只能用小模型；企业客户可以指定私有部署的模型 |
-| 合规 | 某些客户数据不能出境，只能路由到国内厂商或本地模型 |
+**示例代码的限流部分**：QPS 上限 5，1 秒拆成 4 个 250ms 的小格。0～600ms 放过 5 个，900ms 时最近 1 秒内已经有 5 个，被拒绝；到 1000ms 时，0ms 那一格已经滑出窗口，又能放行了。
 
-路由的输出不是一个模型，而是一条**候选链**，比如 `["large", "small", "long"]`，后面的 Fallback 按这个顺序试。今天代码里 `chat 900k` 返回空列表，说明没有模型装得下，这时不该硬调，而是先压缩上下文（第 15 周）或直接告诉用户。
+**熔断器状态机**：
 
-**2. Fallback 的规则**
+- **关闭 CLOSED**：正常调用，同时统计错误率。请求数达到最小值（示例是 5 个）且错误率**严格大于**阈值 50% 就切到打开，正好 50% 不打开（和 Sentinel 的规则一致，示例代码也用 >）。
+- **打开 OPEN**：不调下游，直接走降级。等待熔断时长（示例 5 秒）。
+- **半开 HALF_OPEN**：放一个探测请求过去。成功就回到关闭，失败就再次打开，重新计时。
 
-- **只对"换个模型可能就好了"的错误切换**：超时、5xx、429。400 参数错换了模型多半也错；但"上下文太长"可以切到窗口更大的模型。
-- **先重试再切换**：同一个模型按昨天的策略重试 1～2 次，仍失败再切下一个；总时间预算由整条链共享。
-- **切换要留痕**：响应里带实际使用的模型名，日志和 Trace 记录"从 A 切到 B，原因是 503"，方便算故障率和对账。
-- **注意效果差异**：备用模型的提示词效果可能不一样，重要场景的提示词要在备用模型上也跑过评测（第 14 周）。
+示例中 t=400ms 时 5 个请求错了 4 个，熔断打开；t=5400 第一次探测失败，重新打开；t=10400 下游恢复，探测成功回到关闭。设置"最小请求数"是为了避免只来 1 个请求、错了 1 个就被判定为 100% 错误率。
 
-**3. 熔断器**
+Sentinel 支持三种熔断策略：**慢调用比例**（大模型最常用，超过 3 秒算慢）、**异常比例**、**异常数**。
 
 ```
-closed ──连续失败 3 次──▶ open ──过 30 秒──▶ half_open
-  ▲                                         │
-  └──────────── 探测成功 ◀──────────────────┤
-                 探测失败 ──▶ 重新 open ─────┘
+@SentinelResource(value = "askModel", blockHandler = "onBlock", fallback = "onError")
+public String ask(String q) { return modelClient.chat(q); }
+
+// 被限流或熔断时调用（参数多一个 BlockException）
+public String onBlock(String q, BlockException e) { return "当前提问人数过多，请稍后再试"; }
+// 业务方法抛异常时调用
+public String onError(String q, Throwable t) { return cache.getOrDefault(q, "AI 服务繁忙"); }
 ```
 
-没有熔断时，一个挂掉的模型每次都要等超时（可能 30 秒）才切到备用，所有用户都慢。熔断后直接跳过，延迟回到正常。今天代码里 t=3s 和 t=10s 都直接"熔断跳过"；t=33s 进入 half_open，放一个请求去探测，成功后回到 closed。生产实现还会按"时间窗口内的错误率"判断，而不是简单数连续失败次数，并且熔断状态要放 Redis，让多个网关实例共享。前端类比：接口连续报错时前端先显示降级 UI，隔一段时间再自动重试。
+```
+DegradeRule rule = new DegradeRule("askModel")
+    .setGrade(CircuitBreakerStrategy.ERROR_RATIO.getType())
+    .setCount(0.5)            // 错误率阈值 50%，超过才熔断
+    .setMinRequestAmount(5)   // 至少 5 个请求才判断
+    .setStatIntervalMs(1000)  // 统计窗口 1 秒
+    .setTimeWindow(5);        // 熔断 5 秒
+DegradeRuleManager.loadRules(List.of(rule));
+```
 
-**4. 更进一步的路由**
+|  | Sentinel | Resilience4j | Hystrix |
+| --- | --- | --- | --- |
+| 状态 | 阿里开源，国内主流 | Spring Cloud 官方推荐 | 已停更 |
+| 特点 | 控制台、热点参数限流、集群限流 | 轻量、函数式组合 | 线程池隔离 |
 
-- **加权 / 灰度**：新模型先分 5% 流量，看评测指标和投诉率再放量。
-- **按健康度和延迟动态选**：同一个模型在两家云上都有，选最近 1 分钟 P95 延迟低的那家。
-- **语义路由 / 小模型路由**：先用便宜模型判断问题难度，简单的直接回答，难的交给大模型（第 34 周"小模型路由"会深入）。
+**常见坑**：Sentinel 规则默认存在内存里，重启就没了，要持久化到 Nacos；`blockHandler` 只处理限流和熔断，业务异常要配 `fallback`；按用户限流用热点参数规则，否则一个用户刷接口会把所有人的额度用光。
 
-**在 YokeAgent 里**：Agent 配置写 `model: auto` 和能力要求（要工具调用），网关按规则生成候选链；规划步骤用大模型，摘要、分类这类子步骤路由到小模型省钱。
+**和前端的对比**：限流像节流 throttle；熔断像前端请求连续失败后停止自动重试、显示"服务异常"，过一会儿再试一次。
 
-**面试这样答：**网关先按任务类型、上下文长度、能力要求和租户套餐算出一条候选模型链，窗口装不下的直接剔除。调用时每个模型先重试一两次，超时、5xx、429 再按链切换到下一个，参数错误不切换，切换过程记进日志和 Trace。每个上游有熔断器，连续失败或错误率超阈值就打开，期间直接跳过，过一段时间进入半开放一个探测请求，成功就恢复。这样某家模型故障时，用户最多感觉到几次慢请求，之后网关直接绕开它。
+**面试这样答：**"限流保护自己不被打爆，熔断防止下游故障拖垮自己，降级决定出问题时返回什么。限流我用滑动窗口或令牌桶，Sentinel 内部用 LeapArray 把一秒拆成多个小格。熔断器有三个状态：关闭时统计错误率或慢调用比例，达到最小请求数且超过阈值就打开；打开期间直接降级，过了熔断时长进入半开，放一个探测请求，成功关闭、失败重新打开。我们调大模型用慢调用比例熔断，降级到备用模型或缓存答案，规则持久化在 Nacos。"
 
 ## 代码：一行一行敲
 
@@ -79,8 +86,8 @@ closed ──连续失败 3 次──▶ open ──过 30 秒──▶ half_ope
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day73_fallback.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `MiniSentinel.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -91,216 +98,203 @@ node study-days/day.js 73 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day73_fallback.py
+java MiniSentinel.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 9 | `def route()` |
-| 17 | `class Breaker` |
-| 21 | `def state()` |
-| 25 | `def record()` |
-| 35 | `class Gateway` |
-| 38 | `def chat()` |
 
 ### 分段参考（共 7 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～2 行
+#### 第 1 段 · 原文件第 1 行
 
-```python
-# 模型路由 + Fallback 链 + 熔断器：选对模型，挂了自动换，连续失败就先别打它
-from dataclasses import dataclass, field
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 4～6 行
+#### 第 2 段 · 原文件第 3～18 行
 
-```python
-MODELS = {  # 名称: (上下文窗口, 每百万输入 token 的示例价格)
-    "small": (32_000, 1), "large": (128_000, 10), "long": (1_000_000, 15),
+```java
+// 迷你 Sentinel：滑动窗口限流（1 秒拆成 4 个 250ms 小格）+ 熔断器状态机（关闭 → 打开 → 半开）
+public class MiniSentinel {
+    // 滑动窗口：每个小格记录所属时间段的起点和计数，过期的小格复用前清零（Sentinel 的 LeapArray）
+    static class SlidingWindow {
+        final int buckets = 4, span = 250; final long[] start = new long[4]; final int[] count = new int[4];
+        int sum(long now) {
+            int s = 0;
+            for (int i = 0; i < buckets; i++) if (now - start[i] < buckets * span) s += count[i];
+            return s;
+        }
+        boolean tryPass(long now, int limit) {
+            int idx = (int) (now / span % buckets); long bs = now - now % span;
+            if (start[idx] != bs) { start[idx] = bs; count[idx] = 0; } // 旧格子过期，清零复用
+            if (sum(now) >= limit) return false;
+            count[idx]++;
+            return true;
+```
+
+#### 第 3 段 · 原文件第 19～20 行
+
+```java
+        }
+    }
+```
+
+#### 第 4 段 · 原文件第 22～37 行
+
+```java
+    enum State { CLOSED, OPEN, HALF_OPEN }
+    // 熔断器：统计最近调用的错误率，超过阈值就打开；打开一段时间后放一个探测请求
+    static class Breaker {
+        State state = State.CLOSED; long openedAt; int total, errors;
+        final int minCalls = 5; final double ratio = 0.5; final long waitMs = 5000;
+        boolean allow(long now) {
+            if (state == State.OPEN && now - openedAt >= waitMs) state = State.HALF_OPEN; // 冷却结束，放行一个探测请求
+            return state != State.OPEN;
+        }
+        void record(long now, boolean ok) {
+            if (state == State.HALF_OPEN) { // 探测成功就恢复，失败就继续熔断
+                if (ok) { state = State.CLOSED; total = errors = 0; } else { state = State.OPEN; openedAt = now; }
+                return;
+            }
+            total++; if (!ok) errors++;
+            if (total >= minCalls && (double) errors / total > ratio) { state = State.OPEN; openedAt = now; } // 错误率严格大于 50% 才打开，和 Sentinel 一致
+```
+
+#### 第 5 段 · 原文件第 38～39 行
+
+```java
+        }
+    }
+```
+
+#### 第 6 段 · 原文件第 41～46 行
+
+```java
+    public static void main(String[] args) {
+        SlidingWindow w = new SlidingWindow();
+        int[] times = {0, 100, 200, 300, 600, 900, 1000, 1100, 1300};
+        StringBuilder sb = new StringBuilder("限流 QPS=5：");
+        for (int t : times) sb.append(t).append("ms").append(w.tryPass(t, 5) ? "✓ " : "✗ ");
+        System.out.println(sb.toString().trim());
+```
+
+#### 第 7 段 · 原文件第 48～58 行
+
+```java
+        Breaker b = new Breaker();
+        // 下游大模型服务：100ms～9000ms 之间一直超时，之后恢复
+        for (long now : new long[]{0, 100, 200, 300, 400, 500, 3000, 5400, 8000, 10400, 10500}) {
+            if (!b.allow(now)) { System.out.println("t=" + now + " 熔断中 → 降级：返回缓存答案"); continue; }
+            State before = b.state;
+            boolean ok = now < 100 || now >= 9000;
+            b.record(now, ok);
+            System.out.println("t=" + now + " [" + before + "] 调用" + (ok ? "成功" : "超时") + " → " + b.state);
+        }
+    }
 }
-```
-
-#### 第 3 段 · 原文件第 9～13 行
-
-```python
-def route(task: str, prompt_tokens: int) -> list[str]:
-    # 规则路由：简单任务用便宜模型，窗口不够的直接跳过，返回按优先级排的候选链
-    prefer = {"classify": ["small", "large"], "code": ["large", "long"], "chat": ["large", "small"]}[task]
-    chain = [m for m in prefer + ["long"] if MODELS[m][0] >= prompt_tokens * 1.2]  # 留 20% 给输出
-    return list(dict.fromkeys(chain))  # 去重且保持顺序
-```
-
-#### 第 4 段 · 原文件第 16～31 行
-
-```python
-@dataclass
-class Breaker:
-    """熔断器：closed 正常 → 连续失败 3 次 open（30s 内直接跳过）→ 到点 half_open 放一个探测请求"""
-    fails: int = 0
-    opened_at: float | None = None
-    def state(self, now: float) -> str:
-        if self.opened_at is None:
-            return "closed"
-        return "half_open" if now - self.opened_at >= 30 else "open"
-    def record(self, ok: bool, now: float) -> None:
-        if ok:
-            self.fails, self.opened_at = 0, None
-        else:
-            self.fails += 1
-            if self.fails >= 3 or self.opened_at is not None:  # half_open 探测失败立刻再打开
-                self.opened_at = now
-```
-
-#### 第 5 段 · 原文件第 34～49 行
-
-```python
-@dataclass
-class Gateway:
-    health: dict[str, bool]                      # 假上游：True 正常，False 返回 503
-    breakers: dict[str, Breaker] = field(default_factory=lambda: {m: Breaker() for m in MODELS})
-    def chat(self, task: str, tokens: int, now: float) -> str:
-        tried = []
-        for m in route(task, tokens):
-            st = self.breakers[m].state(now)
-            if st == "open":
-                tried.append(f"{m}(熔断跳过)")
-                continue
-            ok = self.health[m]
-            self.breakers[m].record(ok, now)
-            if ok:
-                return " → ".join(tried + [f"{m}({st} 成功)"])
-            tried.append(f"{m}(503)")
-```
-
-#### 第 6 段 · 原文件第 50 行
-
-```python
-        return " → ".join(tried + ["全部失败，返回降级提示"])
-```
-
-#### 第 7 段 · 原文件第 53～61 行
-
-```python
-print("classify 2k:", route("classify", 2_000))
-print("code 200k:", route("code", 200_000))
-print("chat 900k:", route("chat", 900_000))
-gw = Gateway(health={"small": True, "large": False, "long": True})
-for t in [0, 1, 2, 3, 10]:
-    print(f"t={t:>2}s", gw.chat("chat", 5_000, now=t))
-gw.health["large"] = True  # 上游恢复
-print("t=33s", gw.chat("chat", 5_000, now=33), "| large 状态:", gw.breakers["large"].state(33))
-print("t=34s", gw.chat("chat", 5_000, now=34), "| large 状态:", gw.breakers["large"].state(34))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-classify 2k: ['small', 'large', 'long']
-code 200k: ['long']
-chat 900k: []
-t= 0s large(503) → small(closed 成功)
-t= 1s large(503) → small(closed 成功)
-t= 2s large(503) → small(closed 成功)
-t= 3s large(熔断跳过) → small(closed 成功)
-t=10s large(熔断跳过) → small(closed 成功)
-t=33s large(half_open 成功) | large 状态: closed
-t=34s large(closed 成功) | large 状态: closed
+限流 QPS=5：0ms✓ 100ms✓ 200ms✓ 300ms✓ 600ms✓ 900ms✗ 1000ms✓ 1100ms✓ 1300ms✓
+t=0 [CLOSED] 调用成功 → CLOSED
+t=100 [CLOSED] 调用超时 → CLOSED
+t=200 [CLOSED] 调用超时 → CLOSED
+t=300 [CLOSED] 调用超时 → CLOSED
+t=400 [CLOSED] 调用超时 → OPEN
+t=500 熔断中 → 降级：返回缓存答案
+t=3000 熔断中 → 降级：返回缓存答案
+t=5400 [HALF_OPEN] 调用超时 → OPEN
+t=8000 熔断中 → 降级：返回缓存答案
+t=10400 [HALF_OPEN] 调用成功 → CLOSED
+t=10500 [CLOSED] 调用成功 → CLOSED
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# MODELS 窗口：small 32k、large 128k、long 1M，预留 20% 给输出
-print(route("code", 200_000))
-```
+固定窗口限流每秒 100 个，0.9 秒来了 100 个，1.1 秒又来了 100 个，会怎样？
 
-- A. ['large', 'long']
-- B. ['long']
-- C. []
+- A. 只放过 100 个
+- B. 0.2 秒内放过了 200 个，这是固定窗口的临界问题
+- C. 全部拒绝
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。200k × 1.2 = 240k，超过 large 的 128k，只剩窗口 1M 的 long。
+**正确答案：B**。两个请求批次落在不同窗口里，都通过了。滑动窗口能解决。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# large 一直 503，熔断阈值连续 3 次，open 持续 30 秒
-# t=0、1、2 各请求一次后，t=10 再请求，large 的处理是？
-```
+熔断器处于 OPEN 状态，熔断时长到了以后会进入？
 
-- A. 再试一次 large，失败后切 small
-- B. 直接跳过 large（熔断中），用 small
-- C. 返回 503 给用户
+- A. CLOSED
+- B. HALF_OPEN，放探测请求
+- C. 一直 OPEN
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 3 次失败时熔断器打开，30 秒内直接跳过，t=10 输出 large(熔断跳过) → small。
+**正确答案：B**。半开状态下探测成功才关闭，失败重新打开。
 
 </details>
 
 ### 3. 先作答
 
-主模型返回 400：messages 格式错误。网关应该？
+为什么熔断规则要设置"最小请求数"？
 
-- A. 切到备用模型
-- B. 直接把错误返回给调用方
-- C. 无限重试
+- A. 提高性能
+- B. 避免请求太少时误判，比如只有 1 个请求失败就算 100% 错误率
+- C. Sentinel 必须配置
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。参数错误是请求本身的问题，换模型大概率还是错，直接返回让调用方修。
+**正确答案：B**。样本太少统计不可靠。示例中至少 5 个请求才判断。
 
 </details>
 
 ### 4. 先作答
 
-熔断器 half_open 状态的作用是？
+@SentinelResource 中 blockHandler 和 fallback 的区别？
 
-- A. 永久下线这个模型
-- B. 放少量探测请求，成功就恢复、失败就重新打开
-- C. 把流量平分给所有模型
+- A. 没有区别
+- B. blockHandler 处理限流 / 熔断抛出的 BlockException，fallback 处理业务异常
+- C. fallback 只处理限流
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。半开状态用一个真实请求试探上游是否恢复，避免一恢复就被全部流量打挂。
+**正确答案：B**。两者分开配，限流时提示"稍后再试"，业务异常时返回缓存答案。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 模型路由一般看哪些维度？</summary>
+<details><summary>1. 限流、熔断、降级的区别？</summary>
 
-任务类型、上下文长度（含输出余量）、能力要求（工具调用 / 结构化输出 / 多模态）、租户套餐、合规要求；输出是一条候选链。
-
-</details>
-
-<details><summary>2. Fallback 什么时候切、什么时候不切？</summary>
-
-超时、5xx、429 先重试再切下一个；400 参数错不切；上下文超长可以切到窗口更大的模型；切换要记录原因。
+限流在入口拒绝过多请求保护自己；熔断在出口停止调用故障的下游；降级是被限流或熔断后返回缓存、默认值或备用服务。
 
 </details>
 
-<details><summary>3. 熔断器的三种状态怎么转换？</summary>
+<details><summary>2. 熔断器的三个状态怎么切换？</summary>
 
-closed 连续失败或错误率超阈值 → open 直接跳过 → 冷却时间到 → half_open 放探测请求，成功回 closed，失败回 open。
+CLOSED 统计错误率，超过阈值（且达到最小请求数）→ OPEN；熔断时长到 → HALF_OPEN 放探测；成功 → CLOSED，失败 → OPEN。
+
+</details>
+
+<details><summary>3. 常见限流算法？</summary>
+
+固定窗口（临界突刺）、滑动窗口（Sentinel）、漏桶（匀速）、令牌桶（允许突发，Guava RateLimiter）。
 
 </details>
 
 ## 动手任务
 
-在今天代码上加两个能力：① 给 `route` 加 `need_tools: bool` 参数，假设 `small` 不支持工具调用，需要工具时把它剔除；② 把熔断判断从"连续失败 3 次"改成"最近 10 次请求里失败率 ≥ 50% 且至少 4 次请求"（用 `collections.deque(maxlen=10)` 记录结果）。交付：代码 + 输出，输出里要能看到熔断在第几次请求打开。
+给 `MiniSentinel` 加一个令牌桶 `TokenBucket(capacity=5, ratePerSec=2)`：用逻辑时间按速率补令牌。用同样的请求时间点 `0,100,200,300,600,900,1000,1100,1300` 跑一遍，和滑动窗口的结果对比，写一句话说明两者对突发流量的处理有什么不同。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在学模型网关的路由、Fallback 和熔断，下面是我的实现（粘贴代码）。请你扮演系统设计面试官，给我一个场景："主力模型厂商在晚高峰大面积 503，持续 20 分钟"，让我讲网关会发生什么、用户会看到什么。根据我的回答追问熔断状态多实例共享、备用模型效果差异、切换后的成本变化。一次一个问题，不要直接给答案。
+我今天学了 Sentinel 限流熔断。请你出一道场景题："AI 问答接口依赖外部大模型，平时 P99 是 2 秒，某天大模型变慢到 30 秒"，让我说出限流、超时、熔断、降级分别怎么配，阈值怎么定。我答完后你追问半开状态和规则持久化，不要先给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

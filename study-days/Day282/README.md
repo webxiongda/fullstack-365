@@ -1,21 +1,21 @@
-# Day 282 · Hooks 原理与闭包陷阱
+# Day 282 · 短链系统
 
-> 第 41 周 · 前端深度复盘 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-21（周二） ｜ 类型：课程日
+> 第 41 周 · 系统设计（上） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-09-28（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能讲清 Hooks 在 fiber 上是怎么存的（memoizedState 单向链表、按调用顺序对应），解释"Hook 不能写在条件里"、批处理、函数式更新和闭包陷阱的根因，并给出 4 种修闭包陷阱的办法
+**今天学完你要能做到**：能完整设计一个短链系统，讲清发号器 + Base62、301 和 302 的选择、缓存与布隆过滤器
 
-**为什么值得学**：Hooks 原理和闭包陷阱是 React 面试里追问最深的一块；YokeAgent 控制台订阅 SSE、定时刷新任务状态都写在 useEffect 里，闭包读到旧值是最常见的线上 bug
+**为什么值得学**：短链是系统设计的"入门必考题"，它把 ID 生成、读多写少的缓存设计、分库分表一次全考到
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Hook 为什么不能写在条件里？
-2. 闭包陷阱是什么，怎么修？
-3. setCount(count + 1) 调 3 次和 setCount(c => c + 1) 调 3 次区别？
+1. 短链的 ID 怎么生成？
+2. 301 和 302 怎么选？
+3. 跳转链路怎么扛高读？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,73 +23,54 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| memoizedState | fiber 上的一个字段，函数组件的所有 Hook 节点按调用顺序串成链表挂在这里 |
-| dispatcher | React 内部的一组 Hook 实现，首次渲染用 mount 版本，更新时换成 update 版本，组件外调用时是"报错"版本 |
-| 更新队列 | setState 不会立刻改值，而是往这个 Hook 的队列里放一个 update，下次渲染时按顺序算出新值 |
-| 闭包陷阱 stale closure | 回调函数记住的是它被创建那次渲染的变量，之后渲染了很多次，它读到的还是旧值 |
-| Object.is | 依赖数组和 state 比较用的相等判断，对象和数组只比引用 |
-| useEffectEvent | React 19.2 起稳定的 Hook，包一层后在 effect 里总能读到最新的 props / state，又不用写进依赖 |
+| 布隆过滤器 | 多个哈希把 key 标到位数组；查时有一位是 0 就肯定没存过，全 1 只是可能存在 |
+| 雪花算法 | 64 位 ID = 时间戳 + 机器号 + 序号，各机器本地生成、大致递增 |
+| MD5 | 把任意文本算成 32 位十六进制摘要，同样输入同样输出，可用来查重 |
+| 号段双 buffer | 内存备两段号：当前段快用完就异步领下一段，切换时不卡 |
 
-**结论**：函数组件每次渲染都是重新执行一遍函数，状态不存在函数里，而是存在 fiber 的 `memoizedState` 链表上。React 不知道 Hook 的名字，只认**第几个**，所以调用顺序必须每次一样；每次渲染都有自己的 props 和 state 快照，回调闭包住哪次渲染的快照，就读到哪次的值。这两句话能解释 Hooks 的绝大多数"坑"。
+**结论**：短链 = **发号器生成唯一 ID + Base62 编码**成 7 位短码；跳转是读多写少的典型场景，靠 **Redis 缓存 + 布隆过滤器**扛住；用 **302** 才能统计点击。
 
-#### 链表结构和两个阶段
+**① 需求澄清**：功能：长链转短链、访问短链跳转、可选的自定义短码和过期时间、点击统计。非功能：跳转延迟低（P99 几十毫秒）、高可用、短码不能被轻易遍历。
 
-- **首次渲染（mount）**：每调用一个 Hook 就新建一个节点 `{ memoizedState, queue, next }` 接到链表尾部。今天代码打印出的链表是 `state -> ref -> effect`。
-- **更新渲染（update）**：不新建，按顺序沿 next 往后走，第 N 次调用就拿第 N 个节点。如果某次渲染因为 if 少调了一个，后面的全部错位。今天代码里 Bad 组件第二次渲染读到的是第一个 Hook 的值 'A'；真实 React 会报 "Rendered fewer hooks than expected"。ESLint 的 rules-of-hooks 规则在写代码时就能拦住。
-- **为什么组件外调用 Hook 会报 Invalid hook call**：React 只在渲染组件期间把 dispatcher 设成真实实现，其他时候是一个调用即报错的版本。
+**② 容量估算**（沿用第 281 天的数字）：写 QPS 平均 115、峰值约 345；读 QPS 平均 1.16 万、峰值约 3.5 万；5 年 182.5 亿条、约 8.3 TB。62^6 ≈ 568 亿，6 位够用，留余量选 7 位（62^7 ≈ 3.5 万亿）。
 
-#### useState：批处理与函数式更新
+**③ 核心架构**：生成服务（校验 URL → 去重 → 发号 → 编码 → 落库）；跳转服务（无状态，前面放 Redis）；统计服务（跳转时发 MQ 消息，异步累计，不拖慢跳转）。
 
-- 同一个事件里连续 setState，React 18 只渲染一次，渲染时把队列里的 update 依次算完。
-- `setCount(count + 1)` 调三次，三次读的都是本次渲染的快照 0，结果是 1；`setCount(c => c + 1)` 每次拿队列里上一个结果，结果是 +3。今天代码分别得到 1 和 4。
-- 新值和旧值 `Object.is` 相等时 React 会跳过这次渲染（bailout）。所以直接改对象再 set 同一个引用，界面不会更新。
-
-#### useEffect / useLayoutEffect
-
-- effect 也是链表上的节点，存着上次的依赖。渲染时用 Object.is 逐项比较依赖，有变化才标记"需要执行"，执行时机在 commit 之后。
-- useEffect 在浏览器绘制之后异步执行，不阻塞绘制；useLayoutEffect 在改完 DOM、绘制之前同步执行，适合读布局、同步改样式防止闪烁（比如虚拟列表测量高度后修正滚动位置）。
-- 下一次执行 effect 之前、组件卸载时，先执行上一次返回的清理函数。开发环境 StrictMode 会故意"挂载 → 清理 → 再挂载"一次，用来暴露没写清理的订阅。
-- 依赖里放每次渲染都新建的对象或函数，effect 每次都会执行，再在里面 setState 就是死循环。
-
-#### 闭包陷阱和 4 种修法
+**④ 数据模型**：
 
 ```
-// ❌ 依赖写 []，回调永远记住第一次渲染的 count = 0
-useEffect(() => {
-  const id = setInterval(() => console.log(count), 1000)
-  return () => clearInterval(id)
-}, [])
-
-// ① 只需要基于旧值算新值：函数式更新，根本不读闭包里的 count
-setCount(c => c + 1)
-// ② 依赖写全：count 变了就重新订阅（代价是频繁清理和重建）
-useEffect(() => { /* ... */ }, [count])
-// ③ useRef 存最新值：ref 对象在所有渲染之间是同一个
-const latest = useRef(count)
-latest.current = count            // 严格来说应放进 useLayoutEffect 里赋值
-// ④ React 19.2+：useEffectEvent，读最新值但不触发重新订阅
-const onTick = useEffectEvent(() => console.log(count))
-useEffect(() => {
-  const id = setInterval(() => onTick(), 1000)
-  return () => clearInterval(id)
-}, [])
+short_url(
+  id          BIGINT PRIMARY KEY,      -- 发号器生成
+  code        VARCHAR(8) UNIQUE,       -- Base62 短码，也是分片键
+  long_url    VARCHAR(2048),
+  url_md5     CHAR(32) UNIQUE,         -- 长链去重
+  expire_at   DATETIME, created_at DATETIME)
 ```
 
-今天代码里定时器回调打印 `count=0，ref.current=4`，就是闭包和 ref 的区别。
+**ID 生成方案对比**：
 
-#### useMemo / useCallback 和 React Compiler
+| 方案 | 优点 | 问题 |
+| --- | --- | --- |
+| 长链哈希取前几位 | 无需发号器 | 会冲突，冲突要加盐重试；查重要多查一次库 |
+| 数据库自增 + Base62 | 简单、不冲突 | 单库是瓶颈；短码连续可被遍历 |
+| **号段模式** + Base62 | 每次从库里领 1000 个号，本地发完再领，库压力降 1000 倍 | 服务重启会浪费一段号（可接受） |
+| 雪花算法 | 完全本地生成 | 64 位 ID 编码后 11 位，太长 |
 
-两者都是把值存在 Hook 节点上，依赖没变就返回上次的引用，目的是让 memo 子组件、effect 依赖保持稳定，而不是"让计算更快"。React Compiler（2025 年发布 1.0）在编译期自动插入这类缓存，开了它以后大部分手写 useMemo 可以去掉，但"每次渲染是快照"这个模型不变，闭包陷阱照样存在。
+示例代码用号段模式：发了 2502 个号只访问数据库 3 次。连续短码可被遍历的问题，可以先对 ID 做一次可逆的混淆（比如乘一个大质数再取模，或打乱字母表顺序）再编码。
 
-**YokeAgent 里用在哪**：控制台订阅任务事件流时，effect 里建 EventSource、清理函数里 close；收到事件后按当前筛选条件过滤，筛选条件用 useEffectEvent 读最新值，不然每改一次筛选就断开重连一次 SSE。
+**⑤ 关键流程**：
 
-#### 追问链
+- **生成**：校验 URL 合法、是否在黑名单 → 按 url_md5 查重，已存在直接返回 → 发号 → Base62 → 写库 → 写缓存。
+- **跳转**：查 Redis → 命中直接 302；未命中先查**布隆过滤器**，说"肯定不存在"就直接 404，防止恶意请求随机短码打穿到数据库 → 查库 → 回填缓存 → 302。
+- **301 还是 302**：301 永久重定向，浏览器会缓存，下次不再请求你，省流量但**统计不到点击**；302 临时重定向，每次都经过你的服务，能统计、能随时改目标或下线。要统计就选 302。
 
-- 追问：为什么 React 不用 Hook 名字做 key？→ 设计上保持 API 简单、方便自定义 Hook 任意组合；代价是顺序约束，用 lint 规则兜底。Vue 的 setup 只执行一次，没有这个约束。
-- 追问：自定义 Hook 的状态在组件之间共享吗？→ 不共享，自定义 Hook 只是把 Hook 调用抽成函数，每个组件调用时在自己的 fiber 上建自己的节点。
-- 追问：setState 之后立刻读 state 为什么是旧值？→ 当前渲染的快照不会变，新值要等下次渲染。
+**⑥ 扩展与瓶颈**：热门短链（比如春晚活动链接）用本地缓存再挡一层；数据按 code 哈希分库分表，跳转只靠 code 就能定位分片；生成接口要按用户限流，防止被刷号；跳转接口没有登录态，按 IP 限流，挡住脚本随机扫短码；钓鱼链接要接入安全检测。
 
-**面试这样答：**函数组件的状态存在 fiber 的 memoizedState 上，所有 Hook 按调用顺序串成一个单向链表，首次渲染新建节点，更新时按顺序取，所以 Hook 不能写在条件和循环里，否则会错位。setState 只是往队列里放 update，React 18 会批处理，渲染时依次计算，基于旧值计算要用函数式更新。每次渲染都是一份 props 和 state 的快照，effect 或定时器的回调闭包住哪次渲染就读哪次的值，这就是闭包陷阱，修法有函数式更新、依赖写全、用 ref 存最新值，React 19.2 以后还可以用 useEffectEvent。
+**和前端的对比**：Base62 和 JS 的 `(255).toString(36)` 是同一个原理，只是字母表多了大写字母。
+
+**⑦ 面试追问**：同一个长链多次提交返回同一个短码吗？（看业务，想省号就用 url_md5 唯一索引去重；需要按用户分别统计就每次生成新的。）发号器挂了怎么办？（号段双 buffer：用到 10% 时异步预取下一段，数据库短暂不可用也能撑一会。）
+
+**面试这样答：**"短链核心是把一个唯一 ID 用 Base62 编码成 7 位短码。按日活 1 亿估算，写 QPS 只有几百，读峰值几万，5 年 8 TB。所以 ID 我用号段模式发号，每次从数据库领 1000 个号，库压力很小；跳转走 Redis 缓存，未命中先过布隆过滤器挡住不存在的短码，再查库回填。重定向用 302，这样每次访问都经过服务端，能异步发 MQ 做点击统计。数据按短码哈希分库分表，热门链接再加一层本地缓存。"
 
 ## 代码：一行一行敲
 
@@ -98,8 +79,8 @@ useEffect(() => {
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.mjs` | 完整参考代码，运行输出就是课程真实输出 |
-| `day282_hooks.mjs` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `ShortUrl.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -110,228 +91,208 @@ node study-days/day.js 282 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-node day282_hooks.mjs
+java ShortUrl.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 3 | `const effects` |
-| 5 | `function nextHook` |
-| 14 | `function useState` |
-| 22 | `function useRef` |
-| 27 | `function useEffect` |
-| 34 | `function render` |
-| 40 | `const chain` |
-| 42 | `function Counter` |
-| 52 | `const counter` |
-| 63 | `function Bad` |
-| 68 | `const bad` |
+#### 第 1 段 · 原文件第 1～2 行
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～3 行
-
-```javascript
-// 原理模拟：Hooks 是挂在 fiber.memoizedState 上的单向链表，按调用顺序一一对应
-let fiber = null, cursor = null, isMount = true;
-const effects = [], timers = [];
+```java
+import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 ```
 
-#### 第 2 段 · 原文件第 5～20 行
+#### 第 2 段 · 原文件第 4～6 行
 
-```javascript
-function nextHook(kind) {
-  if (isMount) { // 首次渲染：新建节点，接到链表尾部
-    const hook = { kind, memoizedState: undefined, queue: [], next: null };
-    if (cursor) cursor.next = hook; else fiber.memoizedState = hook;
-    return (cursor = hook);
-  }
-  cursor = cursor ? cursor.next : fiber.memoizedState; // 更新：只按顺序往后走，不看名字
-  return cursor;
-}
-function useState(init) {
-  const hook = nextHook('state');
-  if (isMount) hook.memoizedState = init;
-  for (const action of hook.queue) // 批处理：一次渲染里把排队的更新按顺序算完
-    hook.memoizedState = typeof action === 'function' ? action(hook.memoizedState) : action;
-  hook.queue = [];
-  return [hook.memoizedState, action => hook.queue.push(action)];
+```java
+// 短链核心：号段发号器生成唯一 ID → Base62 编码成短码；同一长链重复提交返回同一短码
+public class ShortUrl {
+    static final String ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 ```
 
-#### 第 3 段 · 原文件第 21～36 行
+#### 第 3 段 · 原文件第 8～12 行
 
-```javascript
-}
-function useRef(init) {
-  const hook = nextHook('ref');
-  if (isMount) hook.memoizedState = { current: init };
-  return hook.memoizedState;
-}
-function useEffect(create, deps) {
-  const hook = nextHook('effect');
-  const prev = hook.memoizedState;
-  const changed = !prev || deps.some((d, i) => !Object.is(d, prev[i])); // 依赖用 Object.is 浅比较
-  if (changed) effects.push(create);
-  hook.memoizedState = deps;
-}
-function render(f, Comp, props) {
-  fiber = f; cursor = null; isMount = !f.memoizedState;
-  const out = Comp(props);
+```java
+    // 模拟数据库里的号段表：UPDATE id_segment SET max_id = max_id + step，每次领一段
+    static final AtomicLong DB_MAX_ID = new AtomicLong(56_800_235_584L); // 从 62^6 起步，保证短码至少 7 位
+    static final int STEP = 1000;
+    static long cur = 0, max = -1;
+    static int dbCalls = 0;
 ```
 
-#### 第 4 段 · 原文件第 37～40 行
+#### 第 4 段 · 原文件第 14～20 行
 
-```javascript
-  effects.splice(0).forEach(fn => fn()); // commit 之后才执行 effect
-  return out;
-}
-const chain = f => { const k = []; for (let h = f.memoizedState; h; h = h.next) k.push(h.kind); return k.join(' -> '); };
+```java
+    static synchronized long nextId() {
+        if (cur > max) {                       // 本地号段用完，才访问一次数据库
+            long end = DB_MAX_ID.addAndGet(STEP);
+            cur = end - STEP; max = end - 1; dbCalls++;
+        }
+        return cur++;
+    }
 ```
 
-#### 第 5 段 · 原文件第 42～50 行
+#### 第 5 段 · 原文件第 22～26 行
 
-```javascript
-function Counter() {
-  const [count, setCount] = useState(0);
-  const latest = useRef(count);
-  latest.current = count;
-  useEffect(() => { // 依赖写成 []：只在挂载时注册一次，闭包永远记住第一次渲染的 count
-    timers.push(() => console.log(`定时器回调：闭包里 count=${count}，ref.current=${latest.current}`));
-  }, []);
-  return { count, setCount };
-}
+```java
+    static String encode(long id) {            // 十进制 → 62 进制，和 Number.toString(36) 同理
+        StringBuilder sb = new StringBuilder();
+        do { sb.append(ALPHABET.charAt((int) (id % 62))); id /= 62; } while (id > 0);
+        return sb.reverse().toString();
+    }
 ```
 
-#### 第 6 段 · 原文件第 52～61 行
+#### 第 6 段 · 原文件第 28～32 行
 
-```javascript
-const counter = { memoizedState: null };
-let ui = render(counter, Counter);
-console.log('挂载后 hook 链表:', chain(counter));
-for (let i = 0; i < 3; i++) ui.setCount(ui.count + 1); // 三次都基于同一个快照 count=0
-ui = render(counter, Counter);
-console.log('setCount(count + 1) 调 3 次 ->', ui.count);
-for (let i = 0; i < 3; i++) ui.setCount(c => c + 1);   // 函数式更新：基于队列里上一次的结果
-ui = render(counter, Counter);
-console.log('setCount(c => c + 1) 调 3 次 ->', ui.count);
-timers.forEach(t => t());
+```java
+    static long decode(String code) {
+        long id = 0;
+        for (char c : code.toCharArray()) id = id * 62 + ALPHABET.indexOf(c);
+        return id;
+    }
 ```
 
-#### 第 7 段 · 原文件第 63～70 行
+#### 第 7 段 · 原文件第 34～35 行
 
-```javascript
-function Bad({ show }) { // 反例：把 Hook 写在 if 里
-  if (show) useState('A');
-  const [b] = useState('B');
-  return b;
+```java
+    static final Map<String, String> codeToUrl = new HashMap<>(); // 生产上是 MySQL 表 + Redis 缓存
+    static final Map<String, String> urlToCode = new HashMap<>(); // 长链去重：对长链 MD5 建唯一索引
+```
+
+#### 第 8 段 · 原文件第 37～43 行
+
+```java
+    static String shorten(String url) {
+        String exist = urlToCode.get(url);
+        if (exist != null) return exist;      // 重复提交返回同一个短码，避免浪费号
+        String code = encode(nextId());
+        codeToUrl.put(code, url); urlToCode.put(url, code);
+        return code;
+    }
+```
+
+#### 第 9 段 · 原文件第 45～58 行
+
+```java
+    public static void main(String[] args) {
+        System.out.println("62^6 = " + (long) Math.pow(62, 6) + "，62^7 = " + (long) Math.pow(62, 7));
+        System.out.println("encode(0)=" + encode(0) + "，encode(61)=" + encode(61) + "，encode(62)=" + encode(62));
+        String a = shorten("https://example.com/article/2026/system-design?from=wechat");
+        String b = shorten("https://example.com/item/9527");
+        String c = shorten("https://example.com/article/2026/system-design?from=wechat");
+        System.out.println("短码 a=" + a + "，b=" + b + "，c=" + c + "，a 和 c 相同：" + a.equals(c));
+        System.out.println("decode(" + b + ") = " + decode(b));
+        System.out.println("访问 /" + b + " → 302 " + codeToUrl.get(b));
+        System.out.println("访问 /zzzzzzz → " + codeToUrl.getOrDefault("zzzzzzz", "404（布隆过滤器先挡掉不存在的码）"));
+        for (int i = 0; i < 2500; i++) nextId();   // 再发 2500 个号
+        System.out.println("共发号 " + (2500 + 2) + " 个，只访问数据库 " + dbCalls + " 次");
+    }
 }
-const bad = { memoizedState: null };
-console.log('Bad 首次渲染 b =', render(bad, Bad, { show: true }));
-console.log('Bad 第二次渲染 b =', render(bad, Bad, { show: false }), '（顺序错位，读到了第 1 个 Hook 的值）');
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-挂载后 hook 链表: state -> ref -> effect
-setCount(count + 1) 调 3 次 -> 1
-setCount(c => c + 1) 调 3 次 -> 4
-定时器回调：闭包里 count=0，ref.current=4
-Bad 首次渲染 b = B
-Bad 第二次渲染 b = A （顺序错位，读到了第 1 个 Hook 的值）
+62^6 = 56800235584，62^7 = 3521614606208
+encode(0)=0，encode(61)=Z，encode(62)=10
+短码 a=1000000，b=1000001，c=1000000，a 和 c 相同：true
+decode(1000001) = 56800235585
+访问 /1000001 → 302 https://example.com/item/9527
+访问 /zzzzzzz → 404（布隆过滤器先挡掉不存在的码）
+共发号 2502 个，只访问数据库 3 次
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-// 运行今天的代码，三次 setCount(ui.count + 1) 之后 count 是？
+运营要求能统计每个短链的点击量，重定向状态码选？
 
-- A. 3
-- B. 1
-- C. 0
+- A. 404
+- B. 301
+- C. 302
+- D. 200 + 前端 location.href
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。三次都读本次渲染的快照 0，队列里是三个"设成 1"的 update，结果是 1。
+**正确答案：C**。301 会被浏览器缓存，后续访问不经过服务端，统计不到。
 
 </details>
 
 ### 2. 先作答
 
-// 今天代码里 Bad 组件第二次渲染（show=false）得到 b = ?
+62^7 大约是多少？
 
-- A. 'B'
-- B. 'A'
-- C. undefined
+- A. 约 3.5 万亿
+- B. 约 62 万亿
+- C. 约 3.5 亿
+- D. 约 568 亿
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第一个 useState 被跳过，useState('B') 拿到的是链表上第 1 个节点，值是 'A'。
+**正确答案：A**。62^6 ≈ 568 亿，62^7 ≈ 3.5 万亿。示例代码第一行打印了精确值。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-useEffect(() => { const id = setInterval(() => setCount(count + 1), 1000); return () => clearInterval(id) }, [])
-// 运行 5 秒后 count 是？
-```
+有人用脚本随机生成短码疯狂访问，大部分都不存在，数据库被打满。最合适的防护？
 
-- A. 5
-- B. 1
-- C. 0
+- A. 布隆过滤器判断"肯定不存在"直接返回 404，并对 IP 限流
+- B. 改用 301
+- C. 把短码改成 12 位
+- D. 把所有短码都放进 Redis
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。回调闭包里的 count 永远是 0，每秒都把它设成 1。改成 setCount(c =&gt; c + 1) 就能每秒加一。
+**正确答案：A**。这是缓存穿透。布隆过滤器说不存在就一定不存在，可以挡掉绝大多数无效请求。
 
 </details>
 
 ### 4. 先作答
 
-要在 DOM 更新后、浏览器绘制前读取元素高度并修正滚动位置，用哪个？
+号段模式下 STEP = 1000，发 2502 个号要访问几次数据库？
 
-- A. useEffect
-- B. useLayoutEffect
-- C. useMemo
+- A. 1 次
+- B. 3 次
+- C. 2502 次
+- D. 25 次
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。useLayoutEffect 在 commit 改完 DOM 后同步执行，绘制前完成修正，避免闪烁。
+**正确答案：B**。每段 1000 个号，2502 个号需要 3 段。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Hook 为什么不能写在条件里？</summary>
+<details><summary>1. 短链的 ID 怎么生成？</summary>
 
-Hook 按调用顺序存在 fiber.memoizedState 的链表上，更新时按顺序取，条件跳过一个就整体错位。
-
-</details>
-
-<details><summary>2. 闭包陷阱是什么，怎么修？</summary>
-
-回调记住的是创建时那次渲染的快照，之后读到旧值。修法：函数式更新、依赖写全、useRef 存最新值、React 19.2 的 useEffectEvent。
+号段模式发号（每次从数据库领一段，本地递增），再 Base62 编码成 7 位；可先做可逆混淆防止被遍历。
 
 </details>
 
-<details><summary>3. setCount(count + 1) 调 3 次和 setCount(c =&gt; c + 1) 调 3 次区别？</summary>
+<details><summary>2. 301 和 302 怎么选？</summary>
 
-前者三次都基于同一个快照，只加 1；后者每次基于队列里上一个结果，加 3。
+301 永久重定向会被浏览器缓存，统计不到；302 每次经过服务端，能统计、能改目标。要统计选 302。
+
+</details>
+
+<details><summary>3. 跳转链路怎么扛高读？</summary>
+
+Redis 缓存热点短码，未命中先查布隆过滤器挡掉不存在的码，再查库回填；热门链接再加本地缓存。
 
 </details>
 
 ## 动手任务
 
-20 分钟：① 在今天的代码里实现 `useMemo(factory, deps)`（存 `[value, deps]`，依赖不变返回旧值），并打印两次渲染返回的是否是同一个引用；② 在 YokeAgent 控制台里找一个用了 setInterval 或 EventSource 的组件，检查有没有闭包陷阱和漏写的清理函数，写下问题和修法。交付：代码和输出、一段 5 行以内的检查结论。
+在 `ShortUrl.java` 基础上加两个功能：① 给 `shorten` 增加过期时间参数，跳转时过期返回 "410 已失效" ② 在 encode 之前加一个可逆混淆（例如 `id * 一个大奇数 % 62^7`，并写出 decode 时的逆运算或改用打乱的字母表），让连续 ID 生成的短码看起来不连续。运行并贴出输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位资深 React 面试官，考我 Hooks 原理。请一次问一个问题：从"useState 的状态存在哪里"开始，依次追问 Hook 链表与调用顺序、dispatcher、批处理与函数式更新、useEffect 依赖比较和清理时机、useLayoutEffect 的场景、闭包陷阱的 4 种修法、React Compiler 会不会消除闭包陷阱。每个问题让我先口述，答错时只说"哪一步不对"并给一个提示，不要直接给标准答案；最后出一道"看代码找 bug"题（定时器 + 依赖数组）考我。
+我刚学完短链系统设计。请你扮演面试官，从"日活 1 亿的短链系统怎么设计"开始，每次只问一个问题，重点追问 ID 生成方案、缓存穿透、301/302 和分库分表的分片键。我答完你先指出漏洞再追问下一层，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

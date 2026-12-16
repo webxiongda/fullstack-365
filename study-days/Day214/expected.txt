@@ -1,11 +1,28 @@
-## prompt-v2（改了措辞）
-| 基线 | 候选 | 变化 |
-| 90.0% | 90.0% | +0.0% |
-新失败: ['t09']  新修复: ['t15']  不稳定: ['t03', 't09', 't15']
-结论: ✅ 通过
-## 换便宜模型
-| 基线 | 候选 | 变化 |
-| 90.0% | 70.0% | -20.0% |
-新失败: ['t02', 't05', 't11', 't18']  新修复: 无  不稳定: ['t05', 't11', 't18']
-结论: ❌ 失败 成功率下降 20.0% > 5%；应拒绝类用例退化 ['t18']
-CI 退出码: [0, 1]
+GET /agents/1
+  → 进入 request_id /agents/1
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 200
+  200 {'id': 1} req-001
+GET /agents/404
+  → 进入 request_id /agents/404
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 404
+  404 {'code': 'AGENT_NOT_FOUND', 'message': 'agent 不存在'} req-001
+GET /agents/abc
+  → 进入 request_id /agents/abc
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 422
+  422 {'code': 'VALIDATION_ERROR', 'message': 'path.agent_id: int_parsing'} req-001
+GET /nope
+  → 进入 request_id /nope
+    → 进入 inner
+    ← 离开 inner
+  ← 离开 request_id 404
+  404 {'code': 'HTTP_404', 'message': 'Not Found'} req-001
+GET /agents/500
+  → 进入 request_id /agents/500
+    → 进入 inner
+  500 {'code': 'INTERNAL_ERROR', 'message': '服务器内部错误'} None

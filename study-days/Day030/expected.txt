@@ -1,7 +1,6 @@
-创建 201 {'id': 3, 'name': 'planner', 'model': 'deepseek-chat', 'max_steps': 10}
-非法请求体 422 [(['body', 'name'], 'string_too_short'), (['body', 'max_steps'], 'less_than_equal'), (['body', 'api_key'], 'missing')]
-查询参数 [{'id': 2, 'name': 'coach', 'model': 'deepseek-chat', 'max_steps': 10}]
-page=0 422 ['query', 'page']
-路径参数 coach
-id=0 422 greater_than_equal
-id=9 404 {'detail': 'agent 不存在'}
+✅ 不满 100 不减
+✅ 满 200 减 10
+❌ 刚好 100 也要减 → expected: <9000> but was: <10000>
+✅ 负数抛异常
+✅ 每个测试都是新实例
+测试 5 个，通过 4，失败 1

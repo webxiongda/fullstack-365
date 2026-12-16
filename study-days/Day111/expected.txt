@@ -1,8 +1,0 @@
-PASS 健康检查 200 且版本正确
-PASS 错误密码被拒绝
-PASS 演示账号能登录
-PASS 流式接口是 text/event-stream
-PASS 事件顺序 meta → delta → citations → done
-PASS 用量统计 +1
-PASS 未登录不能看用量
-7/7 通过

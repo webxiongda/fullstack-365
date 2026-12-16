@@ -1,21 +1,21 @@
-# Day 135 · StateGraph：State、Node 与 Edge
+# Day 135 · pgvector 存储与 HNSW 索引
 
-> 第 20 周 · LangGraph（上） ｜ 阶段 P3 · Agent 核心
-> 日期：2027-04-27（周二） ｜ 类型：课程日
+> 第 20 周 · Embedding 与向量检索 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-05-04（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 StateGraph 定义 State、Node、Edge，理解"节点只返回要改的字段"的更新规则，会用 invoke / stream 运行，知道输入输出 Schema 和 compile 检查
+**今天学完你要能做到**：能讲清 pgvector 怎么存向量，HNSW 和 IVFFlat 两种索引的原理、参数和取舍，会写建表、建索引和检索 SQL
 
-**为什么值得学**：StateGraph 是 LangGraph 一切功能的基础，状态怎么更新答不清，后面的 reducer、checkpoint 都会乱；YokeAgent 的 RunState 就是用它定义的
+**为什么值得学**：向量一多暴力扫描就扛不住，近似索引是向量检索的核心；M20 要在 pgvector 上建 HNSW，面试必问"HNSW 和 IVFFlat 怎么选、参数怎么调"
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. LangGraph 节点怎么更新状态？
-2. stream_mode 的 values 和 updates 有什么区别？
-3. input_schema / output_schema 有什么用？
+1. HNSW 和 IVFFlat 的原理和取舍？
+2. HNSW 的三个参数分别影响什么？
+3. 向量检索加租户过滤有什么坑？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,61 +23,65 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| State Schema | 用 TypedDict（或 dataclass、Pydantic 模型）声明状态有哪些字段 |
-| 部分更新 | 节点返回一个 dict，只包含要改的字段，没返回的字段保持原值 |
-| START / END | 两个特殊节点：图的入口和出口 |
-| compile 编译 | 检查图的结构并生成可运行的对象，有 invoke、stream 等方法 |
-| input_schema / output_schema | 限制调用方能传入哪些字段、能看到哪些字段 |
-| stream_mode | 流式输出的粒度：values 完整状态、updates 增量、messages 模型 token 等 |
+| pgvector | PostgreSQL 的向量扩展，加了 vector 类型、距离运算符和向量索引，向量和业务数据放在一个库里 |
+| ANN 近似最近邻 | 不保证找到最准的前 k 个，但快几十上百倍；用召回率衡量"找对了多少" |
+| recall@k | 近似结果的前 k 个里，有多少个在真实的前 k 个里 |
+| IVFFlat | 先把向量聚类成 lists 个桶，查询时只扫离问题最近的 probes 个桶 |
+| HNSW | 把向量连成多层"近邻图"，查询时从入口沿着边往更近的点走 |
+| ef_search | HNSW 查询时候选队列的大小，越大越准越慢 |
 
-**结论**：写 LangGraph 就三步：定义 State，注册节点函数，用边把节点连起来，然后 `compile()`。关键规则只有一条：**节点读整份状态，返回要改的字段；框架负责把返回值合并回状态**。前端类比：Redux 的 reducer 返回新状态，而不是直接改 store；不同的是 LangGraph 的节点只返回变化的部分。
+**结论**：数据量小（几万条）直接暴力扫描；再大就建索引。**默认选 HNSW**：召回高、查询快、可以边写边建，代价是建索引慢、占内存多。IVFFlat 建得快、省内存，但要先有数据才能建，数据分布变了要重建。
 
-**1. 定义 State**
-
-- 推荐 `TypedDict`：轻量，节点里按 dict 读写。也可以用 `dataclass` 或 Pydantic `BaseModel`，Pydantic 会在**输入时**做运行时校验（传错类型会抛 ValidationError），代价是慢一点。
-- 字段要设计成"整个流程都需要共享的数据"，比如问题、意图、答案、步数。单个节点内部的临时变量不要放进来。
-
-**2. 节点：读状态，返回更新**
+**1. pgvector 基本用法**（以 pgvector 0.8 为准）
 
 ```
-def classify(s: State) -> dict:
-    intent = "refund" if "退款" in s["question"] else "chat"
-    return {"intent": intent, "steps": s.get("steps", 0) + 1}   # 只返回要改的字段
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE chunks (
+  id BIGSERIAL PRIMARY KEY, tenant_id TEXT NOT NULL, doc_id BIGINT, content TEXT,
+  embedding vector(1024), embedding_model TEXT);
+-- HNSW 索引：余弦距离用 vector_cosine_ops（点积 vector_ip_ops，欧氏 vector_l2_ops）
+CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+SET hnsw.ef_search = 100;          -- 默认 40，按会话 / 事务调整
+SELECT id, content, embedding <=> $1 AS distance
+FROM chunks WHERE tenant_id = $2
+ORDER BY embedding <=> $1 LIMIT 5;   -- ORDER BY 距离 + LIMIT 才会走向量索引
+
+-- IVFFlat：要先有数据再建；lists 约为 行数/1000（100 万行以内）
+CREATE INDEX ON chunks USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
+SET ivfflat.probes = 10;           -- 常用 sqrt(lists) 起步
 ```
 
-- 没写 reducer 的字段（明天讲 reducer），返回值**直接覆盖**旧值。
-- **原地修改不生效**：`s["answer"] = "..."` 之后不 return，修改会丢失。今天代码的"原地修改"那一行，answer 仍然是"原值"。
-- 返回 State 里没有的键，以 1.3.2 为准会被直接忽略、不报错，所以拼错字段名很难发现。用类型检查器（第 3 周的 pyright）或单测来防。
-- 节点可以是 `async def`，配合 `ainvoke` / `astream` 使用，里面调用 httpx、MCP Client 都没问题。
+Python 端用 `pgvector` 包注册类型（`from pgvector.psycopg import register_vector`，SQLAlchemy 有 `pgvector.sqlalchemy.Vector` 列类型）。索引的距离类型必须和查询运算符一致，用 `vector_cosine_ops` 建的索引，查询却写 ``，就不会走索引。
 
-**3. 边和编译**
+**2. IVFFlat 原理**（今天代码的前半段）
 
-- `add_edge(START, "classify")` 指定入口，`add_edge("answer", END)` 指定出口。纯线性的流程可以用 `add_sequence` 一次连好。
-- `compile()` 会检查结构：边指向不存在的节点直接抛 `ValueError`（今天代码故意拼错了 clasify）。早报错比运行到一半报错好。
-- 编译结果是一个 Runnable：`invoke` 跑完返回最终状态，`stream` 逐步产出，还有 `ainvoke`、`astream`、`batch`。
+- 建索引：用 k-means 把所有向量分到 lists 个桶里，每个桶有一个中心点。
+- 查询：先算问题和所有中心点的距离，挑最近的 probes 个桶，只在这些桶里暴力比较。
+- 今天的结果：30 个桶、probes=1 只扫了 105 个向量（3.5%），召回 0.84；probes=3 扫 301 个，召回 1.00。答案落在桶的边界附近时，只扫一个桶就会漏，这就是 probes 要大于 1 的原因。
+- 弱点：中心点是建索引时算的，之后插入大量分布不同的数据，桶会越来越不均匀，需要 `REINDEX`。
 
-**4. stream_mode 选哪个**
+**3. HNSW 原理**（今天代码的后半段，简化成了单层图）
 
-| 模式 | 每次产出 | 用在哪 |
-| --- | --- | --- |
-| values | 每一步之后的完整状态 | 调试、看全貌 |
-| updates | {节点名: 该节点返回的更新} | 推给前端显示进度（YokeAgent 的 SSE 事件） |
-| messages | 节点里模型调用产生的 token | 打字机效果 |
-| custom | 节点里自己写出的任意数据 | 自定义进度事件 |
+- 建索引：每插入一个点，就连到已有点里离它最近的 M 个，边是双向的。早插入的点会连到很远的点，自然形成"高速路"。
+- 真实 HNSW 有多层：上层点少、边跨度大，像高速公路；最底层包含所有点，像小区道路。查询从顶层入口开始贪心走到最近点，再下一层继续，最后在底层用大小为 ef_search 的候选队列细搜。
+- 今天的结果：ef_search=10 时平均只算了 173 次距离（全量是 3000 次），召回 0.94；ef_search=100 算 269 次，召回 1.00。**ef_search 是查询时的旋钮**，不用重建索引就能用速度换精度。
+- 参数：`m`（每个点连几条边，默认 16）越大召回越高、越占内存；`ef_construction`（建索引时的候选队列，默认 64）越大图质量越好、建得越慢。
 
-1.3.2 的 StreamMode 还有 checkpoints、tasks、debug、tools，可以传列表同时订阅多种。
+**4. 怎么选**
 
-**5. 输入输出 Schema**
+|  | 暴力扫描 | IVFFlat | HNSW |
+| --- | --- | --- | --- |
+| 召回 | 100% | 看 probes | 通常更高，看 ef_search |
+| 查询速度 | 随数据线性变慢 | 快 | 最快 |
+| 建索引 | 不用建 | 快，但要先有数据 | 慢，内存占用大 |
+| 持续写入 | 没问题 | 分布变了要重建 | 可以边写边建 |
+| 适合 | 几万条以内、按租户过滤后很少 | 数据量大、更新少、内存紧 | 大多数在线检索场景 |
 
-`StateGraph(State, input_schema=Input, output_schema=Output)`：内部状态有 4 个字段，调用方只需要传 question，只能拿到 answer。今天代码的"对外接口"一行只打印了 `{'answer': ...}`。这和后端接口区分请求模型、响应模型是一个道理（第 5 周的 AgentIn / AgentOut），内部字段不暴露给外部。
+**5. 过滤的坑（多租户必遇）**：HNSW 先按向量找 ef_search 个候选，再用 `WHERE tenant_id` 过滤。如果这个租户的数据只占 1%，过滤完可能一条都不剩。解决办法：pgvector 0.8 的迭代扫描 `SET hnsw.iterative_scan = relaxed_order`（不够就继续往下找）；大租户单独建分区或部分索引；小租户数据量少，直接按 tenant_id 走 B-tree 再暴力算。
 
-**6. 常见坑**
+**在 YokeAgent 里**：知识库表 `chunks` 建 HNSW 索引，查询带 `tenant_id` 和 `kb_id` 过滤，打开迭代扫描；M20 里要同时对比暴力扫描和索引的召回率，证明索引参数是调过的。
 
-- 节点里原地改 list 再返回同一个对象，在并行或 checkpoint 场景下可能出现难排查的问题。保持第 1 周说的"不可变数据"习惯：返回新 list。
-- 忘了 `compile()` 就调用 invoke：StateGraph 本身只是"图纸"，没有 invoke 方法。
-- State 里放了不能序列化的对象（数据库连接、客户端实例）：下周加 checkpoint 时会失败。这类依赖放在节点外面，用闭包或 config 传入。
-
-**面试这样答：**StateGraph 由三部分组成：State 用 TypedDict 声明整张图共享的字段；节点是普通函数，读整份状态，只返回要修改的字段；边决定执行顺序，START 和 END 是入口出口。compile 时检查结构，生成可以 invoke 和 stream 的对象。没有 reducer 的字段按覆盖处理，原地修改状态不会生效。对外可以用 input_schema 和 output_schema 隐藏内部字段；给前端推进度我用 stream_mode="updates"，每次拿到某个节点的增量更新。
+**面试这样答：**pgvector 让向量和业务数据放在同一个 PostgreSQL 里，可以和租户、权限条件一起查。近似索引有两种：IVFFlat 用 k-means 分桶，查询只扫最近的 probes 个桶，建得快、省内存，但要先有数据，分布变了要重建；HNSW 是多层近邻图，查询从上层贪心往下走，底层用 ef_search 大小的候选队列细搜，召回和速度都更好，代价是建索引慢、占内存。我默认用 HNSW，m=16、ef_construction=64，按评测把 ef_search 从 40 调到 100 左右。多租户过滤时要注意先找候选再过滤导致结果变少，用 0.8 的迭代扫描或者按租户分区解决。
 
 ## 代码：一行一行敲
 
@@ -87,7 +91,7 @@ def classify(s: State) -> dict:
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day135_stategraph.py` | **你的练习文件**，从空行开始自己敲 |
+| `day79_ann.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,147 +102,132 @@ node study-days/day.js 135 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with langgraph==1.3.2 python day135_stategraph.py
+uv run --no-project --python 3.12 --with numpy==2.5.5 python day79_ann.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 7 | `class State` |
-| 14 | `class Input` |
-| 18 | `class Output` |
-| 22 | `def classify()` |
-| 27 | `def answer()` |
-| 32 | `def build()` |
-| 52 | `def bad_node()` |
+| 14 | `def recall()` |
+| 46 | `def search()` |
 
-### 分段参考（共 13 段，建议每段敲完保存一次）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# StateGraph 三件套：State（共享状态）、Node（函数，返回要改的字段）、Edge（下一步去哪），以 langgraph==1.3.2 为准
-from typing import TypedDict
+# 向量索引原理：暴力扫描 vs IVFFlat（先聚类再只搜几个桶）vs HNSW 简化版（在近邻图上贪心走）
+import numpy as np
 ```
 
-#### 第 2 段 · 原文件第 4 行
+#### 第 2 段 · 原文件第 4～11 行
 
 ```python
-from langgraph.graph import END, START, StateGraph
+rng = np.random.default_rng(0)  # 固定种子，数据可复现
+centers = rng.normal(size=(20, 16))
+X = centers[rng.integers(0, 20, 3000)] + rng.normal(scale=0.6, size=(3000, 16))  # 3000 个 16 维向量，成簇分布
+X /= np.linalg.norm(X, axis=1, keepdims=True)
+Q = X[rng.choice(3000, 50, replace=False)] + rng.normal(scale=0.05, size=(50, 16))
+Q /= np.linalg.norm(Q, axis=1, keepdims=True)
+K = 10
+truth = [set(np.argsort(-(X @ q))[:K]) for q in Q]  # 暴力扫描 = 标准答案（pgvector 不建索引时就是这样）
 ```
 
-#### 第 3 段 · 原文件第 7～11 行
+#### 第 3 段 · 原文件第 14～15 行
 
 ```python
-class State(TypedDict):  # 整张图共享的一份状态，像一个全局 store
-    question: str
-    intent: str
-    answer: str
-    steps: int
+def recall(found: list[set]) -> float:
+    return float(np.mean([len(f & t) / K for f, t in zip(found, truth)]))
 ```
 
-#### 第 4 段 · 原文件第 14～15 行
+#### 第 4 段 · 原文件第 18～33 行
 
 ```python
-class Input(TypedDict):  # 调用方只需要传 question
-    question: str
+# ---- IVFFlat：k-means 分 lists 个桶，查询时只扫最近的 probes 个桶 ----
+lists = 30
+cent = X[rng.choice(3000, lists, replace=False)].copy()
+for _ in range(10):  # 简化版 k-means，跑 10 轮
+    assign = np.argmax(X @ cent.T, axis=1)
+    for c in range(lists):
+        if np.any(assign == c):
+            v = X[assign == c].mean(axis=0)
+            cent[c] = v / np.linalg.norm(v)
+buckets = [np.where(assign == c)[0] for c in range(lists)]
+for probes in [1, 3, 8]:
+    found, scanned = [], 0
+    for q in Q:
+        ids = np.concatenate([buckets[c] for c in np.argsort(-(cent @ q))[:probes]])
+        scanned += len(ids)
+        found.append(set(ids[np.argsort(-(X[ids] @ q))[:K]]))
 ```
 
-#### 第 5 段 · 原文件第 18～19 行
+#### 第 5 段 · 原文件第 34 行
 
 ```python
-class Output(TypedDict):  # 调用方只看到 answer
-    answer: str
+    print(f"IVFFlat probes={probes}: recall@10={recall(found):.2f} 平均扫描 {scanned // len(Q)} / 3000 个向量")
 ```
 
-#### 第 6 段 · 原文件第 22～24 行
+#### 第 6 段 · 原文件第 36～43 行
 
 ```python
-def classify(s: State) -> dict:
-    intent = "refund" if "退款" in s["question"] else "chat"
-    return {"intent": intent, "steps": s.get("steps", 0) + 1}  # 只返回要改的字段，其余保持不变
+# ---- HNSW 简化版（单层 NSW）：按顺序插入，每个新点连向"已插入点"里最近的 M 个（双向边）----
+# 早插入的点会连到很远的点，天然形成"高速路"；真实 HNSW 再加多层 + 启发式选边 + 度数上限
+M = 8
+graph: list[list[int]] = [[] for _ in range(3000)]
+for i in range(1, 3000):
+    for j in np.argsort(-(X[:i] @ X[i]))[:M]:
+        graph[i].append(int(j))
+        graph[int(j)].append(i)
 ```
 
-#### 第 7 段 · 原文件第 27～29 行
+#### 第 7 段 · 原文件第 46～61 行
 
 ```python
-def answer(s: State) -> dict:
-    text = "退款 7 天内原路返回" if s["intent"] == "refund" else "你好，我是 YokeAgent"
-    return {"answer": text, "steps": s["steps"] + 1}
+def search(q: np.ndarray, ef: int, entry: int = 0) -> tuple[set, int]:
+    seen = {entry}
+    cand = {entry: float(X[entry] @ q)}  # 待扩展的点
+    best = dict(cand)                     # 目前最好的 ef 个点
+    while cand:
+        cur = max(cand, key=cand.get)
+        score = cand.pop(cur)
+        if len(best) >= ef and score < min(best.values()):
+            break  # 候选里最好的都不如结果里最差的，停止
+        for nb in graph[cur]:
+            if nb in seen:
+                continue
+            seen.add(nb)
+            s = float(X[nb] @ q)
+            if len(best) < ef or s > min(best.values()):
+                cand[nb] = best[nb] = s
 ```
 
-#### 第 8 段 · 原文件第 32～39 行
+#### 第 8 段 · 原文件第 62～64 行
 
 ```python
-def build(with_schema: bool = False) -> StateGraph:
-    g = StateGraph(State, input_schema=Input, output_schema=Output) if with_schema else StateGraph(State)
-    g.add_node("classify", classify)  # 节点 = 名字 + 普通函数
-    g.add_node("answer", answer)
-    g.add_edge(START, "classify")  # 边 = 固定的下一步
-    g.add_edge("classify", "answer")
-    g.add_edge("answer", END)
-    return g
+                if len(best) > ef:
+                    best.pop(min(best, key=best.get))
+    return set(sorted(best, key=best.get, reverse=True)[:K]), len(seen)
 ```
 
-#### 第 9 段 · 原文件第 42～44 行
+#### 第 9 段 · 原文件第 67～70 行
 
 ```python
-app = build().compile()  # compile 时检查结构：节点是否存在、有没有走不到的点
-print("完整状态:", app.invoke({"question": "我要退款"}))
-print("对外接口:", build(with_schema=True).compile().invoke({"question": "在吗"}))
-```
-
-#### 第 10 段 · 原文件第 46～48 行
-
-```python
-print("逐步更新:")
-for chunk in app.stream({"question": "我要退款"}, stream_mode="updates"):
-    print("  ", chunk)
-```
-
-#### 第 11 段 · 原文件第 51～54 行
-
-```python
-# 坑 1：原地修改 state 不会生效，只有 return 的字段才会写回
-def bad_node(s: State) -> dict:
-    s["answer"] = "我是原地改的"
-    return {"steps": 1}
-```
-
-#### 第 12 段 · 原文件第 57～61 行
-
-```python
-g = StateGraph(State)
-g.add_node("bad", bad_node)
-g.add_edge(START, "bad")
-g.add_edge("bad", END)
-print("原地修改:", g.compile().invoke({"question": "q", "answer": "原值"}))
-```
-
-#### 第 13 段 · 原文件第 63～70 行
-
-```python
-# 坑 2：边指向不存在的节点，compile 时就报错
-g = StateGraph(State)
-g.add_node("classify", classify)
-g.add_edge(START, "clasify")  # 拼错
-try:
-    g.compile()
-except ValueError as e:
-    print("compile 报错:", e)
+for ef in [10, 40, 100]:
+    res = [search(q, ef) for q in Q]
+    print(f"HNSW ef_search={ef}: recall@10={recall([r[0] for r in res]):.2f} "
+          f"平均计算 {sum(r[1] for r in res) // len(Q)} 次距离")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-完整状态: {'question': '我要退款', 'intent': 'refund', 'answer': '退款 7 天内原路返回', 'steps': 2}
-对外接口: {'answer': '你好，我是 YokeAgent'}
-逐步更新:
-   {'classify': {'intent': 'refund', 'steps': 1}}
-   {'answer': {'answer': '退款 7 天内原路返回', 'steps': 2}}
-原地修改: {'question': 'q', 'answer': '原值', 'steps': 1}
-compile 报错: Found edge ending at unknown node `clasify`
+IVFFlat probes=1: recall@10=0.84 平均扫描 105 / 3000 个向量
+IVFFlat probes=3: recall@10=1.00 平均扫描 301 / 3000 个向量
+IVFFlat probes=8: recall@10=1.00 平均扫描 793 / 3000 个向量
+HNSW ef_search=10: recall@10=0.94 平均计算 173 次距离
+HNSW ef_search=40: recall@10=0.96 平均计算 230 次距离
+HNSW ef_search=100: recall@10=1.00 平均计算 269 次距离
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -246,117 +235,94 @@ compile 报错: Found edge ending at unknown node `clasify`
 ### 1. 看代码，猜输出
 
 ```python
-# 今天的代码
-for chunk in app.stream({"question": "我要退款"}, stream_mode="updates"):
-    print(chunk)
-# 第一行输出是？
+# 今天代码：IVFFlat 30 个桶
+# probes=1: recall 0.84，扫描 105 个；probes=3 时？
 ```
 
-- A. {'classify': {'intent': 'refund', 'steps': 1}}
-- B. {'question': '我要退款', 'intent': 'refund', 'steps': 1}
-- C. {'intent': 'refund'}
+- A. recall 0.84，扫描 105 个
+- B. recall 1.00，平均扫描 301 个
+- C. recall 0.50，扫描 3000 个
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。updates 模式按 {节点名: 返回的更新} 产出，只含节点返回的字段。
+**正确答案：B**。多扫两个桶，边界附近的近邻也被找回来了，代价是扫描量变成约 3 倍。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-def bad_node(s):
-    s["answer"] = "我是原地改的"
-    return {"steps": 1}
-# 初始 answer 是 "原值"，结束后 answer 是？
-```
+线上发现 HNSW 召回不够，想在不重建索引的情况下提升，调哪个参数？
 
-- A. 我是原地改的
-- B. 原值
-- C. KeyError
+- A. m
+- B. ef_construction
+- C. hnsw.ef_search
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。只有 return 的字段会写回状态，原地修改被丢弃，输出是 {..., "answer": "原值", "steps": 1}。
+**正确答案：C**。m 和 ef_construction 是建索引时的参数，改了要重建；ef_search 是查询时参数，SET 一下就生效。
 
 </details>
 
 ### 3. 看代码，猜输出
 
 ```python
-# StateGraph(State, input_schema=Input, output_schema=Output)
-# Output 只有 answer 字段，invoke 返回？
+CREATE INDEX ... USING hnsw (embedding vector_cosine_ops);
+SELECT ... ORDER BY embedding <-> $1 LIMIT 5;
+这条查询会走 HNSW 索引吗？
 ```
 
-- A. 完整的 4 个字段
-- B. {'answer': '你好，我是 YokeAgent'}
-- C. None
+- A. 会
+- B. 不会，索引是余弦距离，查询用的是欧氏距离运算符
+- C. 会，但结果是错的
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。output_schema 决定调用方能看到的字段，内部的 intent、steps 被隐藏。
+**正确答案：B**。索引的 ops 要和运算符对应：vector_cosine_ops 对应 &lt;=&gt;，vector_l2_ops 对应 &lt;-&gt;。
 
 </details>
 
-### 4. 看代码，猜输出
+### 4. 先作答
 
-```python
-g.add_edge(START, "clasify")   # 拼错了
-g.compile()
-```
+IVFFlat 和 HNSW 相比，下面哪个说法正确？
 
-- A. 正常编译，运行时才报错
-- B. compile 时抛 ValueError: Found edge ending at unknown node
-- C. 自动纠正成 classify
+- A. IVFFlat 可以在空表上先建好
+- B. IVFFlat 建索引更快、更省内存，但数据分布变化后需要重建
+- C. HNSW 建索引比 IVFFlat 快
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。compile 会检查边两端的节点是否存在，问题在启动时就暴露。
-
-</details>
-
-### 5. 先作答
-
-节点返回了 {"anwser": "..."}（字段名拼错），在 langgraph 1.3.2 里会怎样？
-
-- A. 抛 InvalidUpdateError
-- B. 被忽略，不报错，answer 没有更新
-- C. 自动新增一个 anwser 字段
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。State 里不存在的键会被忽略，所以这类错误要靠类型检查和测试发现。
+**正确答案：B**。IVFFlat 的中心点依赖已有数据；HNSW 建得慢、占内存，但支持持续写入。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. LangGraph 节点怎么更新状态？</summary>
+<details><summary>1. HNSW 和 IVFFlat 的原理和取舍？</summary>
 
-读整份状态，返回只包含要改字段的 dict；没有 reducer 的字段直接覆盖，原地修改不会生效。
-
-</details>
-
-<details><summary>2. stream_mode 的 values 和 updates 有什么区别？</summary>
-
-values 每步给完整状态，适合调试；updates 只给 {节点名: 增量}，适合推给前端显示进度。
+IVFFlat：k-means 分桶，查询只扫最近的 probes 个桶，建得快省内存，但要先有数据、分布变了要重建；HNSW：多层近邻图贪心搜索，召回和速度更好，建得慢占内存，可边写边建。
 
 </details>
 
-<details><summary>3. input_schema / output_schema 有什么用？</summary>
+<details><summary>2. HNSW 的三个参数分别影响什么？</summary>
 
-限制调用方能传入和看到的字段，内部状态不暴露，类似接口的请求模型和响应模型。
+m 每个点的边数，影响召回和内存；ef_construction 建索引时的候选数，影响图质量和建索引时间；ef_search 查询时的候选数，查询时调节速度和召回。
+
+</details>
+
+<details><summary>3. 向量检索加租户过滤有什么坑？</summary>
+
+HNSW 先找 ef_search 个候选再过滤，小租户可能过滤后结果不够；用 pgvector 0.8 的 iterative_scan、按租户分区或部分索引，小租户直接暴力扫描。
 
 </details>
 
 ## 动手任务
 
-用 StateGraph 写一个"问答前置检查"图：State 有 `question`、`lang`、`blocked`、`answer` 四个字段；节点 ① `detect_lang`：含中文就是 zh 否则 en；② `safety`：含"密码"就 blocked=True；③ `reply`：按 lang 和 blocked 生成回答。要求：用 input_schema 只接收 question、output_schema 只返回 answer；用 `stream_mode="updates"` 打印每一步；故意写一个原地修改的节点，验证它不生效。交付：代码 + 输出。
+在今天代码上做两组实验并画成表：① IVFFlat 固定 probes=2，把 lists 改成 10 / 30 / 100，记录召回和平均扫描数；② HNSW 把 M 改成 4 / 8 / 16（ef_search 固定 40），记录召回和平均计算次数。最后写两句话：如果你的知识库有 50 万条、每天新增 1 万条，你选哪种索引、参数从多少开始调。交付：代码 + 两张表 + 结论。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我刚学了 LangGraph 的 StateGraph（State、节点返回部分更新、边、compile、stream_mode、输入输出 Schema）。请你出 5 道"看代码说输出"的题，每题给一小段 StateGraph 代码，重点考：没返回的字段保持原值、原地修改不生效、拼错字段名被忽略、output_schema 过滤字段、updates 和 values 的区别。一次给一道，我答完你再告诉我对错和原因，不要一次给出所有答案。
+我用 numpy 模拟了 IVFFlat 和简化版 HNSW，下面是我的实验表（粘贴）。请你扮演数据库方向的面试官：先让我解释为什么 probes 和 ef_search 能用速度换召回；再给我一个场景"一个 SaaS 有 500 个租户共用一张 chunks 表，某小租户总是搜不到东西"，让我排查原因。一次只问一个问题，等我回答后追问，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

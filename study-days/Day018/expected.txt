@@ -1,10 +1,11 @@
-PASSED test_ask_strips_answer
-PASSED test_llm_error_bubbles
-PASSED test_parse_budget_ok[1.5-1.5]
-PASSED test_parse_budget_ok[$2-2.0]
-PASSED test_parse_budget_ok[10-10.0]
-PASSED test_parse_budget_bad[0]
-PASSED test_parse_budget_bad[-1]
-PASSED test_parse_budget_bad[abc]
-PASSED test_monkeypatch_env
-共 9 个用例，退出码 0
+false true size=4
+[go, java, rust, ts]
+record 去重后 1 个
+300 分 -> 普通
+1000 分 -> 银卡
+8888 分 -> 金卡
+99999 分 -> 钻石
+0 5000 {0=普通, 1000=银卡}
+[go, ts, java, redis, spring] 最短 go 最长 spring
+插入顺序 [z, a, m]，TreeMap 顺序 [a, m, z]
+LRU 剩下 [a, c]

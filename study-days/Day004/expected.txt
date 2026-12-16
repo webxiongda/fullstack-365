@@ -1,9 +1,8 @@
-['plan', 'act'] ['plan', 'act']
-['plan'] ['act']
-add args=(1, 2) kwargs={'mode': 'fast'}
-add args=(3, 4) kwargs={'mode': 'safe'}
-写周报: max_steps=3, dry_run=False
-TypeError: run_agent() takes 1 positional argument but 2 were given
-UnboundLocalError: cannot access local variable 'total' where it is not associated with a value
-1 2 3
-{'double': 10, 'square': 25}
+true
+false
+true
+false
+[10, 30]
+[30]
+NPE: 拆箱 null
+0

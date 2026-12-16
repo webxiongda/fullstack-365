@@ -1,8 +1,6 @@
-旧模型 成功率 75.0%  平均输出 120 token
-新模型 成功率 75.0%  平均输出 165 token
-  json_format  退化（P0 关键用例）
-  multi_step   变好
-✅ 成功率不下降超过 2 个点
-❌ P0 用例零退化
-❌ 输出 token 涨幅不超过 20%
-结论: 阻止上线，P0 退化 ['json_format']，token 涨幅 37.5%
+3 次读取: {'hit': 2, 'miss': 1} TTL: 300
+301 秒后 TTL: -2
+过期后再读: {'hit': 2, 'miss': 2}
+Hash: {'status': 'running', 'step': '3'}
+List 队列先进先出: task1 task2
+ZSet 排行: [('a2', 9), ('a1', 5)]

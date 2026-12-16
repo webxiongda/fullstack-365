@@ -1,84 +1,61 @@
-# Day 066 · 并行工具调用与错误回传
+# Day 066 · ThreadLocal 与内存泄漏
 
-> 第 10 周 · 结构化输出与工具调用 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-02-17（周三） ｜ 类型：课程日
+> 第 10 周 · 并发基础与线程池 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-02-24（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能并发执行模型一次返回的多个工具调用，按调用顺序交回结果，并把超时、异常、参数错误转成结构化错误回传给模型
+**今天学完你要能做到**：能说清 JMM 的三大问题、volatile 能管什么不能管什么，以及双重检查单例为什么必须加 volatile
 
-**为什么值得学**：并行工具调用能把 Agent 的一步耗时从"各工具之和"降到"最慢那个"；工具出错时不崩、让模型自己修正，是 Agent 稳定性的关键，也是 M10 的验收项
+**为什么值得学**："volatile 的作用和原理"、"DCL 为什么要 volatile"是并发八股必考；状态标志没加 volatile 会导致线程永远停不下来
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 并行工具调用怎么执行？
-2. 工具出错了怎么处理？
-3. 什么时候不该并行？
+1. volatile 能保证什么、不能保证什么？
+2. DCL 单例为什么要加 volatile？
+3. 说几条 happens-before 规则
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
 ## 核心讲解
 
-| 名词 | 一句话人话解释 |
-| --- | --- |
-| 并行工具调用 | 模型一次返回多个 tool_calls，比如同时查 3 个运行的状态 |
-| parallel_tool_calls | OpenAI 接口参数，设为 false 时模型一次最多只调一个工具 |
-| 错误回传 | 工具失败时不抛给用户，而是把错误作为 tool 消息内容交给模型 |
-| 可重试 retryable | 标明这个错误再试一次可能成功（超时）还是改参数才行（找不到） |
-| 结果顺序 | asyncio.gather 的返回顺序 = 传参顺序，和谁先完成无关 |
+**结论**：volatile 只管两件事：**可见性**（一个线程改了，别的线程马上能看到）和**有序性**（禁止它前后的指令被重排）。它**不保证原子性**，count++ 照样会丢。
 
-**结论**：模型一次返回多个 tool_calls 时，它们之间**默认互不依赖**，用 `asyncio.gather` 并发执行，每个工具单独加超时；任何一个失败都**转成结构化错误**放进对应的 tool 消息，**每个 tool_call_id 都必须有回应**。模型看到错误后自己决定：换参数重试、换工具、还是告诉用户做不了。
+**JMM（Java 内存模型）是什么**：它是一套规则，规定一个线程的写什么时候对另一个线程可见。可以把它理解成：每个线程有自己的**工作内存**（对应 CPU 缓存、寄存器），共享变量在**主内存**。线程先在自己的工作内存里改，什么时候写回、别人什么时候重新读，不加约束就不确定。
 
-**1. 今天代码的执行过程**
-
-| 调用 | 结果 | 回传内容 |
+| 问题 | 原因 | 谁能解决 |
 | --- | --- | --- |
-| c1 get_run(run_1) | 0.15 秒后成功 | `{"ok": true, "status": "succeeded"}` |
-| c2 get_run(run_9) | 找不到 | `ValueError: 找不到 run_9，可用的有 run_1、run_2`，不可重试 |
-| c3 divide(1, 0) | 除零 | `ZeroDivisionError`，不可重试 |
-| c4 search_docs | 要 2 秒，超过 0.8 秒的超时 | `超过 0.8s 未返回`，可重试 |
+| 原子性 | count++ 分三步，中间可能被打断 | synchronized、Lock、原子类 |
+| 可见性 | 改动停在 CPU 缓存里，别的线程读旧值 | volatile、synchronized、final |
+| 有序性 | 编译器和 CPU 为了性能重排指令 | volatile、synchronized |
 
-完成顺序是 c3 → c2 → c1 → c4，但 `gather` 返回的结果仍是 c1、c2、c3、c4 的顺序。第 2 轮假模型读到"找不到 run_9，可用的有 run_1、run_2"，自己改成查 run_2，成功了。这就是错误信息要**写给模型看**的原因：说清哪里错、怎么改。
+**volatile 怎么实现**：JVM 在 volatile 读写前后插入**内存屏障**。写 volatile 时，前面所有的写都会先刷出去；读 volatile 时，后面的读都要重新从内存拿。在 x86 上，volatile 写会带一条 `lock` 前缀指令，它会让其他 CPU 缓存里的这行数据失效。
 
-**2. 并发执行的写法**
+**happens-before 规则**（面试说出 4 条就够）：
+
+- 程序顺序：同一线程里，前面的操作对后面可见。
+- 锁：解锁 happens-before 之后对同一把锁的加锁。
+- **volatile**：对 volatile 变量的写 happens-before 之后对它的读。代码里写 `data = 42` 再写 `ready = true`，读到 ready 为 true 的线程一定能看到 data 是 42。
+- 线程：`start()` 之前的操作对新线程可见；线程里的操作对 `join()` 返回后的线程可见。
+- 传递性：A 先于 B，B 先于 C，则 A 先于 C。
+
+**双重检查单例为什么要 volatile**：`instance = new Config()` 实际分三步：① 分配内存 ② 执行构造器初始化 ③ 把引用赋给 instance。② 和 ③ 可能被重排成 ①③②。线程 A 执行完 ③ 还没执行 ②，线程 B 在外层检查看到 instance 不为 null，直接拿去用，用到的是**还没初始化完的对象**。加 volatile 禁止这种重排。
 
 ```
-async def run_one(call, timeout=0.8):
-    try:
-        result = await asyncio.wait_for(TOOLS[name](**args), timeout)
-        content = {"ok": True, **result}
-    except TimeoutError:                 # 3.11 起 asyncio.TimeoutError 就是内置 TimeoutError
-        content = {"ok": False, "error": "...超时", "retryable": True}
-    except Exception as e:               # 只接 Exception，不吞 CancelledError
-        content = {"ok": False, "error": f"{type(e).__name__}: {e}", "retryable": False}
-    return {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(content)}
-
-results = await asyncio.gather(*(run_one(c) for c in calls))
+// 状态标志：最典型的 volatile 用法
+private volatile boolean running = true;
+public void stop() { running = false; }        // 一个线程写
+public void loop() { while (running) { ... } } // 另一个线程读
+// 不加 volatile，JIT 可能把 running 提到循环外只读一次，变成死循环
 ```
 
-- 这里用 `gather` 而不是 `TaskGroup`：一个工具失败不应该取消其他工具（和第 27 天 M4 执行器的理由一样）。异常已经在 `run_one` 里转成结果，gather 不会收到异常。
-- 工具很多时加 `Semaphore` 限制同时执行的个数，防止把下游数据库打爆（第 26 天）。
-- 同步的工具函数（比如用了同步数据库驱动）用 `asyncio.to_thread` 包一下，别阻塞事件循环。
-- 前端类比：就是 `Promise.allSettled`，每个结果都要处理，失败的也要渲染出来。
+- **适合 volatile**：一写多读的状态标志、DCL 单例、发布一个不可变的配置对象。
+- **不适合**：计数器、"先检查再修改"这类复合操作，要用原子类或锁。
+- **前端类比**：JS 单线程，基本遇不到这个问题；只有 `SharedArrayBuffer` 多个 Worker 共享内存时，才需要用 `Atomics` 保证可见性和顺序。
 
-**3. 什么时候不能并行**
-
-- **有依赖**：第二个调用要用第一个的结果（先查用户 id，再查订单），模型一般会分两轮调；如果它在同一轮给了，说明工具设计有问题。
-- **有副作用**：两个调用都写同一条数据、或者"扣款 + 发货"这种要按顺序的操作，可以设 `parallel_tool_calls=False`，或在工具层面标记"写工具串行执行"。
-- 重试有副作用的工具前要考虑幂等（第 51 天的幂等键）。
-
-**4. 错误回传的设计原则**
-
-1. **永远回传，不要抛**：工具异常抛出去，整个对话就挂了；回传给模型，它往往能自己恢复。
-2. **写给模型看**：说清哪个参数错、合法值是什么，比只给一个错误码有用得多。
-3. **不要泄露内部信息**：堆栈、SQL、内部地址不要原样交给模型，它可能直接复述给用户。
-4. **标明能否重试**，并在循环里限制总重试次数，防止模型反复调用同一个失败工具。
-
-**在 YokeAgent 里**：每个工具调用是一个子 Step，状态有 succeeded / failed / timeout；Trace 里能看到同一轮的多个工具是并行的（第 30 周可观测性）。
-
-**面试这样答：**模型一次返回多个 tool_calls 时我默认它们互不依赖，用 asyncio.gather 并发执行，每个工具单独 wait_for 超时，必要时用 Semaphore 限流，这样一步的耗时取决于最慢的工具。异常在每个任务内部捕获，转成带 ok、error、retryable 的结构化结果，作为对应 tool_call_id 的 tool 消息交回，每个调用都必须有回应，gather 保证结果顺序和调用顺序一致。错误信息写给模型看，说明哪里错、合法值是什么，但不泄露堆栈和 SQL；有副作用或有依赖的工具关掉并行或串行执行，循环里限制总重试次数。
+**面试这样答：**JMM 定义了线程之间共享变量的可见性规则，要解决原子性、可见性、有序性三个问题。volatile 通过内存屏障保证可见性和禁止重排，但不保证原子性，所以 count++ 用 volatile 还是会丢。它的核心规则是对 volatile 的写 happens-before 之后对它的读。典型用法是状态标志和双重检查单例：new 对象可能被重排成先赋引用再初始化，别的线程会拿到半初始化的对象，加 volatile 能禁止这种重排。
 
 ## 代码：一行一行敲
 
@@ -87,8 +64,8 @@ results = await asyncio.gather(*(run_one(c) for c in calls))
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day66_parallel_tools.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `VolatileDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -99,139 +76,120 @@ node study-days/day.js 66 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day66_parallel_tools.py
+java VolatileDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 8 | `def get_run()` |
-| 16 | `def divide()` |
-| 21 | `def search_docs()` |
-| 29 | `def run_one()` |
-| 42 | `def fake_llm()` |
-| 55 | `def main()` |
+#### 第 1 段 · 原文件第 1～2 行
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～3 行
-
-```python
-# 并行工具调用 + 错误回传：一次返回多个 tool_calls，并发执行；失败不抛给用户，而是作为结果交回模型
-import asyncio
-import json
+```java
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 ```
 
-#### 第 2 段 · 原文件第 5 行
+#### 第 2 段 · 原文件第 4～6 行
 
-```python
-done_order: list[str] = []
+```java
+public class VolatileDemo {
+    // 1. 可见性：volatile 保证 main 改了 stop，worker 一定能看到
+    static volatile boolean stop = false;
 ```
 
-#### 第 3 段 · 原文件第 8～13 行
+#### 第 3 段 · 原文件第 8～10 行
 
-```python
-async def get_run(run_id: str) -> dict:
-    if run_id not in {"run_1", "run_2"}:
-        await asyncio.sleep(0.1)
-        raise ValueError(f"找不到 {run_id}，可用的有 run_1、run_2")
-    await asyncio.sleep(0.15)
-    return {"run_id": run_id, "status": "succeeded"}
+```java
+    // 2. 有序性：写 ready（volatile）之前的普通写，对读到 ready=true 的线程都可见
+    static int data = 0;
+    static volatile boolean ready = false;
 ```
 
-#### 第 4 段 · 原文件第 16～18 行
+#### 第 4 段 · 原文件第 12～13 行
 
-```python
-async def divide(a: float, b: float) -> dict:
-    await asyncio.sleep(0.05)
-    return {"value": a / b}
+```java
+    // 3. 不保证原子性
+    static volatile int volatileCount = 0;
 ```
 
-#### 第 5 段 · 原文件第 21～23 行
+#### 第 5 段 · 原文件第 15～28 行
 
-```python
-async def search_docs(q: str) -> dict:
-    await asyncio.sleep(2)  # 模拟一个卡住的工具
-    return {"hits": []}
+```java
+    // 4. 双重检查单例：instance 必须是 volatile，防止拿到"半初始化"的对象
+    static class Config {
+        private static volatile Config instance;
+        final String url;
+        private Config() { url = "jdbc:mysql://localhost/demo"; }
+        static Config get() {
+            if (instance == null) {
+                synchronized (Config.class) {
+                    if (instance == null) instance = new Config();
+                }
+            }
+            return instance;
+        }
+    }
 ```
 
-#### 第 6 段 · 原文件第 26 行
+#### 第 6 段 · 原文件第 30～41 行
 
-```python
-TOOLS = {"get_run": get_run, "divide": divide, "search_docs": search_docs}
+```java
+    public static void main(String[] args) throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        Thread worker = new Thread(() -> {
+            started.countDown();
+            long loops = 0;
+            while (!stop) loops++;              // 如果 stop 不是 volatile，这里可能永远读缓存里的 false
+        });
+        worker.start();
+        started.await();
+        stop = true;
+        worker.join(3000);
+        System.out.println("worker 已退出：" + !worker.isAlive());
 ```
 
-#### 第 7 段 · 原文件第 29～39 行
+#### 第 7 段 · 原文件第 43～50 行
 
-```python
-async def run_one(call: dict, timeout: float = 0.8) -> dict:
-    name, args = call["name"], json.loads(call["arguments"])
-    try:
-        result = await asyncio.wait_for(TOOLS[name](**args), timeout)
-        content = {"ok": True, **result}
-    except TimeoutError:
-        content = {"ok": False, "error": f"{name} 超过 {timeout}s 未返回", "retryable": True}
-    except Exception as e:  # 工具异常转成结构化错误，让模型自己决定怎么办
-        content = {"ok": False, "error": f"{type(e).__name__}: {e}", "retryable": False}
-    done_order.append(call["id"])
-    return {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(content, ensure_ascii=False)}
+```java
+        Thread reader = new Thread(() -> {
+            while (!ready) Thread.onSpinWait();
+            System.out.println("读到 ready=true 后，data = " + data);
+        });
+        reader.start();
+        data = 42;                              // 普通写
+        ready = true;                           // volatile 写：把前面的写一起"发布"出去
+        reader.join();
 ```
 
-#### 第 8 段 · 原文件第 42～52 行
+#### 第 8 段 · 原文件第 52～57 行
 
-```python
-def fake_llm(messages: list[dict]) -> list[dict]:
-    # 假模型：第一轮并行要 4 个工具；看到"找不到 run_9"后改参数重试；最后不再调工具
-    tool_msgs = [m for m in messages if m["role"] == "tool"]
-    if not tool_msgs:
-        return [{"id": "c1", "name": "get_run", "arguments": '{"run_id": "run_1"}'},
-                {"id": "c2", "name": "get_run", "arguments": '{"run_id": "run_9"}'},
-                {"id": "c3", "name": "divide", "arguments": '{"a": 1, "b": 0}'},
-                {"id": "c4", "name": "search_docs", "arguments": '{"q": "重试策略"}'}]
-    if any("找不到 run_9" in m["content"] for m in tool_msgs) and len(tool_msgs) == 4:
-        return [{"id": "c5", "name": "get_run", "arguments": '{"run_id": "run_2"}'}]
-    return []
+```java
+        AtomicInteger atomicCount = new AtomicInteger();
+        Runnable add = () -> { for (int i = 0; i < 10_000; i++) { volatileCount++; atomicCount.incrementAndGet(); } };
+        Thread a = new Thread(add), b = new Thread(add);
+        a.start(); b.start(); a.join(); b.join();
+        System.out.println("volatile 计数 ≤ 20000：" + (volatileCount <= 20_000) + "（++ 不是原子操作，可能丢失更新）");
+        System.out.println("AtomicInteger 计数 = " + atomicCount.get());
 ```
 
-#### 第 9 段 · 原文件第 55～69 行
+#### 第 9 段 · 原文件第 59～64 行
 
-```python
-async def main() -> None:
-    messages: list[dict] = [{"role": "user", "content": "看看我的运行情况"}]
-    for round_no in range(1, 4):
-        calls = fake_llm(messages)
-        if not calls:
-            print(f"第 {round_no} 轮：模型不再调用工具，给出最终回答")
-            break
-        messages.append({"role": "assistant", "tool_calls": calls})
-        done_order.clear()
-        results = await asyncio.gather(*(run_one(c) for c in calls))  # 结果顺序 = 调用顺序
-        print(f"第 {round_no} 轮：{len(calls)} 个工具并发执行，完成顺序 {done_order}")
-        for r in results:
-            print(f"  {r['tool_call_id']} -> {r['content']}")
-        messages.extend(results)  # 每个 tool_call_id 都必须有对应的 tool 消息，失败的也要
-    print("消息角色:", [m["role"] for m in messages])
-```
-
-#### 第 10 段 · 原文件第 72 行
-
-```python
-asyncio.run(main())
+```java
+        Config[] got = new Config[2];
+        Thread c1 = new Thread(() -> got[0] = Config.get()), c2 = new Thread(() -> got[1] = Config.get());
+        c1.start(); c2.start(); c1.join(); c2.join();
+        System.out.println("两个线程拿到同一个单例：" + (got[0] == got[1]) + "，url 已初始化：" + (got[0].url != null));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-第 1 轮：4 个工具并发执行，完成顺序 ['c3', 'c2', 'c1', 'c4']
-  c1 -> {"ok": true, "run_id": "run_1", "status": "succeeded"}
-  c2 -> {"ok": false, "error": "ValueError: 找不到 run_9，可用的有 run_1、run_2", "retryable": false}
-  c3 -> {"ok": false, "error": "ZeroDivisionError: division by zero", "retryable": false}
-  c4 -> {"ok": false, "error": "search_docs 超过 0.8s 未返回", "retryable": true}
-第 2 轮：1 个工具并发执行，完成顺序 ['c5']
-  c5 -> {"ok": true, "run_id": "run_2", "status": "succeeded"}
-第 3 轮：模型不再调用工具，给出最终回答
-消息角色: ['user', 'assistant', 'tool', 'tool', 'tool', 'tool', 'assistant', 'tool']
+worker 已退出：true
+读到 ready=true 后，data = 42
+volatile 计数 ≤ 20000：true（++ 不是原子操作，可能丢失更新）
+AtomicInteger 计数 = 20000
+两个线程拿到同一个单例：true，url 已初始化：true
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -239,91 +197,94 @@ asyncio.run(main())
 ### 1. 看代码，猜输出
 
 ```python
-# 今天代码第 1 轮：完成顺序是 ['c3', 'c2', 'c1', 'c4']
-results = await asyncio.gather(*(run_one(c) for c in calls))
-print([r["tool_call_id"] for r in results])
+static volatile int count = 0;
+// 两个线程各执行 10000 次 count++
+最终 count 一定是 20000 吗？
 ```
 
-- A. ['c3', 'c2', 'c1', 'c4']
-- B. ['c1', 'c2', 'c3', 'c4']
-- C. ['c1', 'c3', 'c2']
+- A. 一定是
+- B. 不一定，volatile 不保证原子性
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。gather 的结果顺序等于传参顺序，与完成先后无关。
+**正确答案：B**。count++ 是读-改-写三步，volatile 只保证每次读到最新值，挡不住两个线程同时读到同一个值。
 
 </details>
 
 ### 2. 先作答
 
-search_docs 超时了，回传的内容里 retryable 是？
+双重检查单例里 instance 不加 volatile，最可能出现的问题是？
 
-- A. True
-- B. False
-- C. 没有这个字段
+- A. 创建出两个实例
+- B. 别的线程拿到还没初始化完的对象
+- C. 死锁
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。超时是临时错误，再试可能成功；找不到、除零这类要改参数才行，标 False。
+**正确答案：B**。synchronized 保证只创建一次；问题出在赋值和初始化被重排，外层检查不在锁里。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-模型一次返回 4 个 tool_calls，其中 1 个失败，下一轮 messages 里应该有几条 tool 消息？
+```python
+int data = 0; volatile boolean ready = false;
+线程 A：data = 42; ready = true;
+线程 B：if (ready) print(data);
+如果 B 打印了，打印出的值可能是？
+```
 
-- A. 3 条（只放成功的）
-- B. 4 条（失败的也要有）
-- C. 1 条（只放失败的）
+- A. 只可能是 42
+- B. 可能是 0 或 42
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。每个 tool_call_id 都必须有对应的 tool 消息，否则接口报错或模型对不上。
+**正确答案：A**。volatile 写之前的普通写，对读到这个 volatile 值的线程都可见（happens-before）。B 读到 ready 为 true 时才会打印，打印的一定是 42。
 
 </details>
 
 ### 4. 先作答
 
-为什么这里用 gather 而不是 TaskGroup？
+下面哪个不能保证可见性？
 
-- A. TaskGroup 更慢
-- B. TaskGroup 中一个任务失败会取消其他任务，而工具之间应该互不影响
-- C. TaskGroup 不支持超时
+- A. volatile
+- B. synchronized
+- C. 普通 static 变量
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。并且异常已经在 run_one 内部转成了结果，gather 只负责并发和保持顺序。
+**正确答案：C**。普通变量的修改什么时候对其他线程可见是不确定的。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 并行工具调用怎么执行？</summary>
+<details><summary>1. volatile 能保证什么、不能保证什么？</summary>
 
-asyncio.gather 并发，每个工具 wait_for 单独超时、必要时 Semaphore 限流；结果按调用顺序回传，每个 tool_call_id 都要有 tool 消息。
-
-</details>
-
-<details><summary>2. 工具出错了怎么处理？</summary>
-
-在任务内捕获，转成 {ok, error, retryable} 作为 tool 消息交回模型；错误写清怎么改，不泄露堆栈；限制总重试次数。
+保证可见性和有序性（禁止重排），不保证原子性。
 
 </details>
 
-<details><summary>3. 什么时候不该并行？</summary>
+<details><summary>2. DCL 单例为什么要加 volatile？</summary>
 
-调用之间有依赖，或有副作用需要顺序执行时；可设 parallel_tool_calls=False 或写工具串行。
+new 对象分为分配内存、初始化、赋引用三步，后两步可能重排，别的线程会拿到半初始化的对象；volatile 禁止这种重排。
+
+</details>
+
+<details><summary>3. 说几条 happens-before 规则</summary>
+
+程序顺序规则、锁规则（解锁先于后续加锁）、volatile 规则（写先于后续读）、线程 start / join 规则、传递性。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 给 `run_one` 外面加一个 `Semaphore(2)`，用固定的 sleep 间隔设计一个能看出"同时最多 2 个"的输出（不要打印真实耗时）；② 统计每个工具名的失败次数，同一个工具失败 3 次后，回传 `"hint": "不要再调用此工具"`；③ 把超时错误改成自动重试 1 次再回传。交付：代码 + 运行输出。
+写 `Config.java`：一个线程每隔一会儿"重新加载配置"（创建一个新的不可变 record 对象并赋给 `volatile` 字段），另外 3 个线程循环读取配置，读够 5 次后退出。要求：① 只打印确定的结论，比如"3 个读线程全部退出：true""读到的配置都不是 null：true"；② 在注释里说明为什么这里用 volatile 就够了，不需要 synchronized。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我实现了并行工具调用和错误回传（粘贴代码）。请你扮演 Agent 方向面试官，追问我：gather 和 TaskGroup 的取舍、错误信息该给模型多少细节、有副作用的工具能不能并行、怎么防止模型反复重试同一个失败工具。一次一个问题，我答完你只指出不足，不给标准答案。
+我在学 JMM 和 volatile。请用苏格拉底式提问帮我理解"为什么 DCL 单例要加 volatile"：不要直接讲答案，从"new 一个对象分几步"开始一步步引导，让我自己推出重排会导致什么问题。
 ```
 
 ## 完成标准（今天算学会的证据）

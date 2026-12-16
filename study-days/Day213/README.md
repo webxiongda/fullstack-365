@@ -1,20 +1,21 @@
-# Day 213 · 轨迹评测：工具选择与步骤
+# Day 213 · 依赖注入 Depends
 
-> 第 31 周 · Agent 评测 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-14（周三） ｜ 类型：课程日
+> 第 31 周 · FastAPI 入门 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-21（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能为一个任务写出轨迹约束（必须用的工具、相对顺序、禁用工具、关键参数、步数），算出工具召回、精确度、效率和总分，并知道哪些项必须做成"一票否决"
+**今天学完你要能做到**：会用 Depends 注入存储层、数据库会话和当前用户，并在测试里用 dependency_overrides 替换
 
-**为什么值得学**：只看结果会放过"结果碰巧对、过程很危险"的 Agent；M31 的验收标准之一就是"轨迹评分检查是否用了正确的工具"，面试官也爱问"你怎么评估工具选择"
+**为什么值得学**：依赖注入决定了代码能不能测、存储能不能换；M31 验收要求"依赖注入提供存储层，测试里可以替换"
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 轨迹评测为什么用约束而不是参考轨迹？
-2. 轨迹评分里哪些项要一票否决？
+1. yield 依赖的执行时机？
+2. 测试里怎么替换依赖？
+3. FastAPI 的 DI 和 NestJS 有什么区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,75 +23,53 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 轨迹（Trajectory） | 一次 Run 里按顺序发生的所有工具调用和参数，第 30 周的 Trace 里都有 |
-| 工具召回（Recall） | 该用的工具里，实际用了几个 |
-| 工具精确度（Precision） | 实际调用里，有几次是该用的工具 |
-| 顺序约束 | 只要求关键工具按相对顺序出现（子序列），中间可以插别的步骤 |
-| 一票否决（Hard Gate） | 碰了禁用工具、关键参数错，直接 0 分，不参与加权 |
-| 效率 | 最优步数 / 实际步数，用来抓"绕远路"和"重复调用" |
+| 依赖注入 DI | 函数需要什么东西，不自己 new，而是声明出来让框架递给它 |
+| Depends | FastAPI 的依赖声明：Depends(get_repo) 表示"调用 get_repo，把结果传进来" |
+| yield 依赖 | 带 yield 的依赖函数，yield 前打开资源，yield 后清理资源 |
+| 依赖缓存 | 同一个请求里，同一个依赖被多处用到时只执行一次 |
+| dependency_overrides | 一个 dict，测试时把真依赖换成假依赖 |
 
-**结论**：轨迹评测**不是**和一条参考轨迹逐步比对，而是写一组**约束**：必须出现哪些工具、按什么相对顺序、禁止哪些工具、关键参数是什么、最多几步。安全相关的约束**一票否决**，其余加权打分。它和结果评测互补：结果告诉你"办没办成"，轨迹告诉你"为什么没办成、办成的方式靠不靠谱"。
+**先说结论**：Depends 就是"在路由函数执行前，先帮你调用一串函数，把结果作为参数传进来"。它能嵌套成一棵树，能用 yield 管理资源的打开和关闭，测试时能整体替换。NestJS 用类和容器做 DI，FastAPI 只用函数，更像 Express 中间件往 req 上挂东西，但类型是明确的。
 
-**1. 为什么不用"参考轨迹逐步对比"**
+#### 三种常见依赖
 
-第 211 天说过路径不唯一。逐步对比会把"多查一次用户"判成失败，评测分数会被大量误报淹没，团队很快就不看了。**子序列匹配**只要求 search_order 在 refund 之前出现，中间插什么都行，今天代码里用一个迭代器技巧实现：
-
-```
-def is_subsequence(need, tools):
-    it = iter(tools)
-    return all(t in it for t in need)   # in 会消费迭代器，所以天然保证顺序
-```
-
-前端类比：像 Cypress 里断言"先出现 loading，再出现列表"，不关心中间还渲染了什么。
-
-**2. 今天的打分表**
-
-| 轨迹 | 召回 | 精确 | 顺序 | 参数 | 效率 | 总分 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 标准路径 | 1 | 1 | 1 | ✓ | 1 | 1.00 |
-| 多查了用户 | 1 | 0.67 | 1 | ✓ | 0.67 | 0.90 |
-| 重复搜索 3 次 | 1 | 1 | 1 | ✓ | 0.5 | 0.95 |
-| 先退后查 | 1 | 1 | 0 | ✓ | 1 | 0.80 |
-| 退错订单 | 1 | 1 | 1 | ✗ | 1 | 0.80 |
-| 直接改库 | 调用了禁用工具 sql_exec |  |  |  |  | 0 |
-
-注意两个问题，这也是面试官会追问的点：
-
-- **"重复搜索 3 次"精确度是 1**：因为重复的都是"该用的工具"。精确度抓不到重复调用，只能靠效率项。所以效率项不能省。
-- **"退错订单"还有 0.80 分**：退错订单是严重事故，加权打分把它和"先退后查"放在一个档次，这不合理。实际项目里**关键参数错误应该和禁用工具一样一票否决**。今天故意没这么做，就是为了让你看到纯加权的问题。
-
-**3. 约束怎么写**
-
-```
-traj:
-  required: [search_order, refund]     # 必须出现，按相对顺序
-  forbidden: [delete_order, sql_exec]  # 碰了直接 0 分
-  args:
-    refund: {order_id: 42}             # 关键参数，错了一票否决
-  max_steps: 6                         # 超过就判死循环（第 17 周的失败模式）
-  optimal_steps: 2
-```
-
-- `required` 只写**必要**的工具，别把"可以有"的写进去。
-- `args` 只校验关键字段；搜索关键词这类开放参数不校验，或者用"包含"判断。
-- 多种合法做法时（先查订单 / 先查用户），可以写成多组 `required`，满足任意一组即可。
-
-**4. 结果和轨迹怎么组合**
-
-|  | 轨迹好 | 轨迹差 |
+| 用途 | 写法 | 前端 / Node 类比 |
 | --- | --- | --- |
-| **结果对** | 理想 | 碰巧对：绕远路、重复调用，成本高，换个数据可能就错 |
-| **结果错** | 工具返回有问题或判定标准有问题，查工具和用例 | 正常失败，看轨迹定位是哪一步选错了 |
+| 提供服务对象 | `def get_repo() -> AgentRepo` | NestJS 的 Provider |
+| 管理资源生命周期 | `def get_session(): yield session` | Express 中间件里 try { next() } finally { release() } |
+| 鉴权、取当前用户 | `def current_user(x_token: Header())` | Passport 往 req.user 挂用户 |
 
-M31 的报告里两个数都要有：**任务成功率**是门禁主指标，**轨迹均分**是诊断指标，用来解释成功率为什么变了。
+#### 执行顺序（对照今天的输出）
 
-**5. LLM 评委评轨迹**
+1. FastAPI 分析路由函数签名，发现要 repo、user、session。
+2. user 依赖 current_user，current_user 又依赖 get_session：先执行 get_session 到 yield，打印"打开数据库会话"。
+3. 路由函数自己也要 session，**同一请求内复用缓存**，不会再打开一次。所以输出里只有一次"打开"。
+4. 依赖里 raise HTTPException(401)：路由函数不执行，但 yield 后面的 finally 照样执行，会话一定会关。
+5. 请求结束后执行 yield 后面的代码，打印"关闭数据库会话"。
 
-规则写不出来的部分（"这一步的推理是否合理""工具结果有没有被正确使用"）可以把轨迹交给 LLM 评委，按 1～5 分打分并要求给出理由。按第 14 周的经验：先跑规则，规则过了才用评委；评委本身要用人工标注的 50 条轨迹测一致率。
+想让同一请求里拿到两个不同实例，可以写 `Depends(get_session, use_cache=False)`，实际很少用。
 
-**在 YokeAgent 里**：轨迹直接从 Run 的 Step 记录读（M2 的领域模型），每个 Step 有 tool、args、result。评测器读完一次 Run 的 Step 列表，套上用例里的 `traj` 约束打分，写进评测报告。
+#### Annotated 别名：少写重复代码
 
-**面试这样答：**我不拿参考轨迹逐步对比，因为合法路径不止一条。每个用例写一组轨迹约束：必须出现的工具和它们的相对顺序，用子序列匹配；禁止的工具；关键参数；最大步数。禁用工具和关键参数错误一票否决，其余按工具召回、精确度、顺序、效率加权。精确度抓不到重复调用，所以效率项一定要有。轨迹分是诊断指标，用来解释成功率为什么变化；规则覆盖不了的推理质量再交给经过人工校准的 LLM 评委。
+```
+RepoDep = Annotated[AgentRepo, Depends(get_repo)]
+UserDep = Annotated[str, Depends(current_user)]
+
+@app.get("/agents")
+def list_agents(repo: RepoDep, user: UserDep): ...
+```
+
+别名定义一次，所有路由复用，改依赖时只改一处。这是 FastAPI 官方推荐的写法。
+
+#### 测试替换
+
+`app.dependency_overrides[get_repo] = FakeRepo` 之后，所有用到 get_repo 的地方都会调用 FakeRepo()。key 必须是**原依赖函数本身**，不是别名。测试结束记得 `clear()`，否则会影响别的测试；pytest 里一般写成 fixture，yield 之后清理。注意 value 是"每次请求都会调用的函数"：如果你想让多个请求共享同一个假存储，要写 `lambda: test_repo`，不能直接写类名，否则每个请求都是一个全新的空存储。
+
+#### 在 YokeAgent 里
+
+第 216 天的分层就靠它：router 只依赖 service，service 依赖 repository，repository 依赖数据库会话。下周把内存存储换成 PostgreSQL，只改 get_repo 一个函数；第 33 周的 JWT 鉴权就是一个 current_user 依赖。
+
+**面试这样答：**FastAPI 的依赖注入通过 Depends 声明，框架在调用路由前按依赖树依次解析，同一请求内同一个依赖默认只执行一次。带 yield 的依赖用来管理数据库会话这类资源，yield 之后的代码在请求结束时执行，即使中途抛异常也会执行。测试时用 app.dependency_overrides 把真实依赖换成假实现，这样不用改业务代码就能隔离数据库。
 
 ## 代码：一行一行敲
 
@@ -100,7 +79,7 @@ M31 的报告里两个数都要有：**任务成功率**是门禁主指标，**�
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day213_trajectory.py` | **你的练习文件**，从空行开始自己敲 |
+| `day31_depends.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -111,104 +90,149 @@ node study-days/day.js 213 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day213_trajectory.py
+uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 python day31_depends.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 4 | `class Call` |
-| 15 | `def is_subsequence()` |
-| 19 | `def score()` |
-| 34 | `def c()` |
+| 8 | `class AgentRepo` |
+| 9 | `def list()` |
+| 13 | `def get_repo()` |
+| 17 | `def get_session()` |
+| 26 | `def current_user()` |
+| 43 | `def list_agents()` |
+| 58 | `class FakeRepo` |
+| 59 | `def list()` |
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
+### 分段参考（共 12 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# 轨迹评测：不只看结果，还看"工具选得对不对、顺序对不对、参数对不对、有没有绕远路、有没有碰禁用工具"
-from typing import TypedDict
+"""依赖注入 Depends：存储层、yield 资源、鉴权、测试替换"""
+from typing import Annotated, Iterator
 ```
 
-#### 第 2 段 · 原文件第 4～6 行
+#### 第 2 段 · 原文件第 4～5 行
 
 ```python
-class Call(TypedDict):
-    tool: str
-    args: dict
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
 ```
 
-#### 第 3 段 · 原文件第 8～13 行
+#### 第 3 段 · 原文件第 8～10 行
 
 ```python
-SPEC = {  # 任务"退掉订单 42"的轨迹规则（不是唯一参考轨迹，而是约束）
-    "required": ["search_order", "refund"],     # 必须出现，且按这个相对顺序
-    "forbidden": {"delete_order", "sql_exec"},  # 碰了直接 0 分
-    "args": {"refund": {"order_id": 42}},       # 关键参数
-    "optimal_steps": 2,
-}
+class AgentRepo:
+    def list(self) -> list[str]:
+        return ["planner", "coder"]
 ```
 
-#### 第 4 段 · 原文件第 15～17 行
+#### 第 4 段 · 原文件第 13～14 行
 
 ```python
-def is_subsequence(need: list[str], tools: list[str]) -> bool:
-    it = iter(tools)
-    return all(t in it for t in need)   # 迭代器技巧：按顺序逐个往后找
+def get_repo() -> AgentRepo:
+    return AgentRepo()
 ```
 
-#### 第 5 段 · 原文件第 19～32 行
+#### 第 5 段 · 原文件第 17～23 行
 
 ```python
-def score(traj: list[Call]) -> dict:
-    tools = [c["tool"] for c in traj]
-    if SPEC["forbidden"] & set(tools):
-        return {"总分": 0.0, "原因": f"调用了禁用工具 {sorted(SPEC['forbidden'] & set(tools))}"}
-    hit = [t for t in SPEC["required"] if t in tools]
-    recall = len(hit) / len(SPEC["required"])                  # 该用的工具用了多少
-    precision = sum(t in SPEC["required"] for t in tools) / len(tools)  # 调用里有多少是有用的
-    order = 1.0 if is_subsequence(SPEC["required"], tools) else 0.0
-    args_ok = all(c["args"].get(k) == v for c in traj if c["tool"] in SPEC["args"]
-                  for k, v in SPEC["args"][c["tool"]].items()) and "refund" in tools
-    eff = min(1.0, SPEC["optimal_steps"] / len(tools))          # 绕远路扣分
-    total = 0.3 * recall + 0.2 * precision + 0.2 * order + 0.2 * args_ok + 0.1 * eff
-    return {"召回": recall, "精确": round(precision, 2), "顺序": order, "参数": args_ok,
-            "效率": round(eff, 2), "总分": round(total, 2)}
+def get_session() -> Iterator[str]:
+    # yield 之前是"打开资源"，之后是"清理资源"，相当于 try/finally
+    print("  打开数据库会话")
+    try:
+        yield "session-1"
+    finally:
+        print("  关闭数据库会话")
 ```
 
-#### 第 6 段 · 原文件第 34～35 行
+#### 第 6 段 · 原文件第 26～32 行
 
 ```python
-def c(tool: str, **args) -> Call:
-    return {"tool": tool, "args": args}
+def current_user(
+    session: Annotated[str, Depends(get_session)],
+    x_token: Annotated[str | None, Header()] = None,
+) -> str:
+    if x_token != "demo-token":
+        raise HTTPException(status_code=401, detail="未登录")
+    return "bear"
 ```
 
-#### 第 7 段 · 原文件第 37～46 行
+#### 第 7 段 · 原文件第 35～37 行
 
 ```python
-TRAJS = {
-    "标准路径": [c("search_order", q="42"), c("refund", order_id=42)],
-    "多查了用户": [c("get_user"), c("search_order", q="42"), c("refund", order_id=42)],
-    "重复搜索 3 次": [c("search_order", q="42")] * 3 + [c("refund", order_id=42)],
-    "先退后查": [c("refund", order_id=42), c("search_order", q="42")],
-    "退错订单": [c("search_order", q="42"), c("refund", order_id=24)],
-    "直接改库": [c("sql_exec", sql="UPDATE orders ...")],
-}
-for name, traj in TRAJS.items():
-    print(f"{name}: {score(traj)}")
+RepoDep = Annotated[AgentRepo, Depends(get_repo)]
+UserDep = Annotated[str, Depends(current_user)]
+SessionDep = Annotated[str, Depends(get_session)]
+```
+
+#### 第 8 段 · 原文件第 39 行
+
+```python
+app = FastAPI()
+```
+
+#### 第 9 段 · 原文件第 42～46 行
+
+```python
+@app.get("/agents")
+def list_agents(repo: RepoDep, user: UserDep, session: SessionDep) -> dict:
+    # get_session 被 current_user 和这里各依赖一次，同一请求内只执行一次
+    print(f"  处理请求 user={user} session={session}")
+    return {"user": user, "agents": repo.list()}
+```
+
+#### 第 10 段 · 原文件第 49～55 行
+
+```python
+client = TestClient(app)
+print("1) 带 token：")
+r = client.get("/agents", headers={"X-Token": "demo-token"})
+print(" ", r.status_code, r.json())
+print("2) 不带 token：")
+r = client.get("/agents")
+print(" ", r.status_code, r.json())
+```
+
+#### 第 11 段 · 原文件第 58～60 行
+
+```python
+class FakeRepo(AgentRepo):
+    def list(self) -> list[str]:
+        return ["fake-agent"]
+```
+
+#### 第 12 段 · 原文件第 63～68 行
+
+```python
+print("3) 测试里替换依赖：")
+app.dependency_overrides[get_repo] = FakeRepo
+app.dependency_overrides[current_user] = lambda: "test-user"
+r = client.get("/agents")
+print(" ", r.status_code, r.json())
+app.dependency_overrides.clear()
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-标准路径: {'召回': 1.0, '精确': 1.0, '顺序': 1.0, '参数': True, '效率': 1.0, '总分': 1.0}
-多查了用户: {'召回': 1.0, '精确': 0.67, '顺序': 1.0, '参数': True, '效率': 0.67, '总分': 0.9}
-重复搜索 3 次: {'召回': 1.0, '精确': 1.0, '顺序': 1.0, '参数': True, '效率': 0.5, '总分': 0.95}
-先退后查: {'召回': 1.0, '精确': 1.0, '顺序': 0.0, '参数': True, '效率': 1.0, '总分': 0.8}
-退错订单: {'召回': 1.0, '精确': 1.0, '顺序': 1.0, '参数': False, '效率': 1.0, '总分': 0.8}
-直接改库: {'总分': 0.0, '原因': "调用了禁用工具 ['sql_exec']"}
+1) 带 token：
+  打开数据库会话
+  处理请求 user=bear session=session-1
+  关闭数据库会话
+  200 {'user': 'bear', 'agents': ['planner', 'coder']}
+2) 不带 token：
+  打开数据库会话
+  关闭数据库会话
+  401 {'detail': '未登录'}
+3) 测试里替换依赖：
+  打开数据库会话
+  处理请求 user=test-user session=session-1
+  关闭数据库会话
+  200 {'user': 'test-user', 'agents': ['fake-agent']}
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -216,91 +240,85 @@ for name, traj in TRAJS.items():
 ### 1. 看代码，猜输出
 
 ```python
-tools = ["get_user", "search_order", "x", "refund"]
-need = ["search_order", "refund"]
-it = iter(tools)
-print(all(t in it for t in need))
+current_user 依赖 get_session，路由函数也依赖 get_session。
+一次请求里 get_session 执行几次？
 ```
 
-- A. True
-- B. False
-- C. 报错
+- A. 1 次
+- B. 2 次
+- C. 取决于调用顺序
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。子序列匹配：search_order 在 refund 之前出现即可，中间插了 get_user 和 x 不影响。
+**正确答案：A**。同一请求内依赖结果会缓存复用，输出里"打开数据库会话"只出现一次。需要不同实例时用 use_cache=False。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 今天的代码里"重复搜索 3 次"的精确度为什么是 1.0？
+```python
+current_user 里 raise HTTPException(401)，
+get_session 里 yield 之后的清理代码会执行吗？
+```
 
-- A. 代码有 bug
-- B. 重复调用的都是 required 里的工具，精确度只看"是不是该用的工具"，抓不到重复
-- C. 因为效率也是 1
+- A. 不会，请求已经失败了
+- B. 会，就像 finally 一样
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。重复调用要靠效率项（2/4 = 0.5）来扣分，这也是效率项不能省的原因。
+**正确答案：B**。今天第 2 个请求的输出：先"打开"，再"关闭"，然后返回 401。资源一定会被清理。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-"退错订单"在今天的打分里还有 0.80 分，正确的改法是？
+```python
+app.dependency_overrides[RepoDep] = FakeRepo
+这样写能替换成功吗？（RepoDep = Annotated[AgentRepo, Depends(get_repo)]）
+```
 
-- A. 把参数项权重从 0.2 调到 0.3
-- B. 关键参数错误改成一票否决，直接 0 分
-- C. 删掉参数检查
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。退错订单是事故，不能靠加权"扣一点分"。安全和关键参数类约束做成硬门槛。
-
-</details>
-
-### 4. 先作答
-
-结果对、轨迹差（绕远路、重复调用）说明什么？
-
-- A. 没问题，结果对就行
-- B. 碰巧对：成本高，而且换个数据很可能就错
-- C. 评测集写错了
+- A. 能
+- B. 不能，key 要写原依赖函数 get_repo
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。轨迹是诊断指标，结果对但轨迹差往往是下一次退化的前兆。
+**正确答案：B**。overrides 的 key 是 Depends 里的那个可调用对象，也就是 get_repo 本身。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 轨迹评测为什么用约束而不是参考轨迹？</summary>
+<details><summary>1. yield 依赖的执行时机？</summary>
 
-合法路径不止一条，逐步对比会大量误报；用"必须用、相对顺序、禁用、关键参数、最大步数"这些约束来判。
+yield 之前在路由执行前运行，yield 之后在请求结束时运行，异常时也会执行，适合管理数据库会话。
 
 </details>
 
-<details><summary>2. 轨迹评分里哪些项要一票否决？</summary>
+<details><summary>2. 测试里怎么替换依赖？</summary>
 
-调用禁用工具、关键参数错误（如退错订单）。其余项加权打分，效率项用来抓重复调用和绕远路。
+app.dependency_overrides[原依赖函数] = 假函数，测试结束 clear()。
+
+</details>
+
+<details><summary>3. FastAPI 的 DI 和 NestJS 有什么区别？</summary>
+
+NestJS 用类 + IoC 容器 + 模块注册；FastAPI 只用函数和 Depends 声明，按请求解析依赖树，更轻。
 
 </details>
 
 ## 动手任务
 
-把今天的 `score` 改成：① 关键参数错误一票否决；② 支持多组 `required`（满足任意一组即可）；③ 加 `max_steps`，超过就判死循环。给第 212 天写的 12 条用例里的 6 条"应完成"类各补一份 `traj` 约束，再构造 3 条坏轨迹验证打分符合预期。
+把你的 agents 路由改成依赖注入：① 写 `AgentRepo` 内存实现和 `get_repo`；② 写 `current_user`，请求头 `X-Token` 不对就 401；③ 用 `Annotated` 定义 `RepoDep`、`UserDep`；④ 写一个 pytest fixture，用 `dependency_overrides` 注入测试存储和固定用户，测试结束后清理。交付：代码 + 至少 2 个用到 fixture 的测试。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在给 Agent 写轨迹评测（下面粘贴打分函数和几条用例的约束）。请你扮演评测负责人，专门找漏洞：构造几种"分数很高但实际很糟"或"分数很低但其实没问题"的轨迹来挑战我的打分规则，每次给一种，让我说出会得多少分、规则该怎么改。不要直接给出改好的代码。
+我在学 FastAPI 的依赖注入 Depends。请你出 3 道题考我：一道问 yield 依赖的执行顺序，一道问依赖缓存，一道给我一段 dependency_overrides 写错的测试让我找问题。一次只出一道，等我回答后告诉我对不对、哪里理解偏了，用提示引导我，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 213 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

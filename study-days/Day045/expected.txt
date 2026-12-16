@@ -1,6 +1,11 @@
-3 次读取: {'hit': 2, 'miss': 1} TTL: 300
-301 秒后 TTL: -2
-过期后再读: {'hit': 2, 'miss': 2}
-Hash: {'status': 'running', 'step': '3'}
-List 队列先进先出: task1 task2
-ZSet 排行: [('a2', 9), ('a1', 5)]
+COUNT(*)=7 COUNT(coupon)=3 COUNT(DISTINCT coupon)=2
+GROUP BY 后分成 4 组：[bear, koala, panda, tiger]
+  panda cnt=1 total=300
+  bear cnt=2 total=200
+第 1 页 LIMIT 0, 10 → [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+第 3 页 LIMIT 20, 10 → [21, 22, 23]
+第 4 页 LIMIT 30, 10 → []
+LIMIT 0, 10 需要扫描 10 行
+LIMIT 10000, 10 需要扫描 10010 行
+LIMIT 1000000, 10 需要扫描 1000010 行
+WHERE id > 20 LIMIT 10 → [21, 22, 23]

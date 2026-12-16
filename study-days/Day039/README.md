@@ -1,21 +1,21 @@
-# Day 039 · SQLAlchemy 2.0 异步 ORM
+# Day 039 · 统一返回体与全局异常处理
 
-> 第 6 周 · PostgreSQL 与 ORM ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2027-01-21（周四） ｜ 类型：课程日
+> 第 6 周 · Spring Boot 分层与接口规范 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-28（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：用 SQLAlchemy 2.0 异步 ORM 定义模型、增删改查、预加载关系，避开异步下的懒加载坑
+**今天学完你要能做到**：设计统一返回体 Result，用 @RestControllerAdvice 把所有异常统一转成规范的响应
 
-**为什么值得学**：YokeAgent 的数据访问全部走 SQLAlchemy；async 版本的懒加载报错是最常见的线上 bug 之一，也是面试区分"用过"和"会用"的问题
+**为什么值得学**：统一返回体是前后端约定的基础，前端拦截器靠它统一弹错；"全局异常怎么处理"、"业务码和 HTTP 状态码怎么配合"是实际项目和面试都绕不开的题
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 异步 SQLAlchemy 访问关系属性报 MissingGreenlet 怎么办？
-2. Engine 和 Session 的生命周期？
-3. 什么是 N+1，怎么解决？
+1. 为什么要统一返回体？
+2. 全局异常处理怎么做？
+3. HTTP 状态码和业务码怎么配合？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,61 +23,68 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| ORM | 用类和对象操作数据库，不手写每条 SQL，相当于 Prisma / TypeORM |
-| Engine | 连接池 + 数据库方言，整个进程一个 |
-| Session | 一次工作单元：记录你改了哪些对象，commit 时统一写入 |
-| Mapped / mapped_column | 2.0 的类型化字段声明，类型注解就是列类型 |
-| relationship | 声明表之间的关系，比如 run.steps |
-| N+1 查询 | 查 1 次列表，再为每一行各查 1 次关联数据，一共 N+1 次 |
+| ResponseBodyAdvice | 在返回值写进响应前统一加工，类似 axios 响应拦截器 |
+| StringHttpMessageConverter | 专门把 String 返回值写进响应的转换器 |
+| @ResponseStatus | 给方法或异常指定返回的 HTTP 状态码 |
+| 泛型静态方法 | static `<T>` Result`<T>` ok(T data)，前面的 `<T>` 声明类型参数 |
+| 事务 | 一组数据库操作要么全成功，要么全撤销，第 54 天详讲 |
 
-**先说结论**：SQLAlchemy 2.0 的写法是"**select() 构造语句，session 执行**"，和 Drizzle 的风格很像。异步模式下**关系属性不能懒加载**，要用 `selectinload` 显式预加载，最好把关系设成 `lazy="raise_on_sql"`，忘了预加载就立刻报错，而不是在线上偶发。
+#### 核心讲解
 
-#### 和 Node 的 ORM 对照
+结论：**接口永远返回同一种结构** `{ code, msg, data }`；**Controller 只写正常流程**，出错就抛异常，由全局异常处理器统一转成 Result。
 
-| 事情 | Prisma | SQLAlchemy 2.0 |
-| --- | --- | --- |
-| 定义模型 | schema.prisma | class Run(Base) + Mapped[...] |
-| 查询 | prisma.run.findMany({ where }) | await session.scalars(select(Run).where(...)) |
-| 带关联 | include: { steps: true } | .options(selectinload(Run.steps)) |
-| 迁移 | prisma migrate | Alembic（明天） |
-
-#### Session 在做什么
-
-- **工作单元**：`session.add(run)` 只是登记；`run.status = "succeeded"` 只是标记"脏了"；`commit()` 时才统一生成 INSERT / UPDATE 并提交事务。
-- **身份映射**：同一个 Session 里按主键查两次，拿到的是同一个 Python 对象。
-- **expire_on_commit=False**：默认 commit 后所有对象过期，再读属性会重新查库；异步里这次"重新查库"会报错，所以异步项目一般关掉它。
-
-#### 异步的坑：懒加载
-
-同步 SQLAlchemy 里访问 `run.steps`，会偷偷发一条 SQL 把 steps 查出来（懒加载）。异步里不行：属性访问不是 await，没法在这里做异步 IO，于是抛 `MissingGreenlet`。这个报错信息很难懂，很多人在这里卡很久。三种解决办法：
-
-| 办法 | 写法 | 适合 |
-| --- | --- | --- |
-| selectinload | .options(selectinload(Run.steps)) | 一对多，额外一条 WHERE run_id IN (...) 查询 |
-| joinedload | .options(joinedload(Step.run)) | 多对一，用 JOIN 一次查出 |
-| awaitable_attrs | await run.awaitable_attrs.steps | 偶尔临时取一下，模型要继承 AsyncAttrs |
-
-今天的代码把关系设成 `lazy="raise_on_sql"`，忘记预加载时报的是清楚的 `'Run.steps' is not available due to lazy='raise_on_sql'`。这同时也防住了 N+1：列表页查 20 个 run 再逐个访问 steps，同步模式下会悄悄发 21 条 SQL。
-
-#### 安装和接入 FastAPI
-
-SQLAlchemy 2.1 的异步扩展依赖 greenlet，要装 `sqlalchemy[asyncio]`，只装 sqlalchemy 会在 import 时报 "requires that the Python 'greenlet' library is installed"。连 PG 用 asyncpg 驱动：
+前端视角最好理解：你在 axios 响应拦截器里写的 `if (res.data.code !== 0) message.error(res.data.msg)`，就依赖后端每个接口结构一致。
 
 ```
-engine = create_async_engine("postgresql+asyncpg://yoke:密码从环境变量读@localhost/yoke",
-                             pool_size=10, max_overflow=5, pool_pre_ping=True)
-SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+public record Result<T>(int code, String msg, T data) {
+    public static <T> Result<T> ok(T data) { return new Result<>(0, "ok", data); }
+    public static <T> Result<T> fail(ErrorCode ec) { return new Result<>(ec.getCode(), ec.getMsg(), null); }
+}
 
-async def get_session() -> AsyncIterator[AsyncSession]:
-    async with SessionLocal() as session:   # 一个请求一个 Session
-        yield session
+public class BizException extends RuntimeException {      // 业务异常：可预期的失败
+    private final ErrorCode errorCode;
+    public BizException(ErrorCode ec) { super(ec.getMsg()); this.errorCode = ec; }
+    public ErrorCode getErrorCode() { return errorCode; }
+}
 
-SessionDep = Annotated[AsyncSession, Depends(get_session)]
+@Slf4j
+@RestControllerAdvice                                      // 对所有 Controller 生效
+public class GlobalExceptionHandler {
+    @ExceptionHandler(BizException.class)
+    public Result<Void> biz(BizException e) {
+        log.warn("业务异常 code={} msg={}", e.getErrorCode().getCode(), e.getMessage());
+        return Result.fail(e.getErrorCode());
+    }
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)   // 第 33 天的参数校验失败
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public Result<Void> invalid(MethodArgumentNotValidException e) { ... }
+
+    @ExceptionHandler(Exception.class)                         // 兜底：未知异常
+    @ResponseStatus(HttpStatus.INTERNAL_SERVER_ERROR)
+    public Result<Void> unknown(Exception e) {
+        log.error("系统异常", e);                               // 日志里记完整堆栈
+        return Result.fail(ErrorCode.SYSTEM_ERROR);             // 前端只看到"系统繁忙"
+    }
+}
 ```
 
-规则：Engine 在 lifespan 里建、整个进程一个；Session 用 yield 依赖、每个请求一个，**不要跨请求、跨协程共享 Session**，它不是并发安全的。
+**异常分三类处理**：
 
-**面试这样答：**SQLAlchemy 2.0 用 select() 构造语句、Session 执行，Session 是工作单元，记录对象变更，commit 时统一写入。异步模式下关系属性不能懒加载，否则抛 MissingGreenlet，我会用 selectinload 或 joinedload 显式预加载，并把关系设成 lazy="raise_on_sql"，这样忘了预加载会立刻报错，也顺带防住了 N+1。工程上 Engine 进程级单例，在 lifespan 里创建；Session 每个请求一个，通过 yield 依赖注入，expire_on_commit 设为 False。
+| 类型 | 例子 | 日志 | 返回给前端 |
+| --- | --- | --- | --- |
+| 业务异常 | 余额不足、订单不存在 | WARN，不用堆栈 | 具体错误码和提示 |
+| 参数异常 | 校验失败、类型错误 | WARN | 400 + 哪个字段错了 |
+| 未知异常 | NPE、SQL 错误、下游超时 | **ERROR + 完整堆栈** | 500 + "系统繁忙"，**不暴露堆栈和 SQL** |
+
+- **匹配规则**：有多个 @ExceptionHandler 都能处理时，选**继承关系最近**的。NotFoundException 继承 BizException，没有专门的处理器就走 BizException 那个，下面的代码沿父类链查找就是这个原理。
+- **HTTP 状态码 vs 业务码**：常见两种做法。一种是全部返回 200，只看 code；另一种是 HTTP 状态码表达大类（400 参数错、401 未登录、403 无权限、404、500），code 细分具体原因。推荐后者，网关、监控、浏览器都能识别状态码。团队统一一种即可。
+- **错误码设计**：用枚举 `ErrorCode` 集中管理，比如 5 位数"模块 + 序号"：40400 资源不存在、40901 余额不足、50000 系统异常。
+- 不要在 Controller 里 try-catch 后返回错误 Result：既重复，又会吞掉异常，全局处理器和日志都看不到。
+- **吞异常和事务**：`@Transactional` 加在 Service 方法上时，Spring 看到异常**抛出这个方法**才回滚。异常已经抛到 Controller，说明 Service 的事务已经回滚了，Controller 再 catch 不影响回滚；真正危险的是在**带事务的 Service 方法内部** catch 吞掉异常，Spring 看不到异常就正常提交，前半截写进去的数据留在库里。
+- 也可以用 `ResponseBodyAdvice` 自动把返回值包成 Result，但返回 String 时会和 StringHttpMessageConverter 冲突导致类型转换异常；更直观的做法是 Controller 显式返回 `Result`。
+
+**面试这样答：**我用统一的 Result 结构返回 code、msg、data，前端拦截器可以统一处理。Controller 只写正常流程，业务失败抛带错误码的 BizException，由 @RestControllerAdvice 加 @ExceptionHandler 统一转换。异常分三类：业务异常记 WARN 返回具体提示；参数异常返回 400 和字段错误；未知异常记 ERROR 和完整堆栈，对外只返回"系统繁忙"，不泄露内部信息。多个处理器都匹配时选继承关系最近的。
 
 ## 代码：一行一行敲
 
@@ -86,8 +93,8 @@ SessionDep = Annotated[AsyncSession, Depends(get_session)]
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day39_async_orm.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `MiniAdvice.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,240 +105,219 @@ node study-days/day.js 39 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with sqlalchemy[asyncio]==2.1.10 --with aiosqlite==0.22.1 python day39_async_orm.py
+java MiniAdvice.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 10 | `class Base` |
-| 14 | `class Run` |
-| 27 | `class Step` |
-| 36 | `def main()` |
-
-### 分段参考（共 12 段，建议每段敲完保存一次）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```python
-"""SQLAlchemy 2.0 异步 ORM：模型、一对多、预加载、聚合"""
-import asyncio
+```java
+import java.util.*;
+import java.util.function.*;
 ```
 
-#### 第 2 段 · 原文件第 4～7 行
+#### 第 2 段 · 原文件第 4～13 行
 
-```python
-from sqlalchemy import ForeignKey, String, func, select
-from sqlalchemy.exc import InvalidRequestError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, selectinload
+```java
+public class MiniAdvice {
+    // 统一返回体：前端只认 code / msg / data 三个字段
+    record Result<T>(int code, String msg, T data) {
+        static <T> Result<T> ok(T data) { return new Result<>(0, "ok", data); }
+        static <T> Result<T> fail(int code, String msg) { return new Result<>(code, msg, null); }
+        String toJson() {
+            String d = data == null ? "null" : data instanceof String s ? "\"" + s + "\"" : String.valueOf(data);
+            return "{\"code\":" + code + ",\"msg\":\"" + msg + "\",\"data\":" + d + "}";
+        }
+    }
 ```
 
-#### 第 3 段 · 原文件第 10～11 行
+#### 第 3 段 · 原文件第 15～22 行
 
-```python
-class Base(DeclarativeBase):
-    pass
+```java
+    // 业务异常：带业务错误码，抛出来就是"可预期的失败"
+    static class BizException extends RuntimeException {
+        final int code;
+        BizException(int code, String msg) { super(msg); this.code = code; }
+    }
+    static class NotFoundException extends BizException {
+        NotFoundException(String what) { super(40400, what + "不存在"); }
+    }
 ```
 
-#### 第 4 段 · 原文件第 14～24 行
+#### 第 4 段 · 原文件第 24～34 行
 
-```python
-class Run(Base):
-    __tablename__ = "runs"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    task: Mapped[str] = mapped_column(String(100))
-    status: Mapped[str] = mapped_column(String(20), default="pending")
-    # 一个 Run 有多个 Step，按 seq 排序；删除 Run 时一起删除 Step
-    # raise_on_sql：禁止偷偷懒加载，忘了预加载直接报错，避免 N+1 和异步下的 MissingGreenlet
-    steps: Mapped[list["Step"]] = relationship(
-        back_populates="run", order_by="Step.seq",
-        cascade="all, delete-orphan", lazy="raise_on_sql",
-    )
+```java
+    // 模拟 @RestControllerAdvice：异常类型 → 处理方法
+    static final Map<Class<?>, Function<Throwable, Result<?>>> HANDLERS = new LinkedHashMap<>();
+    static {
+        HANDLERS.put(BizException.class, e -> Result.fail(((BizException) e).code, e.getMessage()));
+        HANDLERS.put(IllegalArgumentException.class, e -> Result.fail(40000, "参数错误：" + e.getMessage()));
+        HANDLERS.put(Exception.class, e -> {
+            // 未知异常：日志里记完整信息，返回给前端的只说"系统繁忙"，不暴露堆栈和 SQL
+            System.out.println("  [ERROR 日志] " + e.getClass().getSimpleName() + "，完整堆栈写进日志文件");
+            return Result.fail(50000, "系统繁忙，请稍后再试");
+        });
+    }
 ```
 
-#### 第 5 段 · 原文件第 27～33 行
+#### 第 5 段 · 原文件第 36～43 行
 
-```python
-class Step(Base):
-    __tablename__ = "steps"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    run_id: Mapped[int] = mapped_column(ForeignKey("runs.id"), index=True)
-    seq: Mapped[int]
-    action: Mapped[str] = mapped_column(String(50))
-    run: Mapped[Run] = relationship(back_populates="steps")
+```java
+    // 沿着父类往上找最近的处理器：NotFoundException → BizException → ... → Exception
+    static Result<?> handle(Throwable e) {
+        for (Class<?> c = e.getClass(); c != null; c = c.getSuperclass()) {
+            var h = HANDLERS.get(c);
+            if (h != null) return h.apply(e);
+        }
+        throw new IllegalStateException("没有兜底处理器");
+    }
 ```
 
-#### 第 6 段 · 原文件第 36～41 行
+#### 第 6 段 · 原文件第 45～53 行
 
-```python
-async def main() -> None:
-    # 换成 PostgreSQL 只改这一行：postgresql+asyncpg://user:pwd@host/db
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)  # 生产环境交给 Alembic
-    Session = async_sessionmaker(engine, expire_on_commit=False)
+```java
+    // 模拟 DispatcherServlet：调用 Controller，成功包成 ok，异常交给全局处理器
+    static String invoke(Supplier<Object> controller) {
+        try {
+            Object data = controller.get();
+            return (data instanceof Result<?> r ? r : Result.ok(data)).toJson();
+        } catch (Exception e) {
+            return handle(e).toJson();
+        }
+    }
 ```
 
-#### 第 7 段 · 原文件第 43～48 行
+#### 第 7 段 · 原文件第 55 行
 
-```python
-    async with Session() as session:
-        session.add_all([
-            Run(task="写周报", steps=[Step(seq=2, action="write"), Step(seq=1, action="search")]),
-            Run(task="查数据", steps=[Step(seq=1, action="sql")]),
-        ])
-        await session.commit()
+```java
+    static final Map<Long, String> USERS = Map.of(1L, "Bear");
 ```
 
-#### 第 8 段 · 原文件第 50～55 行
+#### 第 8 段 · 原文件第 57～63 行
 
-```python
-    async with Session() as session:
-        run = await session.scalar(select(Run).where(Run.id == 1))
-        try:
-            print(run.steps)  # 没有预加载就访问关系属性
-        except InvalidRequestError as e:
-            print("懒加载被拦截:", str(e).split(" due")[0])
+```java
+    // Controller 只写正常流程，不写 try-catch
+    static String getUser(long id) {
+        if (id <= 0) throw new IllegalArgumentException("id 必须大于 0");
+        String name = USERS.get(id);
+        if (name == null) throw new NotFoundException("用户");
+        return name;
+    }
 ```
 
-#### 第 9 段 · 原文件第 57～59 行
+#### 第 9 段 · 原文件第 65～69 行
 
-```python
-        stmt = select(Run).options(selectinload(Run.steps)).where(Run.id == 1)
-        run = await session.scalar(stmt)
-        print("预加载:", run.task, [(s.seq, s.action) for s in run.steps])
+```java
+    static int balance(long id) {
+        if (id == 1) throw new BizException(40901, "余额不足");
+        String vip = USERS.get(id);
+        return vip.length(); // 模拟代码 bug：用户不存在时 NPE
+    }
 ```
 
-#### 第 10 段 · 原文件第 61～67 行
+#### 第 10 段 · 原文件第 71～78 行
 
-```python
-        stmt = (
-            select(Run.task, func.count(Step.id))
-            .join(Run.steps)
-            .group_by(Run.id)
-            .order_by(Run.id)
-        )
-        print("每个 run 的步数:", (await session.execute(stmt)).all())
-```
-
-#### 第 11 段 · 原文件第 69～72 行
-
-```python
-        run.status = "succeeded"  # 改对象属性，commit 时自动生成 UPDATE
-        await session.commit()
-        print("更新后:", await session.scalar(select(Run.status).where(Run.id == 1)))
-    await engine.dispose()
-```
-
-#### 第 12 段 · 原文件第 75 行
-
-```python
-asyncio.run(main())
+```java
+    public static void main(String[] args) {
+        System.out.println(invoke(() -> getUser(1)));
+        System.out.println(invoke(() -> getUser(99)));
+        System.out.println(invoke(() -> getUser(-1)));
+        System.out.println(invoke(() -> balance(1)));
+        System.out.println(invoke(() -> balance(2)));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-懒加载被拦截: 'Run.steps' is not available
-预加载: 写周报 [(1, 'search'), (2, 'write')]
-每个 run 的步数: [('写周报', 2), ('查数据', 1)]
-更新后: succeeded
+{"code":0,"msg":"ok","data":"Bear"}
+{"code":40400,"msg":"用户不存在","data":null}
+{"code":40000,"msg":"参数错误：id 必须大于 0","data":null}
+{"code":40901,"msg":"余额不足","data":null}
+  [ERROR 日志] NullPointerException，完整堆栈写进日志文件
+{"code":50000,"msg":"系统繁忙，请稍后再试","data":null}
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
+
+同时有 @ExceptionHandler(BizException.class) 和 @ExceptionHandler(Exception.class)，抛出 NotFoundException extends BizException，由哪个处理？
+
+- A. Exception 那个
+- B. BizException 那个
+- C. 两个都执行
+
+<details><summary>答案与解析</summary>
+
+**正确答案：B**。选继承关系最近的处理器。
+
+</details>
+
+### 2. 先作答
+
+未知异常时把 e.getMessage() 原样返回给前端，有什么问题？
+
+- A. 没问题，方便排查
+- B. 可能泄露 SQL、类名、内部地址等敏感信息
+
+<details><summary>答案与解析</summary>
+
+**正确答案：B**。对外统一"系统繁忙"，完整堆栈只写进日志，用 traceId 关联排查。
+
+</details>
+
+### 3. 看代码，猜输出
 
 ```python
-异步 Session 里：
-run = await session.scalar(select(Run))
-print(run.steps)  # 默认 lazy="select"，没预加载
-会怎样？
+@Transactional
+public void pay(long id) {
+  try { 扣库存(id); 扣余额(id); /* 扣余额抛异常 */ }
+  catch (Exception e) { log.warn("支付失败", e); }
+}
+可能导致什么？
 ```
 
-- A. 正常打印 steps
-- B. 报错 MissingGreenlet
-- C. 返回空列表
+- A. 没影响
+- B. 异常被吞掉，事务不回滚，脏数据入库
+- C. 编译错误
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。属性访问不能 await，懒加载没法做异步 IO。我实际运行时报的是 MissingGreenlet（被包在 StatementError 里），所以今天的代码改成了 lazy="raise_on_sql"。
-
-</details>
-
-### 2. 看代码，猜输出
-
-```python
-只装了 sqlalchemy==2.1.10，没有 [asyncio]，
-import sqlalchemy.ext.asyncio 会怎样？
-```
-
-- A. 正常
-- B. ImportError：需要 greenlet
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。我实际运行报 ImportError，提示安装 sqlalchemy[asyncio]。deps 里要写 sqlalchemy[asyncio]==2.1.10。
-
-</details>
-
-### 3. 先作答
-
-查 20 个 run，再循环访问每个 run.steps（同步模式、默认懒加载），一共发几条 SQL？
-
-- A. 1 条
-- B. 2 条
-- C. 21 条
-
-<details><summary>答案与解析</summary>
-
-**正确答案：C**。这就是 N+1：1 条查列表 + 20 条查关联。用 selectinload 后变成 2 条。
-
-</details>
-
-### 4. 先作答
-
-一个 AsyncSession 能不能在 asyncio.gather 的多个协程里同时用？
-
-- A. 可以，它是线程安全的
-- B. 不可以，每个并发任务用自己的 Session
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。Session 不是并发安全的，同时用会出现状态错乱，要每个任务各开一个。
+**正确答案：B**。Spring 事务靠异常抛出方法触发回滚。在事务方法内部吞掉异常，Spring 认为一切正常就提交，已扣的库存不会撤销（第 68 天会学事务失效场景）。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 异步 SQLAlchemy 访问关系属性报 MissingGreenlet 怎么办？</summary>
+<details><summary>1. 为什么要统一返回体？</summary>
 
-用 selectinload / joinedload 预加载，或 await obj.awaitable_attrs.xxx；建议关系设 lazy="raise_on_sql"。
-
-</details>
-
-<details><summary>2. Engine 和 Session 的生命周期？</summary>
-
-Engine 进程级单例，lifespan 里创建和 dispose；Session 每个请求一个，用 yield 依赖注入，不跨协程共享。
+前后端约定一种结构，前端拦截器统一处理成功和失败；错误码集中管理，便于排查和监控。
 
 </details>
 
-<details><summary>3. 什么是 N+1，怎么解决？</summary>
+<details><summary>2. 全局异常处理怎么做？</summary>
 
-查 1 次列表后为每行再查 1 次关联，共 N+1 次；用 selectinload 或 joinedload 预加载。
+@RestControllerAdvice + @ExceptionHandler 按异常类型处理，选继承最近的处理器；业务异常返回具体提示，未知异常记 ERROR 日志、对外只说系统繁忙。
+
+</details>
+
+<details><summary>3. HTTP 状态码和业务码怎么配合？</summary>
+
+HTTP 状态码表达大类（400/401/403/404/500），业务码细分具体原因；团队统一一种规范。
 
 </details>
 
 ## 动手任务
 
-把 M5 的 Agent 模型改成 SQLAlchemy 2.0：① 定义 `Agent` 和 `Task`（一对多），关系设 `lazy="raise_on_sql"`；② 写 `SqlAgentRepository`，实现和内存版同一个 Protocol；③ 先用 `sqlite+aiosqlite` 跑通 M5 的全部测试。交付：代码 + 测试全绿截图。
+给你的项目加上：① `Result` record 和 `ErrorCode` 枚举（至少 4 个码）；② `BizException`；③ `GlobalExceptionHandler` 处理业务异常、参数类型错误、兜底异常。让 TodoController 的"查不到"改成抛 BizException。用 curl 验证三种情况的响应结构都是 `{code,msg,data}`，并确认 500 时响应里没有堆栈。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在学 SQLAlchemy 2.0 异步 ORM，以前用过 Prisma。下面是我写的模型和 repository（粘贴）。请你逐条问我：Session 的生命周期放在哪、有没有 N+1、关系加载策略对不对、并发下 Session 有没有被共享。我回答后你再告诉我有没有风险，不要直接改代码。
+我设计了一套统一返回体和错误码（贴在下面）。请你站在前端同学和运维同学的角度各提 2 个问题：前端拦截器好不好处理、监控能不能按状态码报警、错误码有没有歧义。只提问题，让我自己改方案。
 ```
 
 ## 完成标准（今天算学会的证据）

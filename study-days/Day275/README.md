@@ -1,21 +1,20 @@
-# Day 275 · 简历结构与关键词
+# Day 275 · 多级缓存架构
 
-> 第 40 周 · 简历与项目包装 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-14（周二） ｜ 类型：课程日
+> 第 40 周 · 高并发实战（140 万用户） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-09-21（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：写出一份 2 页以内、结构清楚的 AI Agent 开发岗主简历：定位一句话讲清、技能按真实掌握程度分级、每条项目经历都是"动词 + 技术 + 数字结果"，并能按 JD 改出平台版和应用版
+**今天学完你要能做到**：能设计"本地缓存 + Redis + 数据库"三级缓存，说清每一级的命中路径和数据一致性方案
 
-**为什么值得学**：HR 初筛一份简历通常只看十几秒，看的就是求职意向、年限、关键词和项目名；技术面试官会逐条追问，所以简历上每个字都要经得起问
+**为什么值得学**：热点数据只靠 Redis 会遇到单分片瓶颈和网络开销；多级缓存和它的一致性问题是缓存类面试题的进阶追问
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 社招简历的结构？
-2. 一条合格的简历要点长什么样？
-3. 转型的简历怎么定位？
+1. 为什么有 Redis 还要加本地缓存？
+2. 多级缓存怎么保证一致性？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,80 +22,62 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 初筛 | HR 或招聘系统（ATS）按关键词和硬条件快速过滤，决定简历能不能到技术面试官手里 |
-| 定位语 | 简历顶部一句话：你是谁、做什么、有什么特别 |
-| 技能分级 | 用"熟练 / 熟悉 / 了解"如实标出掌握程度，面试官会按这个深度提问 |
-| 成果句 | 动词开头 + 做了什么技术 + 解决什么问题 + 数字结果 |
-| 主简历 / 定制版 | 一份完整的主简历，投递时按 JD 调整顺序和措辞的 2～3 个版本 |
+| Cache Aside | 最常用的缓存模式：读先查缓存没有再查库回填；写先改库再删缓存 |
+| binlog | MySQL 记录所有改动的日志；见第 207 天 |
+| Canal | 阿里开源工具，伪装成从库订阅 binlog，数据一变就通知你删缓存 |
+| 序列化 | 把对象转成字节或字符串才能存进 Redis，像 JSON.stringify |
+| 分片 | 数据按 key 分散到多台 Redis，热点 key 会压垮其中一台 |
+| OOM | OutOfMemoryError，堆内存用完，程序直接报错崩溃 |
+| Full GC | 对整个堆做垃圾回收，耗时长，期间程序暂停 |
 
-**结论**：社招简历的结构是**定位 → 优势 → 技能 → 工作经历 → 项目经历 → 教育**，2 页以内。转型的关键是把"7 年前端 / 全栈"和"一年 Agent 平台深度实践"**拼成一个故事**，而不是让人觉得你在换赛道从零开始。每一条都要真实：**只写已经做到、能拿出代码或数据的能力**。
+**结论**：多级缓存就是**离用户越近越快，但越难保持一致**。读路径从近到远逐级找，找到后回填上一级；写路径要把每一级的旧数据清掉。
 
-**1. 各模块写什么**
-
-| 模块 | 写什么 | 篇幅 | 常见坑 |
+| 级别 | 典型实现 | 耗时量级 | 特点 |
 | --- | --- | --- | --- |
-| 头部 | 姓名、电话、邮箱、城市（武汉）、GitHub、作品演示链接 | 2 行 | 链接点不开；放了没更新的博客 |
-| 求职意向 | AI Agent 开发工程师 / Agent 平台研发工程师 | 1 行 | 写"前端 / 后端 / AI 都可以" |
-| 个人优势 | 3～4 条，每条一个可验证的事实 | 4 行 | "学习能力强、抗压"这类空话 |
-| 专业技能 | 按 JD 高频关键词分组，标掌握程度 | 5～7 行 | 什么都写"精通" |
-| 工作经历 | 公司、职位、时间，每段 2～4 条成果句 | 半页～1 页 | 写成岗位职责清单 |
-| 项目经历 | YokeAgent、YokeDev，再加 1 个工作中的代表项目，每个 3 条亮点 | 大半页 | 只写功能，没有难点和数据 |
-| 教育 | 学校、专业、时间 | 1 行 | - |
+| 浏览器 / CDN | HTTP 缓存、CDN 边缘节点 | 0～几十 ms | 只适合静态或公共数据 |
+| Nginx 本地 | OpenResty lua_shared_dict | 微秒级 | 京东、淘宝详情页常用 |
+| **L1 进程内** | Caffeine、Guava Cache | 纳秒～微秒 | 每台实例各一份，不共享，容量受 JVM 堆限制 |
+| **L2 分布式** | Redis | 0.2～1 ms（一次网络往返） | 所有实例共享，容量大 |
+| 数据源 | MySQL | 几～几十 ms | 最终真相 |
 
-**2. 主简历模板（方括号里换成你的真实内容）**
+**为什么有了 Redis 还要本地缓存**：① 热点 key（比如大促爆款）全打在 Redis 同一个分片上，单分片约十万 QPS 就到顶了；② 每次都走网络，序列化反序列化也有成本。本地缓存把最热的那一小撮数据放在 JVM 里，Redis 的压力降一个数量级。
+
+**一致性是难点**，每个实例的 L1 互相看不见：
+
+- **写操作**：先更新数据库，再删除 Redis（Cache Aside），然后通过 **Redis Pub/Sub 或 MQ 广播**，让所有实例删除本地缓存。更可靠的做法是用 Canal 订阅 binlog，统一由它删缓存。
+- **兜底**：L1 设**短 TTL**（几秒到几十秒），广播丢了最多脏这么久；L2 的 TTL 可以长一些，并加随机值防雪崩。
+- **容量**：L1 一定设 `maximumSize`，否则会把堆撑爆（缓存越积越多，先是频繁 Full GC，最后 OOM）；只放热点，不放全量。
+- **适用场景**：读多写少、能容忍秒级不一致的数据（商品详情、配置、字典）。库存、余额这类强一致数据不要放 L1。
 
 ```
-[姓名] | [电话] | [邮箱] | 武汉 | github.com/[你的账号] | 演示：[YokeDev 视频链接]
-求职意向：AI Agent 开发工程师 / Agent 平台研发工程师
+// Caffeine 本地缓存：容量上限 + 写入后 30 秒过期 + 统计命中率
+Cache<String, Product> l1 = Caffeine.newBuilder()
+    .maximumSize(10_000)
+    .expireAfterWrite(Duration.ofSeconds(30))
+    .recordStats()
+    .build();
 
-个人优势
-· 7 年+ 前端 / 全栈经验（React / TypeScript / Vue3 / Node），做过 [N] 个复杂中后台和多端项目
-· 近一年用 Python 从零实现企业级多 Agent 执行平台 YokeAgent（个人开源项目，按生产标准：测试、CI、Trace、压测）
-· 熟悉 Agent 工程化：断点续跑、幂等、调度限流、沙箱、评测回归，每项都有代码和数据
-· 能独立完成从模型网关、后端、数据库到前端可视化和部署的全链路
+Product get(String id) {
+    return l1.get(id, k -> {                       // L1 没有才执行
+        Product p = redis.get("product:" + k);       // 查 L2
+        if (p == null) {
+            p = productMapper.selectById(k);         // 查 DB
+            redis.set("product:" + k, p, Duration.ofMinutes(10 + rand(5)));
+        }
+        return p;
+    });
+}
 
-专业技能
-· Agent：熟练 Agent Loop、Function Calling、MCP、LangGraph（Checkpoint / interrupt）、Multi-Agent
-· LLM 应用：熟练 RAG（混合检索、RRF、评测）、流式输出、模型网关与成本控制
-· 后端：熟练 Python、FastAPI、asyncio；熟悉 PostgreSQL（pgvector）、Redis、任务队列、Docker
-· 前端：熟练 React、TypeScript、Vue3、Taro，熟悉性能优化与工程化
-· 了解：[只写你真的了解原理的，比如 Kafka、K8s 基础]
-
-工作经历
-[公司]  [职位]  [起止时间]
-· [动词] + [技术] + [解决的问题] + [数字结果]
-· ……
-
-项目经历
-YokeAgent：企业级多 Agent 执行平台（个人开源项目）      [起止时间]  [仓库链接]
-技术栈：Python 3.12、FastAPI、LangGraph、PostgreSQL + pgvector、Redis、Docker、OpenTelemetry、React
-· 亮点 1（可靠性）：……
-· 亮点 2（工程化）：……
-· 亮点 3（效果 / 性能）：……
-YokeDev：跑在 YokeAgent 上的 AI 研发 Agent（第 277 天写）
-[工作中的代表项目]（第 278 天写数据）
-
-教育  [学校]  [专业]  [时间]
+// 收到广播后删除本实例的 L1
+@RedisListener(topic = "cache:evict")  // 伪代码：实际用 RedisMessageListenerContainer
+void onEvict(String key) { l1.invalidate(key); }
 ```
 
-**3. 技能分级用词**
+**示例代码**用逻辑时钟模拟：L1 容量 2（LRU），p1 被挤出 L1 后从 L2 拿回来；更新 p2 后三级都清掉，下一次读到新值；时间到 20 后 Redis 过期，重新查库。示例只有一个实例，`update` 里直接删本实例的 L1 来代替"广播"；真实多实例部署时要发 Pub/Sub 消息，每个实例订阅后各自删自己的 L1（见上面的参考代码）。7 次请求只读了 5 次库，是因为样本太少，真实热点数据的 L1 命中率通常在 90% 以上。
 
-| 写法 | 意思（面试官会按这个深度问） | 什么时候用 |
-| --- | --- | --- |
-| 精通 | 能讲源码、踩过所有坑、能教别人 | 基本不用，React 这种 7 年主栈也慎用 |
-| 熟练 | 能独立设计和实现，讲得清原理和取舍 | 做过里程碑、有代码和数据的 |
-| 熟悉 | 用过，能完成常见任务 | 项目里用到但不是你主导设计的 |
-| 了解 | 知道原理，没有生产经验 | 补过课但没上过线的 |
+**和前端的对比**：L1 像 React Query / SWR 在内存里的缓存，L2 像 Service Worker 或 HTTP 缓存，数据库就是源站。React Query 的 staleTime 对应 L1 的短 TTL，invalidateQueries 对应广播失效。
 
-**4. 关键词放在哪**：初筛按关键词匹配，所以 JD 高频词要**自然地**出现在求职意向、技能和项目亮点里（比如"基于 LangGraph Checkpoint 实现断点续跑"）。不要在简历里藏白色小字堆关键词，技术面试官一眼就能看出来。
-
-**5. 定制版怎么改**：平台版把调度、多租户、Trace、压测放前面；应用版把 RAG 评测、效果优化、前端体验放前面；AI 全栈版强调"一个人从前端到部署"。**只调顺序和措辞，不加没做过的东西**。
-
-**6. 格式**：导出 PDF，文件名 `姓名-AI Agent 开发-7年-武汉.pdf`；正文字号不小于 10.5pt；链接可点击；所有链接投递前点一遍；GitHub 上的项目描述和简历一致，面试官会去对。
-
-**今天的代码**：一个简历要点检查器，检查每条是否动词开头、有没有数字、有没有空话和"计划 / 准备"这种还没做到的事、有没有岗位关键词。6 条示例只有 2 条合格。它只能查格式，**内容是否真实只能靠你自己**。
-
-**面试这样答：**（题目：1 分钟自我介绍）我有 7 年多前端和全栈经验，主栈是 React 和 TypeScript，做过复杂中后台和多端项目。最近一年我系统转向 AI Agent 开发，用 Python 从零做了一个企业级多 Agent 执行平台 YokeAgent，重点做了工程化的部分：任务断点续跑和工具幂等、按租户公平调度、Docker 沙箱、全链路 Trace 和评测回归，在它上面又做了一个 AI 研发 Agent YokeDev，能把一个需求从方案走到测试通过、人工确认合并。我的优势是既能做 Agent 后端，也能做好执行过程可视化这类前端体验。
+**面试这样答：**"我们做了两级缓存：Caffeine 本地缓存放热点数据，Redis 放全量缓存，读的时候 L1 → L2 → DB 逐级查找并回填。本地缓存解决热点 key 打爆 Redis 单分片和网络开销的问题。一致性上，写操作先更新数据库再删 Redis，同时通过 Pub/Sub 广播所有实例删除本地缓存；L1 设 30 秒短 TTL 兜底，容量设上限防止 OOM。只有读多写少、能容忍秒级不一致的数据才进 L1，库存这类强一致数据不进。"
 
 ## 代码：一行一行敲
 
@@ -105,8 +86,8 @@ YokeDev：跑在 YokeAgent 上的 AI 研发 Agent（第 277 天写）
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day275_resume_lint.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `MultiLevelCache.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -117,189 +98,177 @@ node study-days/day.js 275 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day275_resume_lint.py
+java MultiLevelCache.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 5 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 10 | `def lint()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 4 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 简历要点检查器：每条项目经历要"动词开头 + 技术点 + 数字结果"，不写没做到的事
-import re
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 4～8 行
+#### 第 2 段 · 原文件第 3～14 行
 
-```python
-VERBS = ("设计", "实现", "搭建", "主导", "重构", "优化", "落地", "封装", "接入", "编写")
-WEAK = ("参与", "协助", "负责", "了解", "学习")  # 看不出你做了什么
-EMPTY = ("赋能", "抓手", "极致", "大幅", "显著")  # 没有信息量的形容词
-FUTURE = ("计划", "将会", "准备", "打算")  # 还没做到的不写进简历
-KEYWORDS = ("Agent", "RAG", "MCP", "LangGraph", "FastAPI", "Checkpoint", "Trace", "评测", "沙箱")
+```java
+// 多级缓存：L1 本地缓存（LRU，容量 2）→ L2 Redis（带 TTL）→ 数据库
+// 用逻辑时钟 now 代替真实时间，保证输出确定
+public class MultiLevelCache {
+    static int now = 0;
+    static int dbReads = 0;
+    static final Map<String, String> db = new HashMap<>(Map.of("p1", "iPhone", "p2", "MacBook", "p3", "AirPods"));
+    // LinkedHashMap 第三个参数 true = 按访问顺序排序，超过容量淘汰最久没用的
+    static final Map<String, String> l1 = new LinkedHashMap<>(16, 0.75f, true) {
+        protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 2; }
+    };
+    record Entry(String value, int expireAt) {}
+    static final Map<String, Entry> l2 = new HashMap<>();
 ```
 
-#### 第 3 段 · 原文件第 10～22 行
+#### 第 3 段 · 原文件第 16～26 行
 
-```python
-def lint(line: str) -> list[str]:
-    problems = []
-    if not line.startswith(VERBS):
-        problems.append("不是动词开头" + ("（弱动词）" if line.startswith(WEAK) else ""))
-    if not re.search(r"\d", line):
-        problems.append("没有数字")
-    if hits := [w for w in EMPTY + FUTURE if w in line]:
-        problems.append(f"空话/未完成: {hits}")
-    if len(line) > 70:
-        problems.append(f"太长 {len(line)} 字（建议 ≤ 70）")
-    if not any(k in line for k in KEYWORDS):
-        problems.append("没有岗位关键词")
-    return problems
+```java
+    static String get(String key) {
+        String v = l1.get(key);
+        if (v != null) return v + " ← L1 本地";
+        Entry e = l2.get(key);
+        if (e != null && e.expireAt() > now) { l1.put(key, e.value()); return e.value() + " ← L2 Redis（回填 L1）"; }
+        dbReads++;
+        v = db.get(key);
+        l2.put(key, new Entry(v, now + 10));     // Redis TTL = 10 个时间单位
+        l1.put(key, v);
+        return v + " ← DB（回填 L2、L1）";
+    }
 ```
 
-#### 第 4 段 · 原文件第 24～39 行
+#### 第 4 段 · 原文件第 28～34 行
 
-```python
-bullets = [
-    "负责 YokeAgent 平台的开发，大幅提升了研发效率",
-    "设计 Agent Runtime 的步数、token、超时三道闸和死循环检测，5 类停止条件全部有测试覆盖",
-    "实现基于 LangGraph Checkpoint 的断点续跑，进程被杀后从最后一步恢复，已执行工具不重复",
-    "计划接入 K8s 做弹性伸缩",
-    "搭建 30 题 Agent 评测集并接入 CI，成功率下降超过 5% 时阻止合并",
-    "参与前端页面开发",
-]
-total = 0
-for i, b in enumerate(bullets, 1):
-    probs = lint(b)
-    total += not probs
-    print(f"{i}. {'✅' if not probs else '❌'} {b}")
-    for p in probs:
-        print(f"     - {p}")
-print(f"合格 {total}/{len(bullets)} 条")
+```java
+    // 更新：先写库，再删 Redis，再广播让所有实例删本地缓存（模拟 Redis Pub/Sub）
+    static void update(String key, String value) {
+        db.put(key, value);
+        l2.remove(key);
+        l1.remove(key);
+        System.out.println("[更新] " + key + " → " + value + "，已删 L2 并广播删除 L1");
+    }
+```
+
+#### 第 5 段 · 原文件第 36～46 行
+
+```java
+    public static void main(String[] args) {
+        String[] reqs = {"p1", "p1", "p2", "p3", "p1"};
+        for (String k : reqs) { now++; System.out.println("t=" + now + " get " + k + " = " + get(k)); }
+        update("p2", "MacBook Pro");
+        now++; System.out.println("t=" + now + " get p2 = " + get("p2"));
+        now = 20;  // 时间流逝，Redis 里的数据过期，L1 也被清空（模拟本地缓存过期）
+        l1.clear();
+        System.out.println("t=" + now + " get p3 = " + get("p3"));
+        System.out.println("数据库共被读 " + dbReads + " 次，总请求 7 次");
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-1. ❌ 负责 YokeAgent 平台的开发，大幅提升了研发效率
-     - 不是动词开头（弱动词）
-     - 没有数字
-     - 空话/未完成: ['大幅']
-2. ✅ 设计 Agent Runtime 的步数、token、超时三道闸和死循环检测，5 类停止条件全部有测试覆盖
-3. ❌ 实现基于 LangGraph Checkpoint 的断点续跑，进程被杀后从最后一步恢复，已执行工具不重复
-     - 没有数字
-4. ❌ 计划接入 K8s 做弹性伸缩
-     - 不是动词开头
-     - 空话/未完成: ['计划']
-     - 没有岗位关键词
-5. ✅ 搭建 30 题 Agent 评测集并接入 CI，成功率下降超过 5% 时阻止合并
-6. ❌ 参与前端页面开发
-     - 不是动词开头（弱动词）
-     - 没有数字
-     - 没有岗位关键词
-合格 2/6 条
+t=1 get p1 = iPhone ← DB（回填 L2、L1）
+t=2 get p1 = iPhone ← L1 本地
+t=3 get p2 = MacBook ← DB（回填 L2、L1）
+t=4 get p3 = AirPods ← DB（回填 L2、L1）
+t=5 get p1 = iPhone ← L2 Redis（回填 L1）
+[更新] p2 → MacBook Pro，已删 L2 并广播删除 L1
+t=6 get p2 = MacBook Pro ← DB（回填 L2、L1）
+t=20 get p3 = AirPods ← DB（回填 L2、L1）
+数据库共被读 5 次，总请求 7 次
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# 第 3 条"实现基于 LangGraph Checkpoint 的断点续跑……"为什么不合格？
-```
+L1 容量 2（LRU），依次访问 p1、p2、p3、p1。最后一次 p1 从哪里拿到？
 
-- A. 不是动词开头
-- B. 没有数字
-- C. 没有岗位关键词
+- A. L1 本地缓存
+- B. L2 Redis（p1 已被挤出 L1）
+- C. 数据库
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。动词开头、有 LangGraph / Checkpoint 关键词，但没有任何数字。可以补上"恢复测试 N 个场景全部通过"这类真实数据。
+**正确答案：B**。访问 p3 时 L1 已满，淘汰最久没用的 p1。p1 还在 Redis 里，所以从 L2 拿到并回填 L1。
 
 </details>
 
 ### 2. 先作答
 
-# 6 条示例里合格的有几条？
+服务部署了 4 台实例，都有本地缓存。更新商品后只删了 Redis，会怎样？
 
-- A. 1
-- B. 2
-- C. 3
+- A. 所有实例马上读到新值
+- B. 其他实例的本地缓存还是旧值，直到 TTL 过期
+- C. Redis 会自动通知各实例
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。只有第 2 条（三道闸 + 5 类停止条件）和第 5 条（30 题评测集 + 5% 阈值）合格。
+**正确答案：B**。本地缓存是进程内的，Redis 不知道它的存在。要靠 Pub/Sub / MQ 广播删除，并用短 TTL 兜底。
 
 </details>
 
 ### 3. 先作答
 
-你用 LangGraph 做过 2 个里程碑，能讲清 Checkpoint 和 interrupt 的原理，技能里应该写？
+下面哪种数据最不适合放进本地缓存？
 
-- A. 精通 LangGraph
-- B. 熟练 LangGraph
-- C. 了解 LangGraph
+- A. 商品详情
+- B. 城市字典
+- C. 账户余额
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。能独立设计实现、讲清原理和取舍，写"熟练"；"精通"会招来源码级追问。
+**正确答案：C**。余额要求强一致，多实例的本地副本无法实时同步，读到旧余额会出资损。
 
 </details>
 
 ### 4. 先作答
 
-下面哪句最适合写进简历？
+本地缓存不设 maximumSize，最可能出什么问题？
 
-- A. 负责 Agent 平台开发，大幅提升效率
-- B. 计划接入 K8s 实现弹性伸缩
-- C. 设计按租户公平调度，单租户提交 100 个任务时其他租户不被饿死（有并发测试）
+- A. 命中率变低
+- B. 缓存越积越多，最终 OOM 或频繁 Full GC
+- C. 读到脏数据
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。动词开头、具体技术、可验证的结果；前两句一个是空话，一个是没做到的事。
+**正确答案：B**。本地缓存占用的是 JVM 堆，没有上限就会无限增长。一定要设容量上限和过期时间。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 社招简历的结构？</summary>
+<details><summary>1. 为什么有 Redis 还要加本地缓存？</summary>
 
-头部 → 求职意向 → 个人优势 → 专业技能（分级）→ 工作经历 → 项目经历 → 教育，2 页以内。
-
-</details>
-
-<details><summary>2. 一条合格的简历要点长什么样？</summary>
-
-动词开头 + 做了什么技术 + 解决什么问题 + 数字结果，且是已经做到、能拿出证据的事。
+热点 key 会打爆 Redis 单分片，且每次都有网络和序列化开销；本地缓存放最热的数据，纳秒级访问，Redis 压力下降一个数量级。
 
 </details>
 
-<details><summary>3. 转型的简历怎么定位？</summary>
+<details><summary>2. 多级缓存怎么保证一致性？</summary>
 
-7 年前端 / 全栈 + 一年 Agent 平台深度实践，强调全链路能力，项目注明个人开源项目、按生产标准实现。
+先更新 DB 再删 Redis，再用 Pub/Sub / MQ（或 Canal 订阅 binlog）广播删除各实例本地缓存；本地缓存设短 TTL 兜底。
 
 </details>
 
 ## 动手任务
 
-① 按模板写出主简历初稿（Markdown 或飞书文档都行），个人优势 3～4 条、技能分级、YokeAgent 项目 3 条亮点先写草稿；② 把你所有的简历要点粘进今天代码的 `bullets`，跑检查器，把不合格的全部改到合格（没有数字的，去项目里找真实数据，找不到就删掉）；③ 对照第 274 天的高频要求，确认每个高频关键词在简历里至少出现一次。交付：简历初稿 + 检查器全绿的输出。
+改造示例代码：① 把 L1 容量改成 3，预测并验证 7 次请求的数据库读取次数 ② 增加 `l1Hits / l2Hits` 两个计数器，最后打印各级命中率 ③ 模拟"广播丢失"：update 时不删 L1，观察读到的值，写一句话说明为什么要有短 TTL 兜底。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-这是我的 AI Agent 开发岗简历初稿（粘贴全文）和目标 JD 的高频要求（粘贴）。请你扮演一位武汉大厂的技术面试官，先用 15 秒快速浏览，告诉我你第一眼记住了什么、没记住什么；然后逐条挑出你会追问的句子，说明你会怎么问，但不要替我改写。最后指出哪些表述可能"写得比实际做到的多"，让我自己判断要不要改。
+我在学多级缓存（Caffeine + Redis）。请你出 3 个场景题让我判断数据会不会不一致、脏多久、怎么修复，例如"广播消息丢了""先删缓存后更新数据库""Redis 主从切换"。一次一题，我答完你再点评，不要先给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 275 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

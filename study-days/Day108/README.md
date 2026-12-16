@@ -1,21 +1,21 @@
-# Day 108 · AI 应用的错误处理与降级体验
+# Day 108 · 混合检索 BM25 + 向量
 
-> 第 16 周 · AI 全栈整合 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-03-31（周三） ｜ 类型：课程日
+> 第 16 周 · 企业级 RAG 原理 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-04-07（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能把 AI 应用的错误分类成"可重试 / 不可重试 / 需要降级"，设计主模型 → 备用模型 → 缓存 → 只给检索结果的降级阶梯，并给前端统一的错误结构
+**今天学完你要能做到**：能手写 BM25 和 RRF 融合，说清为什么要混合检索、为什么要重排
 
-**为什么值得学**：大模型接口慢、贵、不稳定，上游一抖整个产品就不可用；面试官很爱问"模型挂了你的产品怎么办"，能讲出降级阶梯和用户体验细节的人很少
+**为什么值得学**：纯向量检索在专有名词、错误码上经常翻车；"混合检索 + 重排"是 RAG 优化的标准答案，也是你 M6 项目的亮点
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. AI 应用的降级阶梯？
-2. 哪些错误不应该重试？
-3. 前端统一错误结构有哪些字段？
+1. 为什么要混合检索？
+2. RRF 是什么？为什么用它？
+3. 双塔和交叉编码器的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,62 +23,52 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 错误分类 | 按原因把错误分成超时、限流、上下文超长、内容拦截、鉴权失败等，每类有固定的处理方式 |
-| 降级阶梯 | 主路径失败后按顺序尝试更便宜或更保守的方案，直到给出一个可用结果 |
-| 部分成功 | 流式输出到一半失败，已生成的内容保留并标记，用户可以继续或重试 |
-| 统一错误结构 | 后端返回 code（给程序判断）+ message（给人看）+ action（前端显示什么按钮） |
-| 重试预算 | 一次请求最多重试几次、最多花多少时间，超了就降级，防止重试把上游打得更挂 |
+| 余弦相似度 | 两个向量夹角的余弦，越接近 1 越像，见第 106 天 |
+| 量纲 | 分数的取值范围和单位，BM25 无上限，余弦在 -1～1 |
+| IDF | 逆文档频率：越少文档包含的词权重越高 |
+| 交叉编码器 | 把问题和文档拼一起送进模型打分，准但慢 |
+| ts_rank | PostgreSQL 全文检索的相关度打分函数 |
+| <=> | pgvector 的余弦距离运算符，越小越像，见第 106 天 |
+| ROW_NUMBER() OVER | 窗口函数：按指定顺序给每行编名次 1、2、3 |
 
-**结论**：AI 应用的错误处理 = **先分类，再决定重试、降级还是直接告诉用户**。能重试的（超时、限流、5xx）走第 72～73 天的重试和 Fallback；换模型也没用的（内容拦截、上下文超长）立刻返回明确提示；全部失败时宁可给"相关原文"，也不要给一个空白页。前端拿到的永远是统一结构，用户永远知道下一步能做什么。
+结论：**向量检索懂"意思"，关键词检索懂"字面"，两个一起用再精排**，是目前 RAG 检索的主流做法。
 
-**1. 错误分类表（今天代码的 classify）**
+|  | 关键词检索 BM25 | 向量检索 |
+| --- | --- | --- |
+| 擅长 | 专有名词、型号、错误码、人名，比如"HikariCP""ORA-00942" | 同义词、口语化表达，比如"连接不够用"≈"连接池耗尽" |
+| 不擅长 | 换个说法就搜不到 | 精确字面匹配，罕见词向量学得不好 |
+| 实现 | ES、PostgreSQL 全文检索 | pgvector、Milvus、ES 向量字段 |
 
-| 错误 | 典型原因 | 后端处理 | 用户看到 |
-| --- | --- | --- | --- |
-| 超时 | 上游慢、输出太长 | 按重试预算重试，再切备用模型 | "回答生成超时了" + 重试按钮 |
-| 429 限流 | 超过厂商 RPM / TPM，或自己的配额 | 读 Retry-After 退避；自己的配额超了不重试 | 倒计时后自动重试 |
-| 上下文超长 | 历史或检索资料太多 | 不重试，触发摘要压缩（第 100 天） | "已开启新会话并带上摘要" |
-| 内容拦截 | 厂商安全策略或自己的审核 | 不重试、不换模型，记审计日志 | "这个问题暂时无法回答" |
-| 鉴权失败 | API Key 失效、欠费 | 立刻告警，切备用厂商 | "服务暂时不可用"，**不暴露 Key 的问题** |
-| 流中断 | 上游连接被重置 | 保留部分内容，状态 failed（第 106 天） | 已生成内容 + "继续生成" |
+**BM25 的三个直觉**（不用背公式）：
 
-**2. 降级阶梯（今天代码的 answer）**
+- **词频有上限**：一个词在文档里出现越多越相关，但出现 10 次不会比 3 次好太多（参数 k1 控制饱和速度）。
+- **稀有词更值钱**（IDF）：所有文档都有的"的""最大"权重低，只有一篇有的"HikariCP"权重高。今天的代码里 d1 因为命中 HikariCP 排第一。
+- **长文档要惩罚**（参数 b）：长文档天然包含更多词，要按长度做归一化。
 
-1. **主模型**：效果最好。
-2. **备用模型**：另一家厂商或同厂商的小模型，第 73 天的 Fallback。
-3. **缓存**：第 74 天的精确缓存或语义缓存，命中就直接给，标注"来自历史回答"。
-4. **只给检索结果**：模型全挂了，RAG 的检索还能用，把最相关的原文片段和出处直接给用户。对知识库产品来说，这比报错有用得多。
-5. **友好报错**：以上都不行，给明确的原因和下一步（重试 / 稍后再来 / 联系管理员）。
+**怎么融合两路结果**：BM25 分数可能是 2.3（今天代码里 d1 是 2.317），余弦最多是 1，量纲不同，直接相加不行。常用 **RRF（倒数排名融合）**：只看名次，每路贡献 `1 / (k + 名次)`，k 通常取 60。两路都排前面的文档得分最高。优点是不用调权重、对分数分布不敏感；也可以先把分数归一化再加权求和，但要调参。
 
-每一步降级都记进 `trail`，写入日志和 Trace，用来统计**降级率**（比如"过去 1 小时 12% 的请求走了备用模型"），超过阈值就告警。注意不可重试的错误要**立刻停在阶梯上**：今天的"内容被拦截"没有去试备用模型，因为换个模型绕过安全策略本身就有合规风险。
+**为什么还要重排（Rerank）**：
 
-**3. 用户体验细节**
+|  | 双塔（Embedding） | 交叉编码器（Rerank 模型） |
+| --- | --- | --- |
+| 怎么算 | 问题、文档**分别**算向量再比 | 问题和文档**拼在一起**输入模型打分 |
+| 准确度 | 一般 | 高，能看到词与词之间的关系 |
+| 速度 | 快，文档向量可以提前算好 | 慢，每对都要现算 |
+| 用法 | 粗召回，从百万条里找 Top-50 | 精排，把 Top-50 重排后取 Top-5 |
 
-- **首 token 前别让用户干等**：先发 status 事件（"正在检索 3 个知识库…"），超过 10 秒还没首 token，提示"比平时慢一些"。
-- **重试要幂等**：重试按钮带原 message_id，后端复用同一条占位消息，不产生重复的消息和计费。
-- **部分内容保留**：流中断时已显示的内容不要清空，旁边显示"回答不完整"和"继续生成"。
-- **限流给倒计时**：比"请稍后再试"好得多，前端按 Retry-After 倒计时后自动重试一次。
-- **没有依据就说没有**：检索不到相关资料时，明确说"知识库里没有找到"，不要让模型硬编（第 95 天的失败模式）。
-- **渲染层兜底**：Markdown 渲染出错用 ErrorBoundary 降级成纯文本，不要让一段奇怪的输出把整个页面搞白屏。
-
-**4. 统一错误结构**
+所以标准链路是：**多路召回（各取 Top-20～50）→ RRF 融合去重 → Rerank 精排 → 取 Top-3～5 拼进 Prompt**。Rerank 还可以设分数阈值，都不相关时让模型回答"不知道"，减少幻觉。Rerank 会增加一两百毫秒延迟和费用，要在评估集上确认收益。
 
 ```
-// 后端（HTTP 错误响应体和 SSE error 事件用同一个结构）
-{"code": "RATE_LIMITED", "message": "请求太多，请 8 秒后再试", "action": "countdown",
- "retryable": true, "retry_after": 8, "request_id": "req_9f2c"}
-
-// 前端：一张表把 action 映射成组件，code 用来埋点和多语言
-const ACTIONS = { retry: RetryButton, countdown: Countdown, new_chat: NewChatButton, none: null };
+-- PostgreSQL 一条 SQL 里同时做两路召回（示意）
+WITH kw AS (SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank(tsv, q) DESC) AS r
+            FROM chunk, plainto_tsquery('simple', :text) q WHERE tsv @@ q LIMIT 20),
+     vec AS (SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> :vec) AS r
+            FROM chunk ORDER BY embedding <=> :vec LIMIT 20)
+SELECT id, SUM(1.0 / (60 + r)) AS rrf FROM (SELECT * FROM kw UNION ALL SELECT * FROM vec) t
+GROUP BY id ORDER BY rrf DESC LIMIT 20;
 ```
 
-`request_id` 一定要带上：用户截图反馈时，你能直接在日志和 Trace 里找到这次请求。
-
-**5. 不要做的事**：把上游原始报错（可能带 Key 前缀、内部地址）直接透传给前端；无限重试；吞掉错误返回空字符串；所有错误都显示"网络错误"。
-
-**在 YokeAgent 里**：模型网关负责分类和 Fallback，对话服务负责缓存和"只给检索结果"这两级降级，前端只认统一错误结构。Agent 场景还多一种：工具失败要把错误回传给模型让它换个方法（第 66 天），而不是直接报错给用户。
-
-**面试这样答：**我先把错误分类：超时、限流、5xx 可以重试，按重试预算重试后切备用模型；内容拦截、上下文超长换模型也没用，直接给明确提示；Key 失效立刻告警但不对用户暴露。降级阶梯是主模型、备用模型、缓存、只返回检索原文，最后才是友好报错，每一步写进 trail 统计降级率。前端只认统一的 code、message、action 结构，限流显示倒计时，流中断保留已生成内容，重试带原 message_id 保证幂等。
+**面试这样答：**纯向量检索对专有名词和错误码不敏感，纯关键词检索不懂同义词，所以我们做混合检索：BM25 和向量两路各召回 Top-20，用 RRF 按名次融合，避免两种分数量纲不同的问题；再用交叉编码器 Rerank 精排取 Top-5，并设分数阈值，都不相关就拒答。双塔模型负责从海量数据里快速粗召回，交叉编码器负责在少量候选上精排，兼顾速度和准确度。上线前用评估集对比，确认命中率提升后再开启。
 
 ## 代码：一行一行敲
 
@@ -87,8 +77,8 @@ const ACTIONS = { retry: RetryButton, countdown: Countdown, new_chat: NewChatBut
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day108_degrade.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `HybridSearch.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -99,246 +89,228 @@ node study-days/day.js 108 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day108_degrade.py
+java HybridSearch.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 6 | `class LLMError` |
-| 7 | `def __init__()` |
-| 13 | `class UserError` |
-| 20 | `def classify()` |
-| 31 | `def provider()` |
-| 32 | `def call()` |
-| 45 | `def answer()` |
-| 71 | `def main()` |
 
 ### 分段参考（共 10 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～2 行
 
-```python
-# AI 应用的错误分类 + 降级阶梯：主模型 → 备用模型 → 缓存 → 只给检索结果 → 友好报错
-import asyncio
-from dataclasses import dataclass
+```java
+import java.util.*;
+import java.util.stream.*;
 ```
 
-#### 第 2 段 · 原文件第 6～9 行
+#### 第 2 段 · 原文件第 4～13 行
 
-```python
-class LLMError(Exception):
-    def __init__(self, kind: str, status: int = 0, retry_after: int = 0) -> None:
-        super().__init__(kind)
-        self.kind, self.status, self.retry_after = kind, status, retry_after
-```
-
-#### 第 3 段 · 原文件第 12～17 行
-
-```python
-@dataclass
-class UserError:  # 返回给前端的统一错误结构：code 给程序判断，message 给人看，action 决定按钮
-    code: str
-    message: str
-    action: str
-    retryable: bool
-```
-
-#### 第 4 段 · 原文件第 20～28 行
-
-```python
-def classify(e: LLMError) -> UserError:
-    table = {
-        "timeout": UserError("LLM_TIMEOUT", "回答生成超时了", "retry", True),
-        "rate_limit": UserError("RATE_LIMITED", f"请求太多，请 {e.retry_after} 秒后再试", "countdown", True),
-        "context_too_long": UserError("CONTEXT_TOO_LONG", "对话太长了，已为你开启新会话并带上摘要", "new_chat", False),
-        "content_filter": UserError("CONTENT_BLOCKED", "这个问题暂时无法回答", "none", False),
-        "auth": UserError("SERVICE_UNAVAILABLE", "服务暂时不可用，我们已收到告警", "none", False),  # 不把"Key 失效"暴露给用户
+```java
+// 混合检索：BM25（关键词）+ 向量（语义）两路召回，用 RRF 按名次融合
+public class HybridSearch {
+    // 文档已分好词（中文真实项目用 IK / jieba 分词，或直接用 ES / PG 全文检索）
+    static final Map<String, String> DOCS = new LinkedHashMap<>();
+    static {
+        DOCS.put("d1", "HikariCP 连接池 默认 最大 连接数 是 10");
+        DOCS.put("d2", "数据库 连接 不够用 时 请求 会 排队 等待 超时");
+        DOCS.put("d3", "线程池 核心 线程数 与 最大 线程数 的 区别");
+        DOCS.put("d4", "MySQL 最大 连接数 max_connections 默认 151");
     }
-    return table.get(e.kind, UserError("UNKNOWN", "出了点问题，请稍后再试", "retry", True))
 ```
 
-#### 第 5 段 · 原文件第 31～38 行
+#### 第 3 段 · 原文件第 15～30 行
 
-```python
-def provider(name: str, script: dict[str, str]):
-    async def call(question: str) -> str:
-        await asyncio.sleep(0)
-        outcome = script.get(name, "ok")
-        if outcome != "ok":
-            raise LLMError(outcome, retry_after=8 if outcome == "rate_limit" else 0)
-        return f"[{name}] 发票 30 天内提交"
-    return call
+```java
+    // BM25：词在本文出现越多越相关（有上限 k1），越稀有的词权重越高（IDF），长文档要惩罚（b）
+    static Map<String, Double> bm25(String query) {
+        double k1 = 1.2, b = 0.75;
+        Map<String, List<String>> tokens = new LinkedHashMap<>();
+        DOCS.forEach((id, text) -> tokens.put(id, List.of(text.split(" "))));
+        double avgLen = tokens.values().stream().mapToInt(List::size).average().orElse(1);
+        int n = DOCS.size();
+        Map<String, Double> scores = new LinkedHashMap<>();
+        for (var e : tokens.entrySet()) {
+            double s = 0;
+            for (String q : query.split(" ")) {
+                long tf = e.getValue().stream().filter(q::equals).count();
+                long df = tokens.values().stream().filter(t -> t.contains(q)).count();
+                double idf = Math.log(1 + (n - df + 0.5) / (df + 0.5));
+                s += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * e.getValue().size() / avgLen));
+            }
 ```
 
-#### 第 6 段 · 原文件第 41～42 行
+#### 第 4 段 · 原文件第 31～34 行
 
-```python
-CACHE = {"发票多久内报销？": "[缓存] 发票 30 天内提交"}
-DOCS = ["《报销制度》第 3 条：发票应在开具后 30 天内提交"]
+```java
+            if (s > 0) scores.put(e.getKey(), s);
+        }
+        return scores;
+    }
 ```
 
-#### 第 7 段 · 原文件第 45～59 行
+#### 第 5 段 · 原文件第 36～39 行
 
-```python
-async def answer(question: str, script: dict[str, str]) -> dict:
-    trail: list[str] = []  # 记录走过的降级路径，写进日志和 Trace
-    for name in ("gpt-main", "qwen-backup"):
-        try:
-            return {"text": await provider(name, script)(question), "degraded": bool(trail), "trail": trail}
-        except LLMError as e:
-            err = classify(e)
-            trail.append(f"{name}:{e.kind}")
-            if not err.retryable:  # 内容拦截、上下文超长换模型也没用，直接告诉用户
-                return {"error": err.__dict__, "trail": trail}
-    if question in CACHE:
-        return {"text": CACHE[question], "degraded": True, "trail": trail + ["cache:hit"]}
-    if DOCS:
-        return {"text": "模型繁忙，先给你相关原文：" + DOCS[0], "degraded": True, "trail": trail + ["retrieval_only"]}
-    return {"error": classify(LLMError("timeout")).__dict__, "trail": trail}
+```java
+    static List<String> rank(Map<String, Double> scores) {
+        return scores.entrySet().stream().sorted(Map.Entry.<String, Double>comparingByValue().reversed())
+            .map(Map.Entry::getKey).limit(3).collect(Collectors.toList()); // 每路只取 Top-3
+    }
 ```
 
-#### 第 8 段 · 原文件第 62～68 行
+#### 第 6 段 · 原文件第 41～47 行
 
-```python
-SCENARIOS = {
-    "一切正常": ("发票多久内报销？", {}),
-    "主模型超时": ("发票多久内报销？", {"gpt-main": "timeout"}),
-    "两家都限流，命中缓存": ("发票多久内报销？", {"gpt-main": "rate_limit", "qwen-backup": "rate_limit"}),
-    "两家都挂，没有缓存": ("丢了发票怎么办？", {"gpt-main": "timeout", "qwen-backup": "timeout"}),
-    "内容被拦截": ("发票多久内报销？", {"gpt-main": "content_filter"}),
+```java
+    // RRF：只看名次不看分数，score = Σ 1 / (k + 名次)，k 一般取 60
+    static Map<String, Double> rrf(List<List<String>> rankings, int k) {
+        Map<String, Double> fused = new HashMap<>();
+        for (List<String> r : rankings)
+            for (int i = 0; i < r.size(); i++) fused.merge(r.get(i), 1.0 / (k + i + 1), Double::sum);
+        return fused;
+    }
+```
+
+#### 第 7 段 · 原文件第 49～54 行
+
+```java
+    public static void main(String[] args) {
+        String query = "HikariCP 最大 连接数";
+        Map<String, Double> kw = bm25(query);
+        List<String> kwRank = rank(kw);
+        System.out.println("BM25 排名：");
+        kwRank.forEach(id -> System.out.printf("  %s %.3f  %s%n", id, kw.get(id), DOCS.get(id)));
+```
+
+#### 第 8 段 · 原文件第 56～59 行
+
+```java
+        // 向量路：假设 Embedding 余弦得分如下（真实项目来自向量库），语义上 d2 也很相关
+        Map<String, Double> vec = Map.of("d2", 0.86, "d1", 0.81, "d4", 0.74, "d3", 0.52);
+        List<String> vecRank = rank(vec);
+        System.out.println("向量排名：" + vecRank);
+```
+
+#### 第 9 段 · 原文件第 61～66 行
+
+```java
+        // 两路分数量纲不同（本例 d1 的 BM25 是 2.317，余弦最多是 1），不能直接相加，所以用名次融合
+        Map<String, Double> fused = rrf(List.of(kwRank, vecRank), 60);
+        System.out.println("RRF 融合：");
+        List<String> candidates = fused.entrySet().stream().sorted(Map.Entry.<String, Double>comparingByValue().reversed())
+            .map(Map.Entry::getKey).toList();
+        candidates.forEach(id -> System.out.printf("  %s %.5f%n", id, fused.get(id)));
+```
+
+#### 第 10 段 · 原文件第 68～73 行
+
+```java
+        // 精排：把"问题 + 候选文档"成对交给 Rerank 模型打分（这里用固定分数模拟），取前 2 条进 Prompt
+        Map<String, Double> rerank = Map.of("d1", 0.97, "d4", 0.41, "d2", 0.63, "d3", 0.05);
+        System.out.println("Rerank 后进 Prompt：" + candidates.stream()
+            .sorted(Comparator.comparingDouble((String id) -> rerank.get(id)).reversed()).limit(2).toList());
+    }
 }
-```
-
-#### 第 9 段 · 原文件第 71～77 行
-
-```python
-async def main() -> None:
-    for label, (q, script) in SCENARIOS.items():
-        r = await answer(q, script)
-        shown = r.get("text") or f"{r['error']['code']} / {r['error']['message']} / 按钮={r['error']['action']}"
-        print(f"{label}：{shown}\n  降级={r.get('degraded', False)} 路径={r['trail']}")
-    print("限流提示:", classify(LLMError("rate_limit", 429, retry_after=8)).message)
-    print("Key 失效时用户看到:", classify(LLMError("auth", 401)).message)
-```
-
-#### 第 10 段 · 原文件第 80 行
-
-```python
-asyncio.run(main())
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-一切正常：[gpt-main] 发票 30 天内提交
-  降级=False 路径=[]
-主模型超时：[qwen-backup] 发票 30 天内提交
-  降级=True 路径=['gpt-main:timeout']
-两家都限流，命中缓存：[缓存] 发票 30 天内提交
-  降级=True 路径=['gpt-main:rate_limit', 'qwen-backup:rate_limit', 'cache:hit']
-两家都挂，没有缓存：模型繁忙，先给你相关原文：《报销制度》第 3 条：发票应在开具后 30 天内提交
-  降级=True 路径=['gpt-main:timeout', 'qwen-backup:timeout', 'retrieval_only']
-内容被拦截：CONTENT_BLOCKED / 这个问题暂时无法回答 / 按钮=none
-  降级=False 路径=['gpt-main:content_filter']
-限流提示: 请求太多，请 8 秒后再试
-Key 失效时用户看到: 服务暂时不可用，我们已收到告警
+BM25 排名：
+  d1 2.317  HikariCP 连接池 默认 最大 连接数 是 10
+  d4 1.143  MySQL 最大 连接数 max_connections 默认 151
+  d3 0.347  线程池 核心 线程数 与 最大 线程数 的 区别
+向量排名：[d2, d1, d4]
+RRF 融合：
+  d1 0.03252
+  d4 0.03200
+  d2 0.01639
+  d3 0.01587
+Rerank 后进 Prompt：[d1, d2]
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# 场景："两家都限流，命中缓存"
-print(r["trail"])
-```
+用户搜错误码"ORA-00942"，哪路检索更可能找到？
 
-- A. ['gpt-main:rate_limit', 'qwen-backup:rate_limit', 'cache:hit']
-- B. ['cache:hit']
-- C. ['gpt-main:rate_limit']
+- A. 向量检索
+- B. BM25 关键词检索
+- C. 两者一样
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。两家模型都返回限流（可重试，所以继续往下走），最后命中缓存，trail 记录了完整的降级路径。
+**正确答案：B**。错误码是罕见的精确字面，向量模型学得不好，关键词检索最擅长。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# 场景："内容被拦截"
-# 为什么没有去试 qwen-backup？
-```
+BM25 分数是 2.3，余弦是 0.86，为什么不直接相加融合？
 
-- A. 备用模型也挂了
-- B. content_filter 被分类为不可重试，立刻返回明确提示
-- C. 代码写错了
+- A. 量纲不同，BM25 会压倒向量分
+- B. 相加太慢
+- C. Java 不支持 double 相加
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。换个模型绕过内容安全策略不仅没意义，还有合规风险，所以不可重试的错误立刻停止。
+**正确答案：A**。分数范围不同，直接相加等于让一路说了算。RRF 只看名次，回避了这个问题。
 
 </details>
 
 ### 3. 先作答
 
-print("Key 失效时用户看到:", classify(LLMError("auth", 401)).message)
+RRF 中 k = 60，文档在两路都排第 1，得分是？
 
-- A. Key 失效时用户看到: 401
-- B. Key 失效时用户看到: API Key 无效，请检查配置
-- C. Key 失效时用户看到: 服务暂时不可用，我们已收到告警
+- A. 2 / 61
+- B. 1 / 61
+- C. 2 / 60
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。Key 的问题是内部问题，对用户只说服务暂不可用，同时立刻告警给运维。
+**正确答案：A**。每路贡献 1 / (60 + 1)，两路相加是 2 / 61，约 0.0328。
 
 </details>
 
 ### 4. 先作答
 
-主模型和备用模型都挂了，没有缓存，知识库问答产品最好的做法是？
+为什么不直接用 Rerank 模型对全库百万条文档排序？
 
-- A. 把检索到的最相关原文和出处直接返回，并说明模型繁忙
-- B. 无限重试直到成功
-- C. 显示"网络错误"
+- A. Rerank 不准
+- B. 交叉编码器每对都要现算，百万条太慢太贵
+- C. Rerank 不支持中文
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。检索不依赖大模型，"只给检索结果"是知识库产品很实用的一级降级。
+**正确答案：B**。交叉编码器准但慢，只适合在粗召回后的几十条候选上精排。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. AI 应用的降级阶梯？</summary>
+<details><summary>1. 为什么要混合检索？</summary>
 
-主模型 → 备用模型 → 缓存（精确 / 语义）→ 只返回检索原文 → 友好报错；每一步记 trail，统计降级率并告警。
-
-</details>
-
-<details><summary>2. 哪些错误不应该重试？</summary>
-
-内容拦截、上下文超长、自己的配额用完、请求参数错误；换模型也没用，直接给用户明确提示和下一步。
+向量检索懂语义但对专有名词、错误码不敏感；BM25 擅长字面匹配但不懂同义词。两路互补，用 RRF 融合。
 
 </details>
 
-<details><summary>3. 前端统一错误结构有哪些字段？</summary>
+<details><summary>2. RRF 是什么？为什么用它？</summary>
 
-code（程序判断、埋点）、message（给人看）、action（显示什么按钮）、retryable、retry_after、request_id（排查用）。
+倒数排名融合，每路贡献 1/(k+名次)，k 常取 60；只看名次不看分数，不受两路分数量纲不同影响，也不用调权重。
+
+</details>
+
+<details><summary>3. 双塔和交叉编码器的区别？</summary>
+
+双塔分别编码问题和文档，快、可预计算，用于粗召回；交叉编码器把两者拼在一起打分，准但慢，用于对少量候选精排。
 
 </details>
 
 ## 动手任务
 
-在今天的代码上：① 加一个"上下文超长"场景，确认它不走备用模型；② 给 `answer` 加重试预算：同一个模型遇到 timeout 最多重试 1 次再切下一个，trail 里能看到 `gpt-main:timeout` 出现两次；③ 给返回结果加 `request_id`（用传入的固定字符串，保持输出确定）。交付：代码 + 输出。
+改造 `HybridSearch.java`：① 实现"分数归一化后加权求和"的融合方式（min-max 归一化，BM25 权重 0.3、向量 0.7），和 RRF 结果对比打印；② 把 Rerank 阈值设为 0.5，低于阈值的候选丢掉，如果一个都不剩就打印"知识库中没有相关内容"。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 AI 应用的错误处理和降级：错误分类、降级阶梯（主模型、备用模型、缓存、只给检索结果）、统一错误结构、用户体验细节。请你扮演面试官，给我 4 个线上故障场景（比如"主厂商 API 大面积 429""某个用户的问题总是被内容拦截""流式回答总在 60 秒断开""Key 被误删"），让我说出排查思路、后端处理和用户看到什么。一次只给一个场景，等我回答后再点评，不要直接给答案。
+我在学 RAG 的混合检索和重排。请扮演面试官，给我一个线上问题："用户搜产品型号 X-2000 总是搜不到，但搜『那款便宜的扫地机』能搜到"。让我分析原因并给出方案，然后追问融合方式和 Rerank 的成本问题。一次只问一个，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

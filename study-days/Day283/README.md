@@ -1,21 +1,21 @@
-# Day 283 · AI 应用前端：流式、长列表与状态
+# Day 283 · Feed 流系统
 
-> 第 41 周 · 前端深度复盘 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-22（周三） ｜ 类型：课程日
+> 第 41 周 · 系统设计（上） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-09-29（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能设计一个 AI 对话 / Agent 执行页的前端：用 fetch 流正确解析 SSE（处理半行和半个汉字）、按帧合并 token 渲染、变高虚拟列表和贴底滚动、消息状态机，并讲清每一处的取舍
+**今天学完你要能做到**：能设计一个关注流（Feed）系统，讲清推模式、拉模式、推拉结合的取舍和游标分页
 
-**为什么值得学**：AI 应用前端岗和 Agent 平台岗都会问"流式输出怎么做、一万条消息怎么不卡"；YokeAgent 控制台的对话、Trace 回放、执行日志三个页面都是这套技术
+**为什么值得学**：微博、朋友圈、抖音关注页都是 Feed 流，"大 V 发帖怎么办"是字节、腾讯最爱问的追问
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. SSE 流式解析有哪两个分块坑？
-2. token 很密时怎么保证不卡？
-3. 变高虚拟列表怎么找可视范围？
+1. 推模式和拉模式的区别？
+2. Feed 流怎么处理大 V？
+3. Feed 为什么用游标分页？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,68 +23,44 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| ReadableStream | fetch 返回的 response.body，可以一块一块读字节，比 EventSource 灵活（能 POST、能带鉴权头） |
-| TextDecoder stream 模式 | decode 时传 `{ stream: true }`，把切到一半的多字节字符留到下一块再拼 |
-| Last-Event-ID | 断线重连时告诉服务端"我收到第几条了"，服务端从下一条补发 |
-| 按帧合并 | token 先进缓冲区，每个 requestAnimationFrame 只 setState 一次 |
-| 虚拟列表 | 只渲染可视区域加上下几条缓冲（overscan），其余用占位高度撑开滚动条 |
-| 贴底滚动 | 用户本来就在底部时新内容自动滚到底；用户在翻历史时不打扰，显示"有新消息"按钮 |
+| Redis ZSet | 有序集合：每个成员带一个分数，按分数排序取范围，适合按时间排的列表 |
+| 雪花算法 | 见第 282 天 |
+| fanout（扩散） | 把一条帖子复制写进 N 个粉丝的收件箱，像群发消息 |
 
-**结论**：AI 应用前端的难点不在画界面，而在三件事：**流**要解析对、断了能续；**渲染**要跟得上每秒几十个 token，又不能让输入卡顿；**列表**要撑得住上万条变高的消息。每件事都有一个常见错误写法，面试官就是冲这个问的。
+**结论**：普通用户发帖用**推模式**（写扩散到粉丝收件箱），大 V 发帖用**拉模式**（只写自己的发件箱，粉丝读时去拉），读的时候把两边**按时间合并**。翻页用**游标**，不用 offset。
 
-#### 1. 流式解析
+**① 需求澄清**：功能：发帖、关注 / 取关、刷新关注流（按时间倒序）、下拉翻页。非功能：读 P99 在 200 毫秒内；发帖后几秒内粉丝可见就行（最终一致）；读远多于写。
 
-- **EventSource 还是 fetch**：EventSource 只能 GET、不能自定义请求头，鉴权只能靠 cookie 或 URL 参数；对话要 POST 一大段上下文，所以 AI 应用通常用 `fetch` + `response.body.getReader()` 自己解析。Agent 执行事件流是 GET 订阅，用 EventSource 也可以，好处是浏览器自带重连。
-- **两个分块坑**：网络分块不按行切，一个事件可能被切成两块，要用缓冲区攒到 `\n\n` 才处理；分块也可能切在一个汉字的 3 个 UTF-8 字节中间，每块单独 decode 会出现乱码 "�"。今天代码在第 26 字节切开"好"字，用 `stream: true` 解码正常，单独解码结尾是 `你�`。
-- **断线续传**：每个事件带 id，前端记住最后一个，重连时放进 `Last-Event-ID` 头（fetch 方案自己加），服务端按序号补发（第 32 周做过）。
-- **停止生成**：`AbortController` 中断 fetch，同时调后端的取消接口，否则模型还在后台烧 token。
+**② 容量估算**：日活 1 亿，人均每天刷 20 次 → 20 亿次读 → 平均 2 万 QPS，峰值约 6 万。人均每天发 0.1 条 → 1000 万条 → 发帖 QPS 约 100。平均每人 200 个粉丝，纯推模式每天要写 20 亿次收件箱，约 2 万 QPS；而一个 1000 万粉丝的大 V 发一条，就要写 1000 万次，这就是纯推模式的死穴。
 
-#### 2. 渲染性能
+**③ 核心架构**：发帖服务写帖子表 → 发 MQ → 扩散服务（fanout worker）异步写粉丝收件箱；Feed 服务读收件箱 + 拉关注的大 V 发件箱 → 合并排序 → 批量查帖子内容（帖子缓存）→ 返回。
 
-- **按帧合并**：模型每秒出 30～80 个 token，每个都 setState，一帧里渲染好几次。把 token 先追加到 ref 缓冲，用 requestAnimationFrame 每帧刷一次。今天代码 12 个 token 从渲染 12 次降到 3 次。
-- **流式消息和历史消息分开**：正在生成的那一条单独一个组件，历史消息用 memo，token 更新只重渲染最后一条。
-- **Markdown 增量渲染**：每来一个 token 就把整段 Markdown 重新解析，长回答越到后面越卡（总工作量是平方级）。按块切分，已经闭合的段落缓存结果，只重新解析最后一块；代码块没闭合时临时补上结束标记再渲染。
-- **大量事件进外部 store**：Trace 事件放 Zustand 或自写 store，组件用 `useSyncExternalStore` 订阅自己关心的切片，避免整页重渲染。
+| 模式 | 怎么做 | 优点 | 缺点 |
+| --- | --- | --- | --- |
+| 推（写扩散） | 发帖时写到每个粉丝的收件箱 | 读极快，只读自己的收件箱 | 大 V 写放大；存储多份 |
+| 拉（读扩散） | 读时遍历关注的人，取各自最新帖合并 | 写一次就好，存储少 | 关注 2000 人就要查 2000 个发件箱，读慢 |
+| **推拉结合** | 普通人推，大 V 拉；也可以只推给活跃粉丝 | 兼顾读写 | 实现复杂，要维护大 V 名单 |
 
-#### 3. 长列表
+**④ 数据模型**：
 
-- **定高**：start = floor(scrollTop / 行高)，直接算。
-- **变高**：先用估算高度，渲染后用 ResizeObserver 测量真实高度并缓存，维护前缀和数组 offsets，用二分查找 scrollTop 落在哪一条。今天代码 1 万条消息、总高 666680px，滚到中间只渲染 16 条。
-- **聊天是倒序列表**：往上加载历史时，新内容插在顶部会把视图往下推，要在 useLayoutEffect 里把 scrollTop 加上新增的高度，保持用户看到的位置不动（scroll anchoring）。
-- **贴底**：离底部小于阈值（今天代码用 40px）才自动跟随；否则显示"有新消息"按钮。
-- **轻量替代**：几百条的列表可以先试 CSS `content-visibility: auto` 配合 `contain-intrinsic-size`，浏览器跳过屏幕外的渲染，不用改结构。
+- 帖子表 `post(id, author_id, content, created_at)`：id 用雪花算法，本身带时间，可直接当排序依据。
+- 关注关系要存两张：`following(user_id, followee_id)` 查我关注谁，`follower(user_id, fan_id)` 查谁关注我，各自按 user_id 分片。
+- 发件箱 / 收件箱：Redis ZSet，`outbox:{uid}` 和 `inbox:{uid}`，member 是帖子 id，score 是时间。**只存 id**，内容单独缓存，收件箱只保留最近 500～1000 条。示例代码为了打印方便，直接把整个 Post 对象放进了收件箱；生产里只放"帖子 id + 时间"，读时再批量查帖子内容。
 
-#### 4. 状态设计
+**⑤ 关键流程**：读 Feed 时，取收件箱里 cursor 之前的 20 条，再对每个关注的大 V 取发件箱里 cursor 之前的 20 条，合并后按时间倒序取前 20，返回最后一条的时间作为下一页游标。示例代码里，小明关注了大 V 和同事，读到的是两边合并后的结果。
 
-一条助手消息有自己的状态机：`pending → streaming → done | error | aborted`，工具调用卡片还有 `waiting_approval`。服务端数据（会话列表、历史消息）交给 React Query 缓存和重新验证；流式中的临时内容放 ref 和本地 store；用户输入、展开收起这种纯 UI 状态留在组件里。三类状态混在一个大 Context 里，是 AI 应用页面卡顿最常见的原因。
+**为什么不用 offset 分页**：刷第二页之前有新帖插入，offset=20 会让第一页最后一条再出现一次。游标（"给我比这条更早的 20 条"）不受新数据影响。这和前端无限滚动用 `lastId` 请求下一页是一回事。
 
-#### 真实写法参考（React + @tanstack/react-virtual v3）
+**⑥ 扩展与瓶颈**：
 
-```
-function useChatStream() {
-  const buf = useRef('')
-  const [text, setText] = useState('')
-  async function send(body, signal) {
-    const res = await fetch('/api/chat', { method: 'POST', body: JSON.stringify(body), signal,
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token } })
-    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
-    let raf = 0
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buf.current += parseDeltas(value)          // 内部维护跨块的行缓冲
-      if (!raf) raf = requestAnimationFrame(() => { raf = 0; setText(buf.current) })
-    }
-  }
-  return { text, send }
-}
+- 大 V 阈值不固定，可以按粉丝数（比如 10 万）划分；还可以只推给最近 7 天活跃的粉丝，不活跃的回来时再拉。
+- 删帖：不去逐个删收件箱，读的时候批量查帖子状态，已删的过滤掉。
+- 取关：收件箱里残留的帖子读时按关注关系过滤，或后台异步清理。
+- Redis 内存：1 亿用户 × 500 条 × 约 16 字节 ≈ 800 GB，要用 Redis 集群，冷用户的收件箱可以不保留，回来时重建。
 
-const v = useVirtualizer({ count: messages.length, getScrollElement: () => ref.current,
-  estimateSize: () => 80, overscan: 3 })
-// 每一行 <div ref={v.measureElement} data-index={i}> 渲染后测量真实高度
-```
+**⑦ 面试追问**：粉丝刚关注一个人，Feed 里马上有他的帖子吗？（关注时把对方最近 N 条帖子异步补进收件箱。）推送的 MQ 积压了怎么办？（扩散任务按粉丝分批，扩容 worker；大 V 本来就不走推送，积压主要来自突发流量。）
 
-**面试这样答：**AI 对话页我分三块处理。流式：对话要 POST 和带鉴权头，所以用 fetch 读 ReadableStream，自己按空行切 SSE 事件，用 TextDecoder 的 stream 模式防止汉字被切开，事件带 id，断线带 Last-Event-ID 续传，停止生成用 AbortController 加后端取消。渲染：token 先进缓冲，按 requestAnimationFrame 每帧刷一次，正在生成的消息和历史消息分开渲染，Markdown 只重新解析最后一块。列表：变高虚拟列表，测量高度后维护前缀和，二分找可视范围，往上加载历史时修正 scrollTop，用户在底部才自动跟随。状态上把服务端缓存、流式临时状态和 UI 状态分开管理。
+**面试这样答：**"Feed 流我用推拉结合。按日活 1 亿估算，读峰值 6 万 QPS，发帖只有 100 QPS，但纯推模式下千万粉丝的大 V 发一条就要写千万次。所以普通用户发帖后通过 MQ 异步写扩散到粉丝的 Redis 收件箱，只存帖子 id；粉丝数超过阈值的大 V 只写自己的发件箱。读的时候取收件箱，再拉关注的大 V 发件箱，按时间合并取前 20 条，用最后一条的时间做游标翻页，避免 offset 分页出现重复。删帖和取关在读时过滤，不去改每个收件箱。"
 
 ## 代码：一行一行敲
 
@@ -93,8 +69,8 @@ const v = useVirtualizer({ count: messages.length, getScrollElement: () => ref.c
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.mjs` | 完整参考代码，运行输出就是课程真实输出 |
-| `day283_stream_list.mjs` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `FeedDemo.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -105,207 +81,212 @@ node study-days/day.js 283 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-node day283_stream_list.mjs
+java FeedDemo.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 3 | `const raw` |
-| 4 | `const bytes` |
-| 5 | `const cuts` |
-| 6 | `const decoder` |
-| 20 | `const naive` |
-| 24 | `const arrive` |
-| 25 | `const frames` |
-| 29 | `const N` |
-| 30 | `const height` |
-| 31 | `const offsets` |
-| 33 | `function findIndex` |
-| 38 | `function windowAt` |
-| 47 | `const follow` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 6 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～16 行
-
-```javascript
-// 原理模拟：SSE 分块解析（含半个汉字）+ 按帧合并渲染 + 变高虚拟列表窗口计算
-// 1) SSE 解析：网络分块可能切在一行中间，甚至切在一个汉字的 UTF-8 字节中间
-const raw = 'id: 1\ndata: {"delta":"你好"}\n\nid: 2\ndata: {"delta":"，世界"}\n\nid: 3\ndata: [DONE]\n\n';
-const bytes = new TextEncoder().encode(raw);
-const cuts = [0, 7, 26, 40, 51, bytes.length]; // 第 26 字节正好切在"好"的 3 个字节中间
-const decoder = new TextDecoder();
-let buf = '', text = '', lastId = null;
-for (let i = 0; i < cuts.length - 1; i++) {
-  buf += decoder.decode(bytes.slice(cuts[i], cuts[i + 1]), { stream: true }); // stream: true 会把半个字符留到下一块
-  let sep;
-  while ((sep = buf.indexOf('\n\n')) >= 0) { // 只处理完整的事件，剩下的留在 buf
-    const event = buf.slice(0, sep); buf = buf.slice(sep + 2);
-    const fields = Object.fromEntries(event.split('\n').map(l => [l.slice(0, l.indexOf(':')), l.slice(l.indexOf(':') + 1).trim()]));
-    lastId = fields.id; // 断线重连时放进 Last-Event-ID 请求头
-    if (fields.data === '[DONE]') { console.log(`流结束，lastEventId=${lastId}`); break; }
-    text += JSON.parse(fields.data).delta;
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 17～21 行
+#### 第 2 段 · 原文件第 3～5 行
 
-```javascript
-    console.log(`第 ${i + 1} 块后拼出：${text}`);
-  }
+```java
+// Feed 推拉结合：普通作者发帖"推"到粉丝收件箱；大 V 发帖只写自己的发件箱，粉丝读时再"拉"
+public class FeedDemo {
+    record Post(long ts, String author, String text) {}
+```
+
+#### 第 3 段 · 原文件第 7～12 行
+
+```java
+    static final int BIG_V = 3;                                    // 粉丝数 ≥ 3 算大 V（生产上是几十万）
+    static final Map<String, List<String>> fans = new HashMap<>();
+    static final Map<String, List<String>> follows = new HashMap<>();
+    static final Map<String, Deque<Post>> outbox = new HashMap<>(); // 发件箱：每个作者自己的帖子
+    static final Map<String, Deque<Post>> inbox = new HashMap<>();  // 收件箱：推给粉丝的帖子
+    static int pushWrites = 0;
+```
+
+#### 第 4 段 · 原文件第 14～17 行
+
+```java
+    static void follow(String fan, String author) {
+        fans.computeIfAbsent(author, k -> new ArrayList<>()).add(fan);
+        follows.computeIfAbsent(fan, k -> new ArrayList<>()).add(author);
+    }
+```
+
+#### 第 5 段 · 原文件第 19 行
+
+```java
+    static boolean isBigV(String author) { return fans.getOrDefault(author, List.of()).size() >= BIG_V; }
+```
+
+#### 第 6 段 · 原文件第 21～28 行
+
+```java
+    static void publish(Post p) {
+        outbox.computeIfAbsent(p.author(), k -> new ArrayDeque<>()).addFirst(p);
+        if (isBigV(p.author())) return;                            // 大 V 不写扩散，避免一次写几百万
+        for (String f : fans.getOrDefault(p.author(), List.of())) { // 普通作者：写扩散到每个粉丝
+            inbox.computeIfAbsent(f, k -> new ArrayDeque<>()).addFirst(p);
+            pushWrites++;
+        }
+    }
+```
+
+#### 第 7 段 · 原文件第 30～37 行
+
+```java
+    // 读 Feed：自己的收件箱 + 拉取关注的大 V 发件箱，按时间倒序合并，取前 n 条
+    static List<String> timeline(String user, int n) {
+        List<Post> all = new ArrayList<>(inbox.getOrDefault(user, new ArrayDeque<>()));
+        for (String a : follows.getOrDefault(user, List.of()))
+            if (isBigV(a)) outbox.get(a).stream().limit(n).forEach(all::add); // 每个大 V 只取最新 n 条
+        all.sort(Comparator.comparingLong(Post::ts).reversed());
+        return all.stream().limit(n).map(p -> p.ts() + " " + p.author() + "：" + p.text()).toList();
+    }
+```
+
+#### 第 8 段 · 原文件第 39～43 行
+
+```java
+    public static void main(String[] args) {
+        for (String u : List.of("小明", "小红", "小刚")) follow(u, "科技博主");  // 科技博主 3 个粉丝 → 大 V
+        follow("小明", "同事A");
+        follow("小红", "同事A");
+        System.out.println("科技博主是大 V：" + isBigV("科技博主") + "，同事A是大 V：" + isBigV("同事A"));
+```
+
+#### 第 9 段 · 原文件第 45～49 行
+
+```java
+        publish(new Post(1001, "同事A", "今天上线了"));
+        publish(new Post(1002, "科技博主", "新品发布会"));
+        publish(new Post(1003, "同事A", "周末爬山"));
+        publish(new Post(1004, "科技博主", "感谢大家支持"));
+        System.out.println("写扩散次数：" + pushWrites + "（大 V 的 2 条帖子没有扩散）");
+```
+
+#### 第 10 段 · 原文件第 51～56 行
+
+```java
+        System.out.println("小明的 Feed：");
+        timeline("小明", 3).forEach(s -> System.out.println("  " + s));
+        System.out.println("小刚的 Feed：");
+        timeline("小刚", 3).forEach(s -> System.out.println("  " + s));
+    }
 }
-const naive = new TextDecoder().decode(bytes.slice(0, 26)); // 反例：每块单独解码
-console.log('每块单独 decode 的结果结尾:', JSON.stringify(naive.slice(-3)));
-```
-
-#### 第 3 段 · 原文件第 23～26 行
-
-```javascript
-// 2) 按帧合并：token 每几毫秒来一个，每个都 setState 会导致一帧内多次渲染
-const arrive = [2, 5, 9, 12, 15, 21, 24, 30, 33, 36, 41, 47]; // 12 个 token 的到达时间 ms
-const frames = new Set(arrive.map(t => Math.ceil(t / 16)));   // 合并到下一帧 requestAnimationFrame 再 flush
-console.log(`逐 token 渲染 ${arrive.length} 次，按帧合并后渲染 ${frames.size} 次`);
-```
-
-#### 第 4 段 · 原文件第 28～43 行
-
-```javascript
-// 3) 变高虚拟列表：1 万条消息，高度不同，用前缀和 + 二分找可视窗口
-const N = 10000, VIEWPORT = 600, OVERSCAN = 3;
-const height = i => (i % 5 === 0 ? 120 : i % 3 === 0 ? 80 : 40); // 实际项目里是测量后缓存的高度
-const offsets = new Float64Array(N + 1);
-for (let i = 0; i < N; i++) offsets[i + 1] = offsets[i] + height(i);
-function findIndex(y) { // 第一个底边超过 y 的元素
-  let lo = 0, hi = N - 1;
-  while (lo < hi) { const mid = (lo + hi) >> 1; if (offsets[mid + 1] <= y) lo = mid + 1; else hi = mid; }
-  return lo;
-}
-function windowAt(scrollTop) {
-  const start = Math.max(0, findIndex(scrollTop) - OVERSCAN);
-  const end = Math.min(N - 1, findIndex(scrollTop + VIEWPORT) + OVERSCAN);
-  return { start, end, rendered: end - start + 1, padTop: offsets[start] };
-}
-console.log('总高度', offsets[N], 'px');
-```
-
-#### 第 5 段 · 原文件第 44 行
-
-```javascript
-for (const top of [0, 123456, offsets[N] - VIEWPORT]) console.log(`scrollTop=${top}`, windowAt(top));
-```
-
-#### 第 6 段 · 原文件第 46～49 行
-
-```javascript
-// 4) 贴底滚动：用户离底部 < 40px 才自动跟随，否则显示"有新消息"
-const follow = (scrollTop, clientH, scrollH) => scrollH - scrollTop - clientH < 40;
-console.log('在底部时来新消息 ->', follow(offsets[N] - VIEWPORT, VIEWPORT, offsets[N]) ? '自动滚到底' : '显示新消息按钮');
-console.log('翻看历史时来新消息 ->', follow(123456, VIEWPORT, offsets[N]) ? '自动滚到底' : '显示新消息按钮');
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-第 3 块后拼出：你好
-第 5 块后拼出：你好，世界
-流结束，lastEventId=3
-每块单独 decode 的结果结尾: "\"你�"
-逐 token 渲染 12 次，按帧合并后渲染 3 次
-总高度 666680 px
-scrollTop=0 { start: 0, end: 12, rendered: 13, padTop: 0 }
-scrollTop=123456 { start: 1848, end: 1863, rendered: 16, padTop: 123200 }
-scrollTop=666080 { start: 9987, end: 9999, rendered: 13, padTop: 665840 }
-在底部时来新消息 -> 自动滚到底
-翻看历史时来新消息 -> 显示新消息按钮
+科技博主是大 V：true，同事A是大 V：false
+写扩散次数：4（大 V 的 2 条帖子没有扩散）
+小明的 Feed：
+  1004 科技博主：感谢大家支持
+  1003 同事A：周末爬山
+  1002 科技博主：新品发布会
+小刚的 Feed：
+  1004 科技博主：感谢大家支持
+  1002 科技博主：新品发布会
 ```
 
 ## 自测题（先作答，再点开答案）
 
 ### 1. 先作答
 
-// 今天代码里，把前 26 个字节单独 new TextDecoder().decode()，结尾是？
+纯推模式最大的问题是？
 
-- A. "你好"
-- B. "\"你�"
-- C. "\"你"
+- A. 读太慢
+- B. 大 V 发一条帖子要写几百万个收件箱，写放大严重
+- C. 无法按时间排序
+- D. 不能删帖
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。第 26 字节切在"好"的 3 个字节中间，单独解码把不完整的字节替换成 �；stream: true 会把它留到下一块。
+**正确答案：B**。推模式读快写慢，粉丝越多写放大越严重。
 
 </details>
 
 ### 2. 先作答
 
-// 今天代码里 12 个 token 按 16ms 一帧合并后渲染几次？
+刷 Feed 第二页时，第一页的最后一条又出现了一次，最可能的原因？
 
-- A. 12 次
-- B. 3 次
-- C. 1 次
+- A. 前端渲染了两次
+- B. Redis 数据丢了
+- C. 用了 offset 分页，期间有新帖插入，整体往后挪了
+- D. 帖子 id 重复
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。到达时间 2～47ms，落在第 1、2、3 帧，Set 去重后是 3。
+**正确答案：C**。应改用游标分页：请求"比上一页最后一条更早的 N 条"。
 
 </details>
 
 ### 3. 先作答
 
-对话接口要 POST 一大段上下文并带 Authorization 头，前端用什么读流？
+示例代码中，小刚只关注了大 V"科技博主"，他的 Feed 数据来自？
 
-- A. EventSource
-- B. fetch + response.body.getReader()
-- C. WebSocket 必须的
+- A. 数据库全表扫描
+- B. 同事A的收件箱
+- C. 他的收件箱
+- D. 读时拉取大 V 的发件箱
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。EventSource 只能 GET 且不能自定义请求头。
+**正确答案：D**。大 V 的帖子不扩散，小刚的收件箱是空的，Feed 全部来自读时拉取。
 
 </details>
 
 ### 4. 先作答
 
-聊天列表往上加载 50 条历史消息后，用户看到的内容被往下推了，怎么修？
+Redis 收件箱里应该存什么？
 
-- A. 把 overscan 调大
-- B. 在 useLayoutEffect 里把 scrollTop 加上新插入内容的高度
-- C. 加载完滚到最底部
+- A. 只存帖子 id 和时间，内容单独缓存
+- B. 粉丝列表
+- C. 帖子的评论
+- D. 完整帖子内容和图片
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。这是 scroll anchoring：插入顶部后补偿滚动位置，绘制前完成就不会闪。
+**正确答案：A**。只存 id 能节省大量内存，帖子内容改了也只需改一处。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. SSE 流式解析有哪两个分块坑？</summary>
+<details><summary>1. 推模式和拉模式的区别？</summary>
 
-一个事件可能被切成两块，要用缓冲区攒到空行再处理；分块可能切在多字节字符中间，要用 TextDecoder 的 stream 模式。
-
-</details>
-
-<details><summary>2. token 很密时怎么保证不卡？</summary>
-
-先进 ref 缓冲，按 requestAnimationFrame 每帧 setState 一次；流式消息和历史消息分开，历史 memo；Markdown 只重新解析最后一块。
+推：发帖时写到每个粉丝收件箱，读快写放大；拉：读时遍历关注的人合并，写一次但读慢。
 
 </details>
 
-<details><summary>3. 变高虚拟列表怎么找可视范围？</summary>
+<details><summary>2. Feed 流怎么处理大 V？</summary>
 
-先估算高度，渲染后测量并缓存，维护前缀和，二分查找 scrollTop 和 scrollTop + 视口高度对应的下标，再加 overscan。
+推拉结合：普通用户写扩散，大 V 只写发件箱，粉丝读时拉取后按时间合并。
+
+</details>
+
+<details><summary>3. Feed 为什么用游标分页？</summary>
+
+offset 分页遇到新数据插入会重复或遗漏，游标按"上一页最后一条之前"查询，结果稳定。
 
 </details>
 
 ## 动手任务
 
-20 分钟：在今天的代码基础上 ① 给 SSE 解析加上对 `event:` 字段的支持（区分 delta 和 tool_call 两种事件）；② 给虚拟列表加"往顶部插入 50 条、每条 60px"后的 scrollTop 补偿计算，打印插入前后可视窗口的第一条是不是同一条消息。交付：代码、输出和一句话说明为什么补偿要在绘制前完成。
+改造 `FeedDemo.java`：① 给 `timeline` 增加 `cursor` 参数（只返回 ts < cursor 的帖子），连续翻两页并打印 ② 增加"取关"：小明取关同事A后，读 Feed 时过滤掉同事A的帖子（不去删收件箱）。运行并贴出输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一家 AI 应用公司的前端负责人，面试我"AI 对话页 / Agent 执行页前端设计"。请让我先口述整体方案，然后一次一个问题追问：EventSource 和 fetch 流的取舍、分块切到汉字中间怎么办、断线续传、停止生成后端还在跑怎么办、token 每秒 50 个时怎么不卡、Markdown 增量渲染、一万条变高消息的虚拟列表、往上加载历史的位置保持、状态怎么分层。我回答后只指出遗漏和风险，给提示不给答案，最后让我画一张数据流图并点评。
+我在准备 Feed 流系统设计。请你扮演面试官，先让我讲推拉结合的整体方案，然后依次追问：大 V 阈值怎么定、删帖和取关怎么处理、刚关注的人怎么出现在 Feed、Redis 内存怎么估算。每次一个问题，我答完你点评漏洞再追问，不要给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

@@ -1,78 +1,58 @@
-# 企业级 Agent 平台的骨架：控制面收任务（幂等）→ 队列 → 数据面 Worker 执行 → 状态机 + 事件日志
-from collections import deque
-from dataclasses import dataclass, field
+# Langfuse 接入原理：Langfuse 本质是一个 OTLP 后端。按它的属性约定打 span，导出时它映射成 trace / generation / tool
+# 不联网：用一个"模拟 Langfuse 映射规则"的导出器代替 OTLPSpanExporter
+import contextvars
+import json
+import re
 
-# 合法的状态流转，其他一律拒绝（状态机是平台的"宪法"）
-TRANSITIONS = {
-    "pending": {"running", "cancelled"},
-    "running": {"waiting", "succeeded", "failed", "cancelled"},
-    "waiting": {"running", "cancelled"},
-}
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.trace import Status, StatusCode
 
-
-@dataclass
-class Run:
-    run_id: str
-    tenant: str
-    steps: list[str]
-    status: str = "pending"
-    cursor: int = 0                      # 执行到第几步
-    events: list[str] = field(default_factory=list)
+TRACE_ATTRS: contextvars.ContextVar[dict] = contextvars.ContextVar("trace_attrs", default={})
 
 
-class Platform:
+class PropagateAttrs(SpanProcessor):
+    # 对应 Langfuse SDK 的 propagate_attributes：user / session 要打到每个 span 上才能按用户筛选
+    def on_start(self, span, parent_context=None) -> None:
+        span.set_attributes(TRACE_ATTRS.get())
+
+
+def mask(text: str) -> str:  # 对应 Langfuse(mask=...)：数据离开进程之前脱敏
+    return re.sub(r"1[3-9]\d{9}", "1**********", re.sub(r"sk-[\w-]{6,}", "sk-***", text))
+
+
+class LangfuseLikeExporter(SpanExporter):
     def __init__(self) -> None:
-        self.runs: dict[str, Run] = {}
-        self.idem: dict[tuple[str, str], str] = {}   # (租户, 幂等键) -> run_id
-        self.queue: deque[str] = deque()
+        self.rows: list[str] = []
 
-    def submit(self, tenant: str, idem_key: str, steps: list[str]) -> str:
-        if (tenant, idem_key) in self.idem:          # 前端重复点击 / 网关重试：返回同一个 run
-            return self.idem[(tenant, idem_key)]
-        run_id = f"run-{len(self.runs) + 1}"
-        self.runs[run_id] = Run(run_id, tenant, steps)
-        self.idem[(tenant, idem_key)] = run_id
-        self.queue.append(run_id)
-        return run_id
-
-    def move(self, run: Run, to: str) -> None:
-        if to not in TRANSITIONS.get(run.status, set()):
-            raise ValueError(f"{run.run_id}: 非法流转 {run.status} -> {to}")
-        run.events.append(f"{run.status}->{to}")
-        run.status = to
-
-    def work_once(self) -> None:
-        # 数据面：Worker 从队列取任务，逐步执行；遇到 approve 步骤进入 waiting，交出 Worker
-        run = self.runs[self.queue.popleft()]
-        self.move(run, "running")
-        while run.cursor < len(run.steps):
-            step = run.steps[run.cursor]
-            if step == "approve":               # 等人审批：不占着 Worker
-                self.move(run, "waiting")
-                return
-            run.events.append(f"step:{step}")
-            run.cursor += 1
-        self.move(run, "succeeded")
-
-    def approve(self, run_id: str) -> None:
-        run = self.runs[run_id]
-        run.events.append("approved")
-        run.cursor += 1                      # 审批步骤本身算完成
-        self.queue.append(run_id)            # 重新入队，任何 Worker 都能接着跑
+    def export(self, spans) -> SpanExportResult:
+        for s in spans:
+            a = dict(s.attributes)
+            # 映射规则：显式 langfuse.observation.type 优先，其次有模型名就算 generation，否则 span
+            kind = a.get("langfuse.observation.type") or ("generation" if "gen_ai.request.model" in a else "span")
+            level = "ERROR" if s.status.status_code is StatusCode.ERROR else "DEFAULT"
+            usage = {k.split(".")[-1]: v for k, v in a.items() if k.startswith("gen_ai.usage.")}
+            io = mask(a.get("langfuse.observation.input", ""))
+            self.rows.append(f"{kind:<10} {s.name:<16} {level:<7} user={a.get('user.id')} "
+                             f"session={a.get('session.id')} usage={usage or '-'} input={io or '-'}")
+        return SpanExportResult.SUCCESS
 
 
-p = Platform()
-a = p.submit("acme", "req-1", ["plan", "search", "approve", "send_mail"])
-b = p.submit("acme", "req-1", ["plan", "search", "approve", "send_mail"])
-c = p.submit("globex", "req-9", ["plan", "summarize"])
-print("重复提交返回同一个 run:", a == b, "| 队列:", list(p.queue))
-p.work_once()
-p.work_once()
-print(a, p.runs[a].status, "|", c, p.runs[c].status)
-p.approve(a)
-p.work_once()
-print(a, p.runs[a].status, p.runs[a].events)
-try:
-    p.move(p.runs[c], "running")
-except ValueError as e:
-    print("拒绝:", e)
+exporter = LangfuseLikeExporter()
+provider = TracerProvider()
+provider.add_span_processor(PropagateAttrs())
+provider.add_span_processor(SimpleSpanProcessor(exporter))
+tracer = provider.get_tracer("yoke.runtime")
+
+TRACE_ATTRS.set({"user.id": "u-polarbear", "session.id": "s-0712"})
+with tracer.start_as_current_span("agent.run", attributes={"langfuse.observation.type": "agent"}):
+    question = "我的手机号 13812345678，帮我查武汉 Agent 岗位"
+    with tracer.start_as_current_span("llm.plan") as span:
+        span.set_attributes({"gen_ai.request.model": "fake-4o", "gen_ai.usage.input_tokens": 812,
+                             "gen_ai.usage.output_tokens": 64,
+                             "langfuse.observation.input": json.dumps({"q": question}, ensure_ascii=False)})
+    with tracer.start_as_current_span("search_jobs", attributes={"langfuse.observation.type": "tool"}) as span:
+        span.set_attribute("langfuse.observation.input", '{"city": "武汉", "api_key": "sk-live-abc123"}')
+        span.set_status(Status(StatusCode.ERROR, "429 Too Many Requests"))
+
+print("\n".join(exporter.rows))   # 子 span 先结束，所以根 span 最后导出

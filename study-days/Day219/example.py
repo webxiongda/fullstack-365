@@ -1,74 +1,50 @@
-# Agent 事件协议：统一信封 + 按 type 区分的 payload（Pydantic 判别联合），校验、序号检查、未知类型兼容
-import json
-from typing import Annotated, Literal, Union
+"""Join、聚合与窗口函数：统计每个 Agent 的运行情况"""
+import sqlite3
 
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+conn = sqlite3.connect(":memory:")
+conn.executescript("""
+CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL,
+    status TEXT NOT NULL, tokens INTEGER NOT NULL
+);
+INSERT INTO agents VALUES (1, 'planner'), (2, 'coder'), (3, 'reviewer');
+INSERT INTO runs VALUES
+    (1, 1, 'succeeded', 1200), (2, 1, 'failed', 300), (3, 2, 'succeeded', 5000),
+    (4, 1, 'succeeded', 800), (5, 2, 'succeeded', 5000), (6, 2, 'succeeded', 100);
+""")
 
-class Base(BaseModel):
-    v: Literal[1] = 1            # 协议版本，破坏性变更才升级
-    run_id: str
-    seq: int = Field(ge=1)       # 同一个 Run 内严格递增，断线补发靠它
-    step_id: str | None = None
 
-class RunStarted(Base):
-    type: Literal["run.started"]
-    task: str
+def show(title: str, sql: str) -> None:
+    print(f"-- {title}")
+    for row in conn.execute(sql):
+        print("  ", row)
 
-class StepStarted(Base):
-    type: Literal["step.started"]
-    name: str
 
-class LlmDelta(Base):
-    type: Literal["llm.delta"]
-    text: str                    # 只发增量，前端自己拼
+show("INNER JOIN：没有 run 的 reviewer 消失了", """
+SELECT a.name, count(*) FROM agents a JOIN runs r ON r.agent_id = a.id
+GROUP BY a.id ORDER BY a.id""")
 
-class ToolCalled(Base):
-    type: Literal["tool.called"]
-    tool: str
-    args: dict
+show("LEFT JOIN：count(*) 和 count(r.id) 的区别", """
+SELECT a.name, count(*) AS all_rows, count(r.id) AS runs, coalesce(sum(r.tokens), 0) AS tokens
+FROM agents a LEFT JOIN runs r ON r.agent_id = a.id
+GROUP BY a.id ORDER BY a.id""")
 
-class ApprovalRequested(Base):
-    type: Literal["approval.requested"]
-    approval_id: str
-    risk: Literal["low", "high"]
+show("HAVING：成功率低于 70% 的 Agent", """
+SELECT a.name, round(avg(CASE WHEN r.status = 'succeeded' THEN 1.0 ELSE 0 END), 2)
+FROM agents a JOIN runs r ON r.agent_id = a.id
+GROUP BY a.id HAVING avg(CASE WHEN r.status = 'succeeded' THEN 1.0 ELSE 0 END) < 0.7""")
 
-class RunFinished(Base):
-    type: Literal["run.finished"]
-    status: Literal["succeeded", "failed", "cancelled"]
+show("ROW_NUMBER：每个 Agent 最近一次 run", """
+SELECT name, run_id, status FROM (
+    SELECT a.name, r.id AS run_id, r.status,
+           row_number() OVER (PARTITION BY r.agent_id ORDER BY r.id DESC) AS rn
+    FROM runs r JOIN agents a ON a.id = r.agent_id
+) WHERE rn = 1 ORDER BY run_id""")
 
-Event = Annotated[Union[RunStarted, StepStarted, LlmDelta, ToolCalled, ApprovalRequested, RunFinished],
-                  Field(discriminator="type")]
-adapter = TypeAdapter(Event)
-KNOWN = {"run.started", "step.started", "llm.delta", "tool.called", "approval.requested", "run.finished"}
-
-WIRE = [
-    {"run_id": "r1", "seq": 1, "type": "run.started", "task": "退掉订单 42"},
-    {"run_id": "r1", "seq": 2, "type": "step.started", "step_id": "s1", "name": "思考"},
-    {"run_id": "r1", "seq": 3, "type": "llm.delta", "step_id": "s1", "text": "先查"},
-    {"run_id": "r1", "seq": 4, "type": "llm.delta", "step_id": "s1", "text": "订单"},
-    {"run_id": "r1", "seq": 5, "type": "step.usage", "step_id": "s1", "tokens": 88},   # 新版服务端加的类型
-    {"run_id": "r1", "seq": 7, "type": "tool.called", "step_id": "s2", "tool": "refund", "args": {"id": 42}},
-    {"run_id": "r1", "seq": 8, "type": "approval.requested", "step_id": "s2", "approval_id": "a1", "risk": "urgent"},
-    {"run_id": "r1", "seq": 9, "type": "run.finished", "status": "succeeded"},
-]
-
-last_seq, text = 0, ""
-for raw in map(json.dumps, WIRE):                      # 模拟从 SSE 的 data 里拿到的字符串
-    msg = json.loads(raw)
-    if msg["seq"] != last_seq + 1:
-        print(f"⚠ 序号跳跃 {last_seq} -> {msg['seq']}，需要按 Last-Event-ID 补发")
-    last_seq = msg["seq"]
-    if msg["type"] not in KNOWN:                       # 向前兼容：老前端遇到新类型跳过，不崩
-        print(f"seq={msg['seq']} 跳过未知类型 {msg['type']}")
-        continue
-    try:
-        ev = adapter.validate_json(raw)
-    except ValidationError as e:
-        err = e.errors()[0]
-        print(f"seq={msg['seq']} 校验失败 {err['loc']} {err['type']}")
-        continue
-    if isinstance(ev, LlmDelta):
-        text += ev.text
-    print(f"seq={ev.seq} {type(ev).__name__} ok")
-print("拼好的文本:", text)
-print("JSON Schema 里的类型:", sorted(adapter.json_schema()["discriminator"]["mapping"]))
+show("RANK / DENSE_RANK / 累计 token", """
+SELECT id, tokens,
+       rank()       OVER (ORDER BY tokens DESC) AS rnk,
+       dense_rank() OVER (ORDER BY tokens DESC) AS dense,
+       sum(tokens)  OVER (ORDER BY id) AS running_total
+FROM runs ORDER BY id""")

@@ -1,21 +1,20 @@
-# Day 269 · 消息队列：Kafka / RabbitMQ 与可靠投递
+# Day 269 · 上下文压缩与缓存命中
 
-> 第 39 周 · 后端深度补强 ｜ 阶段 P5 · YokeDev × 系统设计 × 包装
-> 日期：2027-09-08（周三） ｜ 类型：课程日
+> 第 39 周 · 性能与成本优化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-09-15（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能对比 Kafka 和 RabbitMQ 的模型和适用场景，讲清"至少一次 + 消费端幂等"的可靠投递链路（生产者确认、Broker 持久化、消费后 ack、Outbox），并用代码证明不做幂等会重复记账
+**今天学完你要能做到**：能按"稳定的在前、变化的在后"排 Prompt，让厂商的前缀缓存命中；会判断什么时候该压缩上下文，并给只读工具结果加带租户和版本的缓存
 
-**为什么值得学**："消息丢了 / 重复了怎么办"是中间件面试的必考题；YokeAgent 的任务分发、Run 事件、计费都是异步消息，重复消费就是重复扣费、重复执行工具
+**为什么值得学**：Agent 每一步都会把越来越长的上下文重新发一遍，输入 token 是成本大头；"怎么提高缓存命中、压缩上下文有什么代价"是成本优化的必问题，也是 M39 的验收项"重复的工具调用结果走缓存"
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 怎么保证消息不丢？
-2. 怎么保证不重复消费？
-3. Kafka 和 RabbitMQ 怎么选？
+1. 怎么提高前缀缓存命中率？
+2. 上下文压缩的代价和做法？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,61 +22,42 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Broker | 消息中间件的服务端，负责存消息、投递消息 |
-| Kafka partition / offset | Kafka 把一个 topic 切成多个分区，每个分区是一个只追加的日志，offset 是消息在日志里的位置 |
-| consumer group | 同一组的消费者分摊分区，一个分区同一时刻只给组里一个消费者 |
-| RabbitMQ exchange / queue | 生产者发到交换机，交换机按路由规则投到队列，消费者从队列拿 |
-| ack 确认 | 消费者告诉 Broker"这条处理完了"，没 ack 的消息会重新投递 |
-| publisher confirm / acks=all | Broker 告诉生产者"这条已经安全存好了" |
-| 至少一次 at-least-once | 保证不丢，但可能重复；配合幂等消费，效果上等于"恰好一次" |
-| Outbox 模式 | 业务数据和"待发送消息"写进同一个数据库事务，再由后台把消息发出去 |
+| 前缀缓存 | Prefix Caching：厂商把你之前请求过的 Prompt 开头部分算好存起来，下次开头完全一样就直接复用，便宜又快 |
+| 缓存命中 token | 这次请求里被缓存复用的输入 token 数，OpenAI 的 usage 里叫 `cached_tokens` |
+| 稳定前缀 | 每次请求都一样的部分：系统提示词、工具定义、Few-shot 示例 |
+| 上下文压缩 | 把较早的对话和工具结果压成摘要或删掉无用字段，让上下文变短 |
+| 工具结果缓存 | 同一个只读工具、同样的参数，在有效期内直接复用上一次的结果 |
 
-**结论**：消息可靠性要分三段看：**生产者别丢**（确认 + 重试）、**Broker 别丢**（持久化 + 多副本）、**消费者别丢**（处理完再 ack）。三段都做到，结果是"至少一次"，**重复不可避免**，所以消费端必须幂等。所谓"恰好一次"，在业务里基本等于"至少一次 + 幂等"。
+**结论**：缓存只认**从第一个 token 开始完全一样**的部分。所以把系统提示词、工具定义这些稳定内容放最前面，把时间、请求 ID 这类每次都变的内容放最后；历史只追加不改写。上下文压缩会让缓存断一次，但输入总量下降，通常仍然更省钱，要用数据算一下再决定。
 
-**1. Kafka 和 RabbitMQ 怎么选**
+**1. 前缀缓存怎么计费**（以 OpenAI 文档为准，其他厂商规则不同）：Prompt 至少 1024 token 才会被缓存，之后按 128 token 一块命中，命中的部分按折扣价计费，同时 TTFT 也会下降。Anthropic 需要在消息里显式标 `cache_control` 断点。缓存几分钟没被用到就会过期，具体时长和折扣以厂商定价页为准。今天的假厂商就按"1024 起、128 一块、命中价是原价的 1/4"模拟。
 
-|  | Kafka | RabbitMQ |
-| --- | --- | --- |
-| 模型 | 分区日志，消费者自己记 offset，消息消费后不删（按保留时间删） | 队列，消费 ack 后删除 |
-| 擅长 | 高吞吐、事件流、日志、可回放（重置 offset 重新消费） | 灵活路由、延迟 / 优先级、单条任务分发 |
-| 顺序 | 分区内有序，按 key 分区（如 run_id）保证同一 Run 有序 | 单队列单消费者有序，多消费者就乱 |
-| 可靠配置 | `acks=all`、`replication.factor=3`、`min.insync.replicas=2` | publisher confirm、durable 队列、持久化消息、quorum queue |
-| 重试 / 死信 | 没有内置，自己建重试 topic 和死信 topic | nack + 死信交换机 DLX、TTL |
+**2. 今天的三组对比**（8 步的 Agent，每步追加 600 token 历史）：
 
-Kafka 3.0 起生产者默认 `acks=all` 且开启幂等生产（Broker 按生产者 ID + 序号去重），Kafka 4.x 只支持 KRaft，不再依赖 ZooKeeper。RabbitMQ 新版本推荐用 quorum queue（基于 Raft）做高可用。前端类比：Kafka 像 **Redux 的 action 日志**，谁都能从头回放；RabbitMQ 像**任务派单**，派出去处理完就划掉。
+| 排法 | 输入 token | 命中率 | 每千次任务 |
+| --- | --- | --- | --- |
+| 动态信息放最前 | 32960 | 0.0% | 78.72 元 |
+| 稳定前缀在前 | 32960 | 79.6% | 39.36 元 |
+| 稳定前缀在前 + 第 5 步压缩 | 24860 | 73.6% | 35.06 元 |
 
-**2. 今天代码里的两次重复**
+同样的内容，只是把 20 个 token 的"当前时间"从开头挪到结尾，成本就降了一半。这是最便宜的优化，改的只是拼 Prompt 的顺序。
 
-- **生产者重复**：m2 已经存进 Broker，但确认在网络上丢了，生产者超时重发，队列里有两条 m2。
-- **消费者重复**：m3 处理完、ack 之前进程崩溃，Broker 认为没处理，重新投递。
+**3. 常见的"缓存杀手"**
 
-不做幂等，记账 880（正确是 500）；做了幂等，两次重复都被跳过。注意代码的顺序：**先处理，再 ack**。如果反过来先 ack 再处理，崩溃时消息就丢了，这是"至多一次"。
+- 系统提示词第一行写"当前时间：2026-12-12 10:31:05"，每秒都不一样。改成放到最后一条 user 消息里，或者只精确到日期。
+- 工具列表每次顺序不同（比如从 dict / set 生成），或者按用户权限动态增减工具。工具定义要按名字排序、序列化时 `sort_keys=True`。
+- 改写历史：每一步都重新总结前面所有内容，等于每次前缀都变。历史要只追加，压缩要分批做、少做。
+- 多租户把租户名写在系统提示词开头：每个租户一份缓存，这本身没问题，但租户特有内容尽量放在通用内容后面。
 
-**3. 幂等消费怎么落地**
+**4. 上下文压缩**：常用手段有三种：① 工具结果瘦身，只保留模型需要的字段（例如订单接口返回 50 个字段，只留 5 个）；② 早期轮次做摘要，保留最近几轮原文；③ 删掉已经完成的子任务细节。代价是摘要可能丢信息，而且压缩那一步缓存会断。今天的例子在第 5 步压缩，命中率从 79.6% 降到 73.6%，但输入从 32960 降到 24860，总成本从 39.36 降到 35.06。规则是：**按 token 阈值触发压缩，而不是每步都压**，压缩后的摘要固定下来，后面继续只追加。
 
-```
--- 去重表，和业务写入放在同一个数据库事务里
-CREATE TABLE consumed_messages (msg_id TEXT PRIMARY KEY, consumed_at TIMESTAMPTZ DEFAULT now());
+**5. 工具结果缓存**：只读工具（查知识库、查商品信息）可以缓存，写操作不行。key 必须包含：**租户 ID + 工具名和版本 + 规范化后的参数**，少了租户会串数据（第 228 天的坑），少了版本会在工具升级后返回旧格式。要设 TTL，数据变化快的工具（库存、订单状态）TTL 要很短甚至不缓存。今天 5 次调用命中 2 次。
 
-BEGIN;
-INSERT INTO consumed_messages (msg_id) VALUES ($1) ON CONFLICT DO NOTHING;   -- 影响 0 行 = 重复，直接提交并 ack
-UPDATE tenant_usage SET tokens = tokens + $2 WHERE tenant_id = $3;
-COMMIT;   -- 提交成功后再 ack
-```
+**6. 前端类比**：前缀缓存很像 webpack 的长效缓存。把很少变的依赖拆成 vendor chunk，文件名哈希就长期不变，浏览器一直命中缓存；如果把每次构建都变的东西（比如构建时间）塞进 vendor，整个 chunk 每次都失效。"稳定的在前"就是 Prompt 版的拆 vendor。工具结果缓存则像 React Query 的 `queryKey`：key 设计错了，要么拿不到缓存，要么拿到别人的数据。
 
-关键点：msg_id 必须是**业务唯一 ID**（生产者重试也不变），不能用 Broker 生成的投递 ID；去重记录和业务更新**同一个事务**，否则"记了账没记去重"照样重复。天然幂等的操作（`SET status='done'`）可以不建表。
+**在 YokeAgent 里**：Prompt 组装器固定顺序为"系统提示词 → 排好序的工具定义 → Few-shot → 历史 → 本轮动态信息"，单测里断言两次请求的前 1024 个 token 相同；每次 LLM 调用把 `cached_tokens` 记进 Span，仪表盘展示缓存命中率；只读工具在注册时声明 `cache_ttl`。
 
-**4. 生产者这一侧：Outbox 模式**：业务写数据库成功了，发消息却失败了怎么办？把消息先写进同库的 `outbox` 表，和业务数据同一个事务提交，后台 relay 进程轮询 outbox 发到 MQ，发成功再标记。消息可能重复发，但绝不会"数据改了消息没发"。也可以用 CDC（如 Debezium 读 PostgreSQL WAL）代替轮询。
-
-**5. 其他高频追问**
-
-- **消息积压**：先看消费者是不是卡在慢依赖上；扩容消费者（Kafka 消费者数不能超过分区数）；临时把消息转存，先保核心。
-- **毒消息**：一直处理失败的消息，重试 N 次后进死信队列，别让它堵住后面的消息（第 8 周学过）。
-- **顺序**：只在需要的范围内保证顺序，比如同一个 run_id 的事件进同一分区。
-
-**在 YokeAgent 里**：现在任务分发用 Redis 上的 arq 队列（第 8 周），Run 事件和计费事件量大了以后适合换 Kafka，按 run_id 分区保证事件有序，前端回放、计费、Trace 三个消费者组各自消费。工具调用的幂等键（run_id + tool_call_id，M21、M27）和今天的 msg_id 去重是同一个思路。
-
-**面试这样答：**可靠投递分三段：生产者用 confirm 或 acks=all 加重试，关键业务用 Outbox 把消息和业务数据放进同一个事务；Broker 开持久化和多副本，Kafka 配 replication.factor=3、min.insync.replicas=2；消费者处理完再手动 ack 或提交 offset。这样得到的是至少一次，重复无法避免，所以消费端要幂等：用业务唯一的消息 ID 建去重表，和业务更新放在同一个事务里。Kafka 适合高吞吐、可回放的事件流，RabbitMQ 适合灵活路由的任务分发。
+**面试这样答：**厂商的前缀缓存只认从开头完全一样的部分，所以我把系统提示词和排好序的工具定义放在最前面，时间、请求 ID 这类动态内容放最后，历史只追加不改写，并监控 usage 里的 cached_tokens。在我们的模拟里，只调整顺序就把成本降了一半。上下文超过阈值时才做压缩，工具结果瘦身加早期轮次摘要，压缩那一步缓存会断，但总输入下降，算下来仍然更省。只读工具结果按租户、工具版本和参数做 key 缓存，带 TTL。
 
 ## 代码：一行一行敲
 
@@ -87,7 +67,7 @@ COMMIT;   -- 提交成功后再 ack
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day269_mq_reliable.py` | **你的练习文件**，从空行开始自己敲 |
+| `day234_prompt_cache.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,267 +78,203 @@ node study-days/day.js 269 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day269_mq_reliable.py
+python day234_prompt_cache.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 6 | `class Msg` |
-| 11 | `class Broker` |
-| 12 | `def __init__()` |
-| 16 | `def publish()` |
-| 19 | `def deliver()` |
-| 26 | `def ack()` |
-| 29 | `def requeue_unacked()` |
-| 33 | `def produce()` |
-| 41 | `def consume()` |
+| 6 | `class FakeProvider` |
+| 7 | `def __init__()` |
+| 10 | `def call()` |
+| 22 | `def seg()` |
+| 26 | `def build()` |
+| 34 | `def run()` |
 
-### 分段参考（共 11 段，建议每段敲完保存一次）
+### 分段参考（共 8 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～3 行
 
 ```python
-# 消息队列可靠投递模拟：生产者重试 + 消费后才 ack（至少一次）+ 消费端幂等
-from collections import deque
-from dataclasses import dataclass
+# 上下文压缩与缓存命中：模拟厂商的前缀缓存（Prefix Caching），比较三种 Prompt 排法的命中率和费用
+PRICE_IN, PRICE_CACHED, PRICE_OUT = 2.0, 0.5, 8.0       # 元 / 百万 token（假价格，只看相对大小）
+MIN_PREFIX, BLOCK = 1024, 128                         # 前缀至少 1024 token 才缓存，按 128 token 一块命中
 ```
 
-#### 第 2 段 · 原文件第 5～9 行
+#### 第 2 段 · 原文件第 6～8 行
 
 ```python
-@dataclass(frozen=True)
-class Msg:
-    msg_id: str  # 业务唯一 ID，生产者重试也不变
-    run_id: str
-    tokens: int
-```
-
-#### 第 3 段 · 原文件第 11～14 行
-
-```python
-class Broker:
+class FakeProvider:
     def __init__(self) -> None:
-        self.queue: deque[Msg] = deque()
-        self.unacked: dict[str, Msg] = {}
+        self.cache: list[list[str]] = []                # 之前请求过的 prompt（真实厂商几分钟后过期）
 ```
 
-#### 第 4 段 · 原文件第 16～17 行
+#### 第 3 段 · 原文件第 10～19 行
 
 ```python
-    def publish(self, msg: Msg) -> None:
-        self.queue.append(msg)
+    def call(self, tokens: list[str]) -> tuple[int, int]:
+        best = 0
+        for old in self.cache:
+            n = 0
+            while n < min(len(old), len(tokens)) and old[n] == tokens[n]:
+                n += 1                                # 只认"从头开始完全一样"的部分
+            best = max(best, n)
+        hit = best // BLOCK * BLOCK if best >= MIN_PREFIX else 0
+        self.cache.append(tokens)
+        return hit, len(tokens)
 ```
 
-#### 第 5 段 · 原文件第 19～24 行
+#### 第 4 段 · 原文件第 22～23 行
 
 ```python
-    def deliver(self) -> Msg | None:
-        if not self.queue:
-            return None
-        msg = self.queue.popleft()
-        self.unacked[msg.msg_id] = msg  # 投递后进入"待确认"，没 ack 不算完
-        return msg
+def seg(name: str, n: int) -> list[str]:
+    return [f"{name}{i}" for i in range(n)]           # 用"名字+序号"代表一段 token
 ```
 
-#### 第 6 段 · 原文件第 26～27 行
+#### 第 5 段 · 原文件第 26～31 行
 
 ```python
-    def ack(self, msg_id: str) -> None:
-        self.unacked.pop(msg_id)
+def build(layout: str, step: int, history: list[str]) -> list[str]:
+    system, tools = seg("sys", 1200), seg("tool", 800)
+    now = seg(f"time{step}-", 20)                     # 每次都不一样的动态内容，比如当前时间、请求 ID
+    if layout == "动态信息放最前":
+        return now + system + tools + history
+    return system + tools + history + now             # 稳定的放前面，变化的放最后
 ```
 
-#### 第 7 段 · 原文件第 29～31 行
+#### 第 6 段 · 原文件第 34～44 行
 
 ```python
-    def requeue_unacked(self) -> None:  # 消费者断开连接：未确认的消息重新投递
-        self.queue.extend(self.unacked.values())
-        self.unacked.clear()
+def run(layout: str, compress_at: int | None = None) -> None:
+    p, history, hit_sum, in_sum = FakeProvider(), [], 0, 0
+    for step in range(8):
+        if compress_at is not None and step == compress_at:
+            history = seg("summary", 300)             # 把前面的历史压成 300 token 摘要（会让缓存断一次）
+        hit, total = p.call(build(layout, step, history))
+        hit_sum, in_sum = hit_sum + hit, in_sum + total
+        history = history + seg(f"turn{step}-", 600)  # 每步追加 600 token：工具结果 + 模型回复
+    cost = ((in_sum - hit_sum) * PRICE_IN + hit_sum * PRICE_CACHED + 8 * 200 * PRICE_OUT) / 1e6
+    print(f"{layout + ('+第5步压缩' if compress_at else ''):<16} 输入 {in_sum:>6} token  "
+          f"命中 {hit_sum / in_sum:5.1%}  每千次任务 {cost * 1000:.2f} 元")
 ```
 
-#### 第 8 段 · 原文件第 33～39 行
+#### 第 7 段 · 原文件第 47～49 行
 
 ```python
-def produce(broker: Broker) -> None:
-    for i, tokens in enumerate([120, 300, 80], start=1):
-        msg = Msg(f"m{i}", f"run-{i}", tokens)
-        broker.publish(msg)
-        if i == 2:  # 模拟 broker 的确认在网络上丢了，生产者超时重发同一条
-            print("生产者: m2 确认超时，重发")
-            broker.publish(msg)
+run("动态信息放最前")
+run("稳定前缀在前")
+run("稳定前缀在前", compress_at=5)
 ```
 
-#### 第 9 段 · 原文件第 41～56 行
+#### 第 8 段 · 原文件第 51～59 行
 
 ```python
-def consume(broker: Broker, idempotent: bool) -> int:
-    billed = 0  # 本例的业务副作用：给租户记账
-    processed: set[str] = set()  # 生产里是一张带唯一约束的表，和记账在同一个数据库事务里
-    crashed = False
-    while True:
-        msg = broker.deliver()
-        if msg is None:
-            if broker.unacked:
-                broker.requeue_unacked()
-                continue
-            return billed
-        if idempotent and msg.msg_id in processed:
-            print(f"  跳过重复消息 {msg.msg_id}")
-            broker.ack(msg.msg_id)
-            continue
-        billed += msg.tokens
-```
-
-#### 第 10 段 · 原文件第 57～63 行
-
-```python
-        processed.add(msg.msg_id)
-        if msg.msg_id == "m3" and not crashed:  # 处理完、ack 之前进程崩溃
-            crashed = True
-            print(f"  处理完 {msg.msg_id} 但 ack 前崩溃，消息会重投")
-            broker.requeue_unacked()
-            continue
-        broker.ack(msg.msg_id)
-```
-
-#### 第 11 段 · 原文件第 65～71 行
-
-```python
-for idem in (False, True):
-    print(f"=== 消费端幂等: {idem} ===")
-    b = Broker()
-    produce(b)
-    print("队列里的消息:", [m.msg_id for m in b.queue])
-    total = consume(b, idem)
-    print(f"记账 token 总数: {total}（正确应为 {120 + 300 + 80}）")
+# 工具结果缓存：同样的只读工具 + 同样的参数，直接复用（key 要带租户和工具版本）
+tool_cache: dict[tuple, str] = {}
+hits = 0
+for args in ["退货政策", "发票", "退货政策", "退货政策", "运费"]:
+    key = ("acme", "search_kb@v2", args)
+    if key in tool_cache:
+        hits += 1
+    tool_cache.setdefault(key, f"结果:{args}")
+print(f"工具缓存 5 次调用命中 {hits} 次")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-=== 消费端幂等: False ===
-生产者: m2 确认超时，重发
-队列里的消息: ['m1', 'm2', 'm2', 'm3']
-  处理完 m3 但 ack 前崩溃，消息会重投
-记账 token 总数: 880（正确应为 500）
-=== 消费端幂等: True ===
-生产者: m2 确认超时，重发
-队列里的消息: ['m1', 'm2', 'm2', 'm3']
-  跳过重复消息 m2
-  处理完 m3 但 ack 前崩溃，消息会重投
-  跳过重复消息 m3
-记账 token 总数: 500（正确应为 500）
+动态信息放最前          输入  32960 token  命中  0.0%  每千次任务 78.72 元
+稳定前缀在前           输入  32960 token  命中 79.6%  每千次任务 39.36 元
+稳定前缀在前+第5步压缩     输入  24860 token  命中 73.6%  每千次任务 35.06 元
+工具缓存 5 次调用命中 2 次
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# 消费端不做幂等时，记账 token 总数是？
-```
+# "动态信息放最前"为什么命中率是 0.0%？
 
-- A. 500
-- B. 800
-- C. 880
+- A. 总长度没超过 1024 token
+- B. 每次请求的第一个 token 就不一样，前缀匹配长度为 0
+- C. 假厂商没有开启缓存
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。m2 被生产者重发多记 300，m3 ack 前崩溃被重投多记 80：500 + 300 + 80 = 880。
+**正确答案：B**。缓存只认从头开始完全一样的部分，开头是每次都变的时间，后面再长也命中不了。
 
 </details>
 
 ### 2. 先作答
 
-消费者"先 ack 再处理"，处理时崩溃，结果是？
+# 第 5 步压缩后命中率从 79.6% 降到 73.6%，成本却从 39.36 降到 35.06，原因是？
 
-- A. 消息重复
-- B. 消息丢失
-- C. 没有影响
+- A. 压缩后输出 token 变少
+- B. 输入总量从 32960 降到 24860，少付的钱超过了缓存断一次的损失
+- C. 压缩后命中价更便宜
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Broker 已经认为处理完了不会重投，这是至多一次。应该处理完再 ack。
+**正确答案：B**。压缩那一步前缀变了，缓存断一次，但之后每步的输入都短了很多。
 
 </details>
 
 ### 3. 先作答
 
-幂等去重用的 msg_id 应该是？
+只读工具结果缓存的 key 至少要包含哪些？
 
-- A. Broker 每次投递生成的 delivery tag
-- B. 生产者生成的业务唯一 ID，重试时不变
-- C. 消费时的时间戳
+- A. 工具名 + 参数
+- B. 租户 ID + 工具名和版本 + 规范化参数
+- C. 只要参数
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。重发和重投时 Broker 侧的 ID 可能变，只有业务 ID 能识别"同一件事"。
+**正确答案：B**。少了租户会串数据，少了版本会在工具升级后返回旧格式，参数要规范化才能命中。
 
 </details>
 
 ### 4. 先作答
 
-Kafka 里想让同一个 Run 的事件按顺序消费，应该？
+下面哪个改动最可能让前缀缓存失效？
 
-- A. 只建一个分区
-- B. 用 run_id 作为消息 key，同一个 run 进同一分区
-- C. 消费者里排序
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。Kafka 只保证分区内有序，按 key 分区既保序又能并行。
-
-</details>
-
-### 5. 先作答
-
-业务写库成功但发 MQ 失败，最常用的解决办法是？
-
-- A. 先发消息再写库
-- B. Outbox：消息和业务数据写同一个事务，后台再发
-- C. 发送失败就忽略
+- A. 在最后一条 user 消息里加上当前时间
+- B. 在系统提示词第一行加上精确到秒的当前时间
+- C. 把工具定义按名字排序
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Outbox 保证"数据改了消息一定会发"，代价是可能重复，交给消费端幂等。
+**正确答案：B**。开头每秒都变，前缀就永远不一样；放到最后则只影响最后一小段。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 怎么保证消息不丢？</summary>
+<details><summary>1. 怎么提高前缀缓存命中率？</summary>
 
-生产者 confirm / acks=all + 重试（关键业务用 Outbox）；Broker 持久化 + 多副本；消费者处理完再 ack。
-
-</details>
-
-<details><summary>2. 怎么保证不重复消费？</summary>
-
-做不到不重复投递，只能幂等消费：业务唯一 msg_id 建去重表，和业务更新同一个事务。
+稳定内容（系统提示词、排好序的工具定义、Few-shot）放最前，动态内容放最后，历史只追加不改写，监控 usage 里的 cached_tokens。
 
 </details>
 
-<details><summary>3. Kafka 和 RabbitMQ 怎么选？</summary>
+<details><summary>2. 上下文压缩的代价和做法？</summary>
 
-Kafka 是分区日志，高吞吐、可回放、分区内有序，适合事件流；RabbitMQ 是队列 + 路由，适合任务分发、延迟和死信。
+压缩那一步缓存会断、摘要可能丢信息；按 token 阈值触发，工具结果瘦身 + 早期轮次摘要，摘要固定后继续只追加。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 把 `processed` 和 `billed` 改成用 `sqlite3` 内存库存，去重和记账放在同一个事务里（`INSERT ... ON CONFLICT DO NOTHING` 判断 rowcount）；② 加一个"处理时抛异常"的毒消息 m4，重试 3 次后放进 `dead_letters` 列表，不影响 m1～m3；③ 打印最终记账和死信列表。交付：代码和输出。
+在今天代码上做实验：① 把压缩时机分别改成第 3 步、第 5 步、第 7 步，记下三种情况的命中率和每千次任务成本，找出最省的那个；② 把工具结果缓存的 key 去掉租户，再加一个租户 "tiny" 查询 "退货政策"，打印它拿到的是不是 acme 的结果，说明为什么危险。交付：一张对比表 + 两句结论。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了消息队列的可靠投递（粘贴我的代码和笔记）。请你扮演中间件方向的面试官，从"你们的消息会丢吗、会重复吗"开始追问：生产者、Broker、消费者三段分别怎么保证；Kafka 的 acks 和 ISR；Outbox 模式；幂等消费的实现细节和事务边界；积压和毒消息怎么处理；Kafka 和 RabbitMQ 的选型。一次只问一个问题，我答完先指出漏洞再追问，不要直接给答案。
+我今天学了前缀缓存（稳定的在前、动态的在后）、上下文压缩和工具结果缓存，用假厂商模拟了命中率和成本（代码和输出粘贴在下面）。请你扮演负责 Agent 成本优化的面试官，问我：前缀缓存的匹配规则、哪些写法会让缓存失效、压缩时机怎么选、工具缓存 key 怎么设计、怎么证明优化真的生效了。一次一个问题，我答完后指出问题，给提示，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 269 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

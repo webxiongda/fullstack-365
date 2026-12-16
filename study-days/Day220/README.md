@@ -1,20 +1,21 @@
-# Day 220 · 断线重连与事件补发
+# Day 220 · 索引、EXPLAIN 与慢查询
 
-> 第 32 周 · 实时通信与前端 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-07-21（周三） ｜ 类型：课程日
+> 第 32 周 · PostgreSQL 与 ORM ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-07-28（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能实现 SSE 断线续传：服务端按 seq 保存事件，客户端重连时带 Last-Event-ID 只补发之后的，客户端按 seq 去重；缺口太大时让前端拉快照重建
+**今天学完你要能做到**：会建联合索引，能读懂执行计划，说出索引失效的常见原因和慢查询排查步骤
 
-**为什么值得学**：手机切网络、电脑合盖、服务端发版都会断线，长任务的 Agent 一跑几分钟，断一次就丢一半过程是不可接受的；M32 验收标准第一条就是"重连时用 Last-Event-ID 补发"
+**为什么值得学**：Step 表是 YokeAgent 增长最快的表，回放、分页都靠索引；"索引为什么没生效"是数据库面试必问题
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. SSE 断线续传的完整流程？
-2. 缺口补不上怎么办？
+1. 联合索引的最左前缀是什么意思？
+2. 索引失效的常见原因？
+3. 慢查询怎么排查？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,51 +23,65 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| Last-Event-ID | 浏览器重连时自动带上的请求头，值是上一次收到的最后一条事件的 id |
-| 回放缓冲（Replay Buffer） | 服务端保存最近一批事件，供重连的客户端补发。真实项目放 Redis Stream 或数据库表 |
-| 快照（Snapshot） | 某个时刻 Run 的完整状态（每一步、当前输出、审批状态），加上它对应的 last_seq |
-| 至少一次（at-least-once） | 保证不丢，但可能重复。配合客户端按 seq 去重，效果上就是"恰好一次" |
-| 指数退避 + 抖动 | 重连等待时间 1s、2s、4s…… 再加随机量，防止服务端重启时所有客户端同一秒涌进来 |
+| 索引 | 按某些列排好序的"目录"，查找时不用翻全表 |
+| B-Tree | 最常用的索引结构，适合等值、范围和排序查询 |
+| 联合索引 | 多列一起建的索引，先按第一列排，第一列相同再按第二列排 |
+| 最左前缀 | 联合索引只有从最左边的列开始用才有效 |
+| 覆盖索引 | 要查的列都在索引里，不用回表读整行 |
+| 执行计划 | 数据库打算怎么执行这条 SQL：全表扫描还是走索引、要不要额外排序 |
 
-**结论**：续传要三方配合。**服务端**按 seq 存事件，收到 `Last-Event-ID` 就从它之后开始补发，再接上实时事件；**客户端**记住最后的 seq，丢弃 `seq  5` 的事件全部发出（今天输出里的 `补发 [6, 7, 8]`），然后切到实时推送。
-4. 客户端 reducer 按 seq 去重，页面无感恢复。
+**先说结论**：索引就是一本书的目录。`(run_id, seq)` 联合索引相当于"先按章、再按节"排好的目录：查"第 42 章的所有节，按节排序"直接翻到位；只查"所有章的第 3 节"，目录帮不上忙。判断索引有没有用，不靠猜，看执行计划。
 
-**2. 最容易漏的一个坑：补发和实时之间的缝隙**
+#### 今天输出的执行计划怎么读
 
-如果服务端先查历史、再订阅实时，查完历史到订阅成功之间产生的事件就丢了。正确顺序：**先订阅实时（先缓存起来），再查历史，发完历史后再发缓存里 seq 更大的部分**。用 Redis Stream 就简单得多：历史用 `XRANGE` 读，实时用 `XREAD BLOCK` 从同一个 id 接着读，SSE 的 id 直接用 seq，不会有缝隙。
+| SQLite 输出 | 意思 | PG 里对应 |
+| --- | --- | --- |
+| SCAN steps | 全表扫描，2 万行都看一遍 | Seq Scan |
+| USE TEMP B-TREE FOR ORDER BY | 查完再额外排一次序 | Sort |
+| SEARCH ... USING INDEX | 走索引直接定位 | Index Scan |
+| USING COVERING INDEX | 只读索引就够了，不回表 | Index Only Scan |
+
+加了 `(run_id, seq)` 之后，① 的全表扫描和额外排序都消失了，因为索引里同一个 run_id 下的 seq 本来就是排好序的。
+
+#### PG 的 EXPLAIN ANALYZE（示例）
 
 ```
-@app.get("/runs/{run_id}/events")
-async def run_events(run_id: str, request: Request):
-    last = int(request.headers.get("last-event-id", "0"))
-    async def gen():
-        if last and last < await oldest_seq(run_id) - 1:        # 补不全
-            yield "event: reset\ndata: {}\n\n"
-            return
-        async for ev in read_from(run_id, after=last):          # 历史 + 实时，同一个游标
-            if await request.is_disconnected():                  # 客户端走了就退出，别空转
-                break
-            yield f"id: {ev.seq}\nevent: {ev.type}\ndata: {ev.json()}\n\n"
-    return StreamingResponse(gen(), media_type="text/event-stream")
+EXPLAIN ANALYZE SELECT seq, action FROM steps WHERE run_id = 42 ORDER BY seq;
+
+-- 加索引前（示例，数字随机器和数据量变化）
+Sort  (cost=377.03..377.08 rows=20 width=12) (actual time=2.1..2.1 rows=20 loops=1)
+  Sort Key: seq
+  ->  Seq Scan on steps  (cost=0.00..376.60 rows=20 width=12) (actual time=0.02..2.0 rows=20 loops=1)
+        Filter: (run_id = 42)
+        Rows Removed by Filter: 19980
+-- 加索引后
+Index Scan using idx_steps_run_seq on steps  (cost=0.29..8.64 rows=20 width=12) (actual time=0.01..0.02 rows=20 loops=1)
+  Index Cond: (run_id = 42)
 ```
 
-**3. 补不上时：reset + 快照**
+- `EXPLAIN` 只给估算；`EXPLAIN ANALYZE` 会**真的执行**，给出实际耗时和行数。对 UPDATE / DELETE 用 ANALYZE 要包在 `BEGIN; ... ROLLBACK;` 里。
+- 重点看三样：有没有 Seq Scan 扫大表、`Rows Removed by Filter` 是不是很大、估算 rows 和实际 rows 差得多不多（差很多就跑一次 `ANALYZE steps` 更新统计信息）。
 
-今天代码只保留最近 5 条（seq 4～8）。客户端带 `Last-Event-ID=1` 回来，缺的 2、3 已经被淘汰，服务端发 `reset`，前端丢掉本地状态，`GET /runs/r1` 拿快照（里面带 `last_seq`），再用这个 seq 重新订阅。前端类比：React Query 的 `invalidateQueries` 之后重新拉数据。**快照接口本身就是"刷新页面"时的首屏接口**，等于一套代码解决两个问题。
+#### 索引失效的常见原因
 
-**4. 客户端要点**
+| 写法 | 为什么用不上 | 改法 |
+| --- | --- | --- |
+| WHERE seq = 3（索引是 run_id, seq） | 跳过了最左列 | 单独给 seq 建索引，或调整列顺序 |
+| WHERE run_id + 0 = 42、WHERE lower(name) = 'x' | 对索引列做了运算，目录里没有运算后的值 | 把运算挪到等号右边，或建表达式索引 |
+| WHERE name LIKE '%bot' | 前面是通配符，没法按目录顺序找 | 前缀匹配 'bot%'，或用全文检索 / pg_trgm |
+| 列是 text，条件传了数字 | 隐式类型转换 | 参数类型和列类型一致 |
+| WHERE status = 'succeeded'，九成都是这个值 | 区分度太低，优化器认为全表扫更快 | 不一定是坏事；可以用部分索引 WHERE status = 'failed' |
 
-- **去重**：补发是"至少一次"，网络抖动时同一条可能到两次，reducer 第一行就判断 `ev.seq <= state.lastSeq`。
-- **发现缺口**：收到的 seq 比 `lastSeq + 1` 大，说明中间漏了，主动断开重连补发。
-- **用 fetch 实现时**：没有自动重连，要自己写指数退避 + 抖动（1s、2s、4s，上限 30s），并手动带 `Last-Event-ID` 头。
-- **别无限重连**：收到 `run.finished` 后主动 `close()`；服务端返回 204 或非 `text/event-stream`，EventSource 会停止重连。
-- **页面隐藏**：`visibilitychange` 时可以断开省资源，回来时带 lastSeq 重连，体验一样。
+#### 慢查询怎么排查
 
-**5. 多实例部署**
+1. 打开慢日志：`log_min_duration_statement = 200`（毫秒），或者装 `pg_stat_statements` 看总耗时排名。
+2. 拿到 SQL，`EXPLAIN (ANALYZE, BUFFERS)` 看计划。
+3. 对症处理：缺索引就加；深分页 `OFFSET 100000` 改成游标分页 `WHERE id < 上一页最后一个 id`；ORM 的 N+1 改成预加载（明天讲）。
+4. 线上大表建索引用 `CREATE INDEX CONCURRENTLY`，不锁写入。
 
-事件存在进程内存里，重连打到另一台机器就补不了。事件日志必须放共享存储：Redis Stream（设 `MAXLEN` 和过期时间）做热数据，PostgreSQL 的 `run_events(run_id, seq, type, payload)` 表做长期存储，回放和审计都从表里读。
+索引不是越多越好：每次写入都要更新所有索引，Step 表这种写多的表只建真正用得上的。
 
-**面试这样答：**我的事件都带一个 Run 内递增的 seq，作为 SSE 的 id。断线后浏览器自动重连并带上 Last-Event-ID，服务端从共享的事件日志里补发 seq 更大的事件，再接上实时流，历史和实时用同一个游标读，避免中间有缝隙。客户端按 seq 去重，所以至少一次投递在效果上就是恰好一次。如果缺口已经超出缓冲范围，服务端发 reset，前端拉快照重建，快照接口和刷新页面的首屏接口是同一个。
+**面试这样答：**索引是按列排好序的 B-Tree，联合索引遵循最左前缀，先按第一列排、再按第二列排，所以 (run_id, seq) 能同时满足按 run_id 过滤和按 seq 排序。判断索引是否生效看 EXPLAIN，PG 里用 EXPLAIN ANALYZE 看实际行数和耗时。常见失效原因有：跳过最左列、对索引列做运算或函数、前导通配符 LIKE、隐式类型转换、区分度太低。排查慢查询我会先用 pg_stat_statements 找出最耗时的 SQL，再看执行计划，对症加索引、改游标分页或消除 N+1。
 
 ## 代码：一行一行敲
 
@@ -76,7 +91,7 @@ async def run_events(run_id: str, request: Request):
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day220_resume.py` | **你的练习文件**，从空行开始自己敲 |
+| `day38_index_explain.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -87,231 +102,185 @@ node study-days/day.js 220 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day220_resume.py
+python day38_index_explain.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 12 | `class Handler` |
-| 13 | `def do_GET()` |
-| 30 | `def log_message()` |
-| 33 | `def events()` |
-| 51 | `def consume()` |
+| 15 | `def plan()` |
 
-### 分段参考（共 9 段，建议每段敲完保存一次）
+### 分段参考（共 6 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～6 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# 断线补发：服务端按 seq 保存最近的事件，客户端重连时带 Last-Event-ID，只补发之后的；太旧就让前端拉快照
-import http.client
-import json
-import threading
-from collections import deque
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+"""索引与 EXPLAIN：同一条查询，加索引前后执行计划的变化"""
+import sqlite3
 ```
 
-#### 第 2 段 · 原文件第 8～10 行
+#### 第 2 段 · 原文件第 4～12 行
 
 ```python
-BUFFER = deque(maxlen=5)                     # 只保留最近 5 条（真实项目放 Redis Stream / 数据库）
-for seq in range(1, 9):
-    BUFFER.append({"seq": seq, "type": "step.finished" if seq % 2 == 0 else "step.started"})
+conn = sqlite3.connect(":memory:")
+conn.execute("""CREATE TABLE steps (
+    id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+    action TEXT NOT NULL)""")
+# 造 1000 个 run，每个 20 步，共 2 万行
+conn.executemany(
+    "INSERT INTO steps (run_id, seq, action) VALUES (?, ?, ?)",
+    [(r, s, "tool" if s % 2 else "llm") for r in range(1, 1001) for s in range(1, 21)],
+)
 ```
 
-#### 第 3 段 · 原文件第 12～27 行
+#### 第 3 段 · 原文件第 15～17 行
 
 ```python
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        last = int(self.headers.get("Last-Event-ID") or 0)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        oldest = BUFFER[0]["seq"]
-        if last and last < oldest - 1:       # 缺的那段已经被淘汰，补不全
-            frames = [f"event: reset\ndata: {json.dumps({'snapshot_url': '/runs/r1'})}\n\n"]
-        else:
-            frames = [f"id: {e['seq']}\nevent: {e['type']}\ndata: {json.dumps(e)}\n\n"
-                      for e in BUFFER if e["seq"] > last]
-        try:
-            for f in frames:
-                self.wfile.write(f.encode())
-        except (BrokenPipeError, ConnectionResetError):  # 客户端提前断开是常态，不算错误
+def plan(title: str, sql: str) -> None:
+    rows = conn.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+    print(f"{title}\n  " + "\n  ".join(r[3] for r in rows))
 ```
 
-#### 第 4 段 · 原文件第 28 行
+#### 第 4 段 · 原文件第 20～21 行
 
 ```python
-            pass
+REPLAY = "SELECT seq, action FROM steps WHERE run_id = 42 ORDER BY seq"
+plan("① 回放某个 run（无索引）", REPLAY)
 ```
 
-#### 第 5 段 · 原文件第 30～31 行
+#### 第 5 段 · 原文件第 23～28 行
 
 ```python
-    def log_message(self, *args) -> None:
-        pass
+conn.execute("CREATE INDEX idx_steps_run_seq ON steps (run_id, seq)")
+plan("② 加联合索引 (run_id, seq) 后", REPLAY)
+plan("③ 只查索引里有的列：覆盖索引", "SELECT seq FROM steps WHERE run_id = 42")
+plan("④ 跳过最左列，只按 seq 查", "SELECT * FROM steps WHERE seq = 3")
+plan("⑤ 对索引列做运算", "SELECT * FROM steps WHERE run_id + 0 = 42")
+plan("⑥ 范围查询", "SELECT * FROM steps WHERE run_id BETWEEN 10 AND 12")
 ```
 
-#### 第 6 段 · 原文件第 33～45 行
+#### 第 6 段 · 原文件第 30～31 行
 
 ```python
-def events(port: int, last_id: int | None):
-    conn = http.client.HTTPConnection("127.0.0.1", port)
-    conn.request("GET", "/runs/r1/events", headers={"Last-Event-ID": str(last_id)} if last_id else {})
-    block: dict[str, str] = {}
-    for raw in iter(conn.getresponse().readline, b""):
-        line = raw.decode().rstrip("\n")
-        if line:
-            k, _, v = line.partition(": ")
-            block[k] = v
-        elif block:
-            yield block
-            block = {}
-    conn.close()
-```
-
-#### 第 7 段 · 原文件第 47～49 行
-
-```python
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-threading.Thread(target=server.serve_forever, daemon=True).start()
-port, seen = server.server_address[1], []
-```
-
-#### 第 8 段 · 原文件第 51～65 行
-
-```python
-def consume(last_id: int | None, stop_at: int | None = None) -> None:
-    got: list[int] = []
-    for ev in events(port, last_id):
-        if ev.get("event") == "reset":
-            print(f"  收到 reset -> 丢弃本地状态，GET {json.loads(ev['data'])['snapshot_url']} 拉快照")
-            return
-        seq = int(ev["id"])
-        if seen and seq <= seen[-1]:
-            continue                          # 去重：重复到达的事件直接丢
-        seen.append(seq)
-        got.append(seq)
-        if seq == stop_at:
-            print(f"  收到 {got}，读到 seq={seq} 时网络断了")
-            return
-    print(f"  补发 {got}")
-```
-
-#### 第 9 段 · 原文件第 67～71 行
-
-```python
-print("第 1 次连接（服务端只剩 seq 4～8）:"); consume(None, stop_at=5)
-print("第 2 次连接 Last-Event-ID=5:"); consume(seen[-1])
-print("收到的 seq:", seen)
-print("另一个客户端很久才回来 Last-Event-ID=1:"); consume(1)
-server.shutdown()
+print("回放结果前 3 步:", conn.execute(REPLAY).fetchall()[:3])
+print("总行数:", conn.execute("SELECT count(*) FROM steps").fetchone()[0])
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-第 1 次连接（服务端只剩 seq 4～8）:
-  收到 [4, 5]，读到 seq=5 时网络断了
-第 2 次连接 Last-Event-ID=5:
-  补发 [6, 7, 8]
-收到的 seq: [4, 5, 6, 7, 8]
-另一个客户端很久才回来 Last-Event-ID=1:
-  收到 reset -> 丢弃本地状态，GET /runs/r1 拉快照
+① 回放某个 run（无索引）
+  SCAN steps
+  USE TEMP B-TREE FOR ORDER BY
+② 加联合索引 (run_id, seq) 后
+  SEARCH steps USING INDEX idx_steps_run_seq (run_id=?)
+③ 只查索引里有的列：覆盖索引
+  SEARCH steps USING COVERING INDEX idx_steps_run_seq (run_id=?)
+④ 跳过最左列，只按 seq 查
+  SCAN steps
+⑤ 对索引列做运算
+  SCAN steps
+⑥ 范围查询
+  SEARCH steps USING INDEX idx_steps_run_seq (run_id>? AND run_id<?)
+回放结果前 3 步: [(1, 'tool'), (2, 'llm'), (3, 'tool')]
+总行数: 20000
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 今天的代码里，带 Last-Event-ID=1 的客户端为什么收到 reset？
+```python
+只有联合索引 (run_id, seq)
+SELECT * FROM steps WHERE seq = 3
+执行计划是？
+```
 
-- A. 服务端出 bug 了
-- B. 缓冲只剩 seq 4～8，客户端缺的 2、3 已经被淘汰，补不全
-- C. Last-Event-ID 不能是 1
-- D. 客户端没有带请求头
+- A. SEARCH ... USING INDEX
+- B. SCAN steps（全表扫描）
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。判断条件 last &lt; oldest - 1，即 1 &lt; 3，缺口补不上，只能拉快照。
+**正确答案：B**。跳过了最左列 run_id，违反最左前缀。今天的输出 ④ 是 SCAN steps。
 
 </details>
 
 ### 2. 先作答
 
-服务端实现补发时，"先查历史事件，再订阅实时事件"有什么问题？
+WHERE run_id + 0 = 42 能用上 run_id 的索引吗？
 
-- A. 没问题
-- B. 查完历史到订阅成功之间产生的事件会丢
-- C. 会让 seq 变小
-- D. 浏览器会报错
+- A. 能
+- B. 不能
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。要先订阅再查历史，或者用 Redis Stream 这种历史和实时共用一个游标的结构。
+**正确答案：B**。对索引列做运算后，目录里没有运算结果，只能全表扫描。今天的输出 ⑤ 是 SCAN steps。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-既然服务端按 Last-Event-ID 补发，为什么客户端还要按 seq 去重？
+```python
+SELECT seq FROM steps WHERE run_id = 42
+为什么计划里出现 COVERING INDEX？
+```
 
-- A. 不需要
-- B. 补发是至少一次，网络抖动或缝隙处理时同一条可能到两次
-- C. 为了排序
-- D. 为了压缩
+- A. 因为数据量小
+- B. 要查的 seq 和条件 run_id 都在索引里，不用回表
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。至少一次 + 幂等处理 = 效果上恰好一次。
+**正确答案：B**。覆盖索引只读索引就能返回结果，PG 里叫 Index Only Scan。
 
 </details>
 
 ### 4. 先作答
 
-YokeAgent 部署了 3 个实例，事件保存在进程内存的 deque 里，会出什么问题？
+对一条 DELETE 语句直接执行 EXPLAIN ANALYZE 会怎样？
 
-- A. 性能太好
-- B. 重连打到别的实例时找不到事件，补发失败
-- C. 没有问题
-- D. seq 会重复
+- A. 只显示计划，不删除
+- B. 真的会删除数据
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。事件日志要放 Redis Stream 或数据库这种所有实例共享的存储。
+**正确答案：B**。EXPLAIN ANALYZE 会实际执行语句。要在 BEGIN; ... ROLLBACK; 里执行。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. SSE 断线续传的完整流程？</summary>
+<details><summary>1. 联合索引的最左前缀是什么意思？</summary>
 
-事件带递增 seq 作为 id；浏览器重连自动带 Last-Event-ID；服务端从共享事件日志补发之后的事件再接实时；客户端按 seq 去重。
+索引先按第一列排、再按第二列排，所以必须从最左列开始用；只用第二列时索引无效。
 
 </details>
 
-<details><summary>2. 缺口补不上怎么办？</summary>
+<details><summary>2. 索引失效的常见原因？</summary>
 
-服务端发 reset，前端丢弃本地状态，拉快照（带 last_seq）重建，再从这个 seq 订阅；快照接口复用刷新页面的首屏接口。
+跳过最左列、对索引列做运算或函数、前导通配符 LIKE、隐式类型转换、区分度太低。
+
+</details>
+
+<details><summary>3. 慢查询怎么排查？</summary>
+
+pg_stat_statements 或慢日志找 SQL，EXPLAIN ANALYZE 看计划，对症加索引、改游标分页、消除 N+1。
 
 </details>
 
 ## 动手任务
 
-在今天代码的基础上：① 把 `BUFFER` 换成 SQLite 表 `run_events(run_id, seq, type, payload)`，补发用 `SELECT ... WHERE seq > ? ORDER BY seq`；② 加一个 `GET /runs/r1` 快照接口，返回所有步骤状态和 `last_seq`；③ 客户端收到 reset 后真的去拉快照，并从 `last_seq` 继续订阅。输出要能看到"拉快照 → 从 seq=N 继续 → 收到剩余事件"。
+在今天的脚本里加一个 `created_at` 列和两条查询：① "某个 run 最近 5 步"（ORDER BY seq DESC LIMIT 5）；② "某天所有失败的 step"。先看无索引的执行计划，再设计索引让两条都变成 SEARCH，写下你选择的列顺序和理由。交付：脚本 + 前后执行计划对比。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我用 SSE + Last-Event-ID 实现了 Agent 事件的断线续传（下面粘贴服务端和客户端代码）。请你扮演资深后端，帮我找边界情况：服务端重启、多实例、补发和实时之间的缝隙、缓冲淘汰、客户端重复收到、页面切到后台。每次只提一个场景，问我"这时会发生什么"，等我回答后再告诉我有没有想漏，不要直接写出修复代码。
+我在学数据库索引和执行计划。请你扮演面试官，给我 3 条有问题的 SQL 和表上已有的索引（Agent 平台的 steps 表），让我判断每条能不能走索引、为什么、怎么改。一次一条，等我回答后追问一个相关原理（比如 B-Tree 结构或回表），最后再点评，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 220 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

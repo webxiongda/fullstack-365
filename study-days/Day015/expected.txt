@@ -1,7 +1,9 @@
-3
-12
-{'a': <class 'int'>, 'b': <class 'int'>, 'return': <class 'int'>}
-{'a': <class 'int'>, 'b': <class 'int'>, 'return': <class 'int'>}
-20 0
-str
-['YOKE AGENT', 'Yoke Agent']
+[A, X, B, C] get(2)=B
+出队 加急，剩下 [任务1, 任务2]
+放 100 个元素扩容 6 次: 10 -> 15 -> 22 -> 33 -> 49 -> 73 -> 109
+Arrays.asList 不能 add
+[9, 2, 3]
+List.of 不可变
+[1, 20, 3, 4, 5] [20, 3]
+[3, 4, 5]
+true 2

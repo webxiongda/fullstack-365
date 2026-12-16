@@ -1,21 +1,21 @@
-# Day 184 · 任务状态机设计
+# Day 184 · 变量、类型与真假值：和 JS 不一样的坑
 
-> 第 27 周 · 持久化执行 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-06-15（周二） ｜ 类型：课程日
+> 第 27 周 · Python 速通（对照 TS） ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-06-22（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能设计 Run 的六态状态机（转换表 + 终态），用条件更新防止两个 Worker 同时改状态，并在每次转换时写事件日志
+**今天学完你要能做到**：能说清 Python 的类型规则：动态但强类型、真假值、/ 和 //、== 和 is，避开从 JS 带过来的坑
 
-**为什么值得学**：status 字段到处随手 UPDATE，迟早出现"已成功的任务又变成运行中"；状态机是 M27 的第一条验收标准（非法转换被拒绝），也是面试官判断你做没做过真实任务系统的分水岭
+**为什么值得学**：Agent 代码里到处是"有没有结果""列表是不是空"的判断，真假值和 None 判断写错就是线上 bug；面试常用猜输出题考这些
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Run 的六个状态和三个终态？
-2. 为什么状态更新要带 WHERE status = 旧状态？
-3. 状态机怎么测试？
+1. Python 里哪些值是假？和 JS 最大的不同？
+2. == 和 is 的区别？什么时候用 is？
+3. / 和 // 的区别？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,58 +23,66 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 状态机 FSM | 列清楚"有哪些状态、在什么事件下能从哪个状态到哪个状态"，表里没有的一律不许 |
-| 转换表 | (当前状态, 事件) → 新状态 的映射，代码里就是一个 dict |
-| 终态 | succeeded / failed / cancelled，进去了就不能再出来 |
-| 条件更新（CAS） | `UPDATE ... WHERE status = 旧状态`，只有状态没被别人改过才生效 |
-| 事件日志 | 每次转换追加一条"谁、什么时候、从哪到哪、因为什么" |
+| 动态类型 | 变量没有类型，值才有类型，同一个变量可以先存数字再存字符串（和 JS 一样） |
+| 强类型 | 不同类型不会偷偷互相转换，"1" + 1 直接报错（JS 会拼成 "11"） |
+| 真假值 truthy / falsy | 放进 if 里时被当成 True 还是 False |
+| None | Python 唯一的"空值"，相当于 JS 的 null 和 undefined 合二为一 |
+| is | 判断是不是**同一个对象**，类似 JS 对对象用 === |
+| f-string | f"你好 {name}"，相当于 JS 的模板字符串 |
+| Decimal | 标准库里的精确小数，算钱用 |
 
-**结论**：不要让业务代码直接 `SET status = 'xxx'`。所有状态变化都通过一个 `fire(run_id, event)` 函数：先查转换表，不合法直接拒绝；合法再用**条件更新**写库，同一个事务里追加一条事件。这样状态永远是合法的，出了问题看事件日志就知道是谁改的。
+**结论**：Python 和 JS 一样是动态类型，但它是**强类型**，不做隐式转换；真假值规则里**空容器是假**，这是和 JS 最不一样的地方。
 
-**1. 六个状态各是什么意思**
+#### 1. 真假值：记住"空的、零、None 是假"
 
-| 状态 | 含义 | 谁让它进入 |
+| 值 | Python | JS |
 | --- | --- | --- |
-| pending | 已创建，等 Worker 领取 | API 创建 / Worker 失联后重新入队 |
-| running | 某个 Worker 正在执行 | Worker 领取 |
-| waiting | 暂停，等人工审批或外部回调，不占 Worker | Agent 调用了需要审批的工具 |
-| succeeded | 成功结束 | Worker（Evaluator 通过后） |
-| failed | 失败结束：重试用完、超时、不可恢复的错误 | Worker / 超时检测 |
-| cancelled | 用户或系统取消 | API |
+| `0` `0.0` `""` | 假 | 假 |
+| `None` | 假 | null / undefined 也是假 |
+| `[]` `{}` `set()` | **假** | **真**（这是最大的坑） |
+| `"0"` `" "` `"False"` | 真 | 真 |
 
-**2. 设计要点**
+- 所以 Python 里判断列表非空直接写 `if steps:`，不用写 `if len(steps) > 0`。
+- 但"空"和"没有"要分开：`if result:` 会把 0、空字符串也当成没有。判断 None 一律写 `if result is None:`。
+- `and` / `or` 返回的是操作数本身，和 JS 的 `&&` / `||` 一样：`count or 10` 在 count 为 0 时得到 10。Python **没有 ??**，要保留 0 就写 `10 if count is None else count`。
+- 三元表达式写法是 `a if 条件 else b`，顺序和 JS 的 `条件 ? a : b` 不一样。
 
-- **用事件驱动，不用"目标状态"驱动**：调用方说"发生了 cancel"，由状态机决定去哪。同一个 cancel，pending 时直接 cancelled，running 时真实项目里先标记 `cancel_requested`，等 Worker 在安全点停下（第 193 天）。
-- **终态不可逆**：用户想"重试一个失败的 Run"，推荐新建一次 attempt（或新 Run 关联旧 Run），而不是把 failed 改回 running，否则统计和审计都乱了。
-- **requeue 事件**：Worker 失联时把 running 退回 pending，交给别的 Worker。M27 里会和租约一起用。
-- **waiting 要记原因和截止时间**：`waiting_reason`（approval / callback），`wait_until`，到期没人处理就转 failed 或提醒。
-- **Step 也有状态机**：pending → running → ok / failed / skipped（第 156 天的 DAG），Run 的状态由 Step 汇总推进。
+#### 2. 强类型：不会帮你转
 
-**3. 为什么一定要条件更新**：两个 Worker 同时读到 r2 是 pending，都想把它改成 running。如果写成 `UPDATE runs SET status='running' WHERE id='r2'`，两个人都"成功"，任务被执行两遍。加上 `AND status='pending'` 后，第二个人的更新影响行数为 0，他就知道"晚了一步"。今天代码里 worker-a 拿着旧状态更新，影响行数 = 0。这是乐观并发，和 HTTP 的 `If-Match: ETag` 一个思路。
+- `"1" + 1` 抛 `TypeError`，要自己转：`"1" + str(1)` 或 `int("1") + 1`。
+- `"1" == 1` 是 `False`，没有 JS 那种 == 的类型转换规则，所以 Python 只有一个 `==`。
+- `"ab" * 3` 得 `"ababab"`，字符串乘整数是重复，这是专门定义的运算，不是转换。
 
-PostgreSQL 里的写法（参考，未运行）：
+#### 3. 数字：三个和 JS 不一样的地方
 
-```
-CREATE TABLE runs (
-  id uuid PRIMARY KEY,
-  status text NOT NULL CHECK (status IN ('pending','running','waiting','succeeded','failed','cancelled')),
-  version int NOT NULL DEFAULT 0,
-  updated_at timestamptz NOT NULL DEFAULT now()
-);
--- 转换 + 写事件放在同一个事务里
-UPDATE runs SET status = 'running', version = version + 1, updated_at = now()
-WHERE id = $1 AND status = 'pending'
-RETURNING version;
-INSERT INTO run_events (run_id, frm, event, to_status, actor) VALUES ($1, 'pending', 'start', 'running', $2);
-```
+| 写法 | Python | 说明 |
+| --- | --- | --- |
+| `7 / 2` | 3.5 | `/` 永远返回 float，`4 / 2` 也是 2.0 |
+| `7 // 2`、`-7 // 2` | 3、-4 | `//` 是**向下取整**，等于 Math.floor(a / b)，不是向 0 截断 |
+| `-7 % 3` | 2 | 余数符号跟除数走；JS 的 -7 % 3 是 -1 |
+| `2 ** 64` | 18446744073709551616 | int 是任意精度，不会溢出，也没有 253 精度问题，不需要 BigInt |
+| `round(2.5)` | 2 | "银行家舍入"：正好 .5 时取偶数，round(3.5) 是 4 |
+| `0.1 + 0.2` | 0.30000000000000004 | 和 JS 一样是 IEEE 754 浮点，钱用 `Decimal("0.1")` 或整数分 |
 
-数据库层再加一道 `CHECK` 约束，防止有人绕过代码直接写非法值。
+另外：Python 没有 `++` / `--`，写 `i += 1`；`bool` 是 `int` 的子类，`True + True == 2`，所以 `{1: "a", True: "b"}` 只有一个键。
 
-**4. 前端类比**：这就是 **useReducer / XState**。reducer 里 `switch (state) { case 'loading': if (event === 'SUCCESS') ... }`，没处理的事件直接返回原状态；按钮在 loading 时 disabled，也是"这个状态下不接受这个事件"。后端多了一层并发：前端只有一个用户在点，后端有多个 Worker 在抢。
+#### 4. == 和 is
 
-**5. 测试怎么写**：转换表是纯数据，可以穷举。用 pytest 参数化：所有 (状态, 事件) 组合里，表里有的必须成功，表里没有的必须抛 `IllegalTransition`。这正是 M27 的验收项"非法状态转换会被拒绝（有测试）"。
+- `==` 比**值**（会调用对象的 `__eq__`），`[1, 2] == [1, 2]` 是 True。
+- `is` 比**是不是同一个对象**，两个新建的列表 `is` 是 False。
+- `is` 只用在 `None`、`True`/`False` 这类单例上。小整数（-5～256）和短字符串会被缓存，`a is b` 有时"碰巧"为 True，不能依赖。
 
-**面试这样答：**我把 Run 设计成 pending、running、waiting、succeeded、failed、cancelled 六个状态，转换关系写成一张表，所有状态变化都走一个 fire 函数，表里没有的转换直接拒绝，终态不可逆，重试就新建 attempt。写库用条件更新，WHERE 带上旧状态，影响行数为 0 说明被别的 Worker 抢先了，避免重复执行。每次转换在同一事务里写一条事件，用于审计和排查。转换表用参数化测试穷举覆盖。
+#### 5. 变量与命名
+
+- 变量就是贴在值上的标签，类型跟着值走：`x = 5` 后再 `x = "five"` 合法。类型约束靠第 29 周的类型注解 + mypy，相当于给 JS 加 TS。
+- 命名用 `snake_case`，常量用全大写 `MAX_STEPS = 10`。Python 没有 const，全大写只是约定。
+- 链式比较：`1 < x < 10` 就是数学含义，等价于 `1 < x and x < 10`。JS 里 `1 < x < 10` 永远为 true，是个经典 bug。
+
+#### 在 YokeAgent 里用在哪
+
+工具调用的返回值可能是 0、空列表或 None，含义完全不同："返回 0 条结果"和"工具没返回"要分开处理，所以判断 None 必须用 `is None`。费用统计（token 单价 × 用量）用 Decimal 或整数，不能用 float 累加。
+
+**面试这样答：**Python 是动态强类型：变量没有类型，但不同类型之间不做隐式转换，"1" + 1 直接 TypeError。真假值方面 0、空字符串、None 和所有空容器都是假，这和 JS 里空数组为真不同。判断 None 用 is，比较值用 ==。数字上 / 总是返回浮点，// 向下取整，int 任意精度不会溢出，涉及金额用 Decimal。
 
 ## 代码：一行一行敲
 
@@ -84,7 +92,7 @@ INSERT INTO run_events (run_id, frm, event, to_status, actor) VALUES ($1, 'pendi
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day184_state_machine.py` | **你的练习文件**，从空行开始自己敲 |
+| `day02_truthy.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -95,242 +103,241 @@ node study-days/day.js 184 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day184_state_machine.py
+python day02_truthy.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 6 | `class S` |
-| 30 | `class IllegalTransition` |
-| 34 | `def fire()` |
+| 4 | `# 1.` |
+| 8 | `# 2.` |
+| 15 | `# 3.` |
+| 18 | `# 4.` |
+| 21 | `# 5.` |
+| 25 | `# 6.` |
+| 28 | `# 7.` |
+| 31 | `# 8.` |
+| 36 | `# 9.` |
+| 40 | `# 10.` |
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1～2 行
 
 ```python
-# Run 状态机：转换表 + 条件更新（WHERE status = 旧状态）+ 每次转换写事件
-import sqlite3
-from enum import StrEnum
+# 第 2 天：变量、类型与真假值——和 JS 不一样的坑
+from decimal import Decimal
 ```
 
-#### 第 2 段 · 原文件第 6～12 行
+#### 第 2 段 · 原文件第 4～6 行
 
 ```python
-class S(StrEnum):
-    PENDING = "pending"
-    RUNNING = "running"
-    WAITING = "waiting"      # 等人工审批 / 等外部回调
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
+# 1. 真假值：空容器都是假，这点和 JS 不同（JS 里 [] 和 {} 是真）
+for value in [0, 0.0, "", "0", [], {}, None, [0], " "]:
+    print(f"{value!r:>6} -> {bool(value)}")
 ```
 
-#### 第 3 段 · 原文件第 15～27 行
+#### 第 3 段 · 原文件第 8～13 行
 
 ```python
-# 允许的转换：key 是 (from, event)，value 是 to；表里没有的一律拒绝
-TRANSITIONS: dict[tuple[S, str], S] = {
-    (S.PENDING, "start"): S.RUNNING,
-    (S.PENDING, "cancel"): S.CANCELLED,
-    (S.RUNNING, "wait"): S.WAITING,
-    (S.RUNNING, "succeed"): S.SUCCEEDED,
-    (S.RUNNING, "fail"): S.FAILED,
-    (S.RUNNING, "cancel"): S.CANCELLED,
-    (S.RUNNING, "requeue"): S.PENDING,   # Worker 挂了，交给别人重新领
-    (S.WAITING, "resume"): S.RUNNING,
-    (S.WAITING, "cancel"): S.CANCELLED,
-}
-TERMINAL = {S.SUCCEEDED, S.FAILED, S.CANCELLED}
+# 2. 强类型：不会偷偷转换
+try:
+    print("1" + 1)
+except TypeError as e:
+    print("TypeError:", e)
+print("1" + str(1), int("1") + 1, "ab" * 3)
 ```
 
-#### 第 4 段 · 原文件第 30～31 行
+#### 第 4 段 · 原文件第 15～16 行
 
 ```python
-class IllegalTransition(Exception):
-    pass
+# 3. 除法：/ 永远得到 float，// 向下取整（不是向 0 截断）
+print(7 / 2, 7 // 2, -7 // 2, -7 % 3)
 ```
 
-#### 第 5 段 · 原文件第 34～46 行
+#### 第 5 段 · 原文件第 18～19 行
 
 ```python
-def fire(db: sqlite3.Connection, run_id: str, event: str, actor: str) -> S:
-    cur = S(db.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()[0])
-    to = TRANSITIONS.get((cur, event))
-    if to is None:
-        raise IllegalTransition(f"{cur} --{event}--> ?")
-    # 条件更新：只有状态还是 cur 时才改，相当于一次 CAS，防止两个 Worker 同时改
-    n = db.execute("UPDATE runs SET status = ? WHERE id = ? AND status = ?", (to, run_id, cur)).rowcount
-    if n == 0:
-        raise IllegalTransition(f"{actor} 晚了一步，状态已被别人改掉")
-    db.execute("INSERT INTO run_events (run_id, frm, event, to_status, actor) VALUES (?,?,?,?,?)",
-               (run_id, cur, event, to, actor))
-    db.commit()
-    return to
+# 4. 整数不会溢出，大数随便算
+print(2**64, 10**20 + 1)
 ```
 
-#### 第 6 段 · 原文件第 49～55 行
+#### 第 6 段 · 原文件第 21～23 行
 
 ```python
-db = sqlite3.connect(":memory:")
-db.executescript("""
-CREATE TABLE runs (id TEXT PRIMARY KEY, status TEXT NOT NULL);
-CREATE TABLE run_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, frm TEXT,
-                         event TEXT, to_status TEXT, actor TEXT);
-INSERT INTO runs VALUES ('r1', 'pending'), ('r2', 'pending');
-""")
+# 5. 浮点误差和 JS 一样，钱用 Decimal 或整数分
+print(0.1 + 0.2, 0.1 + 0.2 == 0.3)
+print(Decimal("0.1") + Decimal("0.2"))
 ```
 
-#### 第 7 段 · 原文件第 57～58 行
+#### 第 7 段 · 原文件第 25～26 行
 
 ```python
-for ev, actor in [("start", "worker-a"), ("wait", "worker-a"), ("resume", "api"), ("succeed", "worker-a")]:
-    print(f"r1 {ev:8} -> {fire(db, 'r1', ev, actor)}")
+# 6. round 是"银行家舍入"：.5 时取偶数
+print(round(2.5), round(3.5), round(0.125, 2))
 ```
 
-#### 第 8 段 · 原文件第 60～64 行
+#### 第 8 段 · 原文件第 28～29 行
 
 ```python
-for ev in ["resume", "cancel"]:  # 已结束的 run 不能再动
-    try:
-        fire(db, "r1", ev, "api")
-    except IllegalTransition as e:
-        print("拒绝:", e)
+# 7. bool 是 int 的子类
+print(True + True, isinstance(True, int))
 ```
 
-#### 第 9 段 · 原文件第 66～70 行
+#### 第 9 段 · 原文件第 31～34 行
 
 ```python
-# 并发抢同一个 pending 任务：A 读到 pending 后，B 先完成了更新
-cur = db.execute("SELECT status FROM runs WHERE id='r2'").fetchone()[0]
-fire(db, "r2", "start", "worker-b")
-n = db.execute("UPDATE runs SET status='running' WHERE id='r2' AND status=?", (cur,)).rowcount
-print(f"worker-a 用旧状态 {cur} 做条件更新，影响行数 = {n}")
+# 8. == 比值，is 比是不是同一个对象；判断 None 一律用 is
+a = [1, 2]
+b = [1, 2]
+print(a == b, a is b, None is None)
 ```
 
-#### 第 10 段 · 原文件第 72～75 行
+#### 第 10 段 · 原文件第 36～38 行
 
 ```python
-print("r1 事件日志:")
-for row in db.execute("SELECT seq, frm, event, to_status, actor FROM run_events WHERE run_id='r1'"):
-    print("  ", row)
-print("终态:", sorted(str(s) for s in TERMINAL))
+# 9. 链式比较：1 < x < 10 就是数学里的意思
+x = 5
+print(1 < x < 10, 1 < x > 3)
+```
+
+#### 第 11 段 · 原文件第 40～42 行
+
+```python
+# 10. 变量只是名字，类型跟着值走
+x = "five"
+print(type(x).__name__)
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-r1 start    -> running
-r1 wait     -> waiting
-r1 resume   -> running
-r1 succeed  -> succeeded
-拒绝: succeeded --resume--> ?
-拒绝: succeeded --cancel--> ?
-worker-a 用旧状态 pending 做条件更新，影响行数 = 0
-r1 事件日志:
-   (1, 'pending', 'start', 'running', 'worker-a')
-   (2, 'running', 'wait', 'waiting', 'worker-a')
-   (3, 'waiting', 'resume', 'running', 'api')
-   (4, 'running', 'succeed', 'succeeded', 'worker-a')
-终态: ['cancelled', 'failed', 'succeeded']
+     0 -> False
+   0.0 -> False
+    '' -> False
+   '0' -> True
+    [] -> False
+    {} -> False
+  None -> False
+   [0] -> True
+   ' ' -> True
+TypeError: can only concatenate str (not "int") to str
+11 2 ababab
+3.5 3 -4 2
+18446744073709551616 100000000000000000001
+0.30000000000000004 False
+0.3
+2 4 0.12
+2 True
+True False True
+True True
+str
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# r1 已经 succeeded，再执行
-fire(db, "r1", "resume", "api")
-# 结果？
-```
+print(7 // -2)
 
-- A. 状态变回 running
-- B. 抛出 IllegalTransition: succeeded --resume--&gt; ?
-- C. 静默忽略，什么都不打印
+- A. -3
+- B. -4
+- C. -3.5
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。转换表里没有 (succeeded, resume)，终态不可逆，代码打印"拒绝: succeeded --resume--&gt; ?"。
+**正确答案：B**。// 向下取整，-3.5 向下是 -4。JS 的 Math.trunc 才会得到 -3。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# worker-a 读到 r2 是 pending，worker-b 先把它改成 running
-UPDATE runs SET status='running' WHERE id='r2' AND status='pending'
-# 影响行数？
-```
+print(bool("False"), not [])
 
-- A. 1
-- B. 0
-- C. 抛出异常
+- A. False True
+- B. True True
+- C. True False
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。状态已经不是 pending，条件不满足，rowcount = 0，worker-a 就知道自己晚了一步。
+**正确答案：B**。非空字符串都是真，哪怕内容是 "False"；空列表是假，not [] 为 True。
 
 </details>
 
-### 3. 先作答
+### 3. 看代码，猜输出
 
-用户想重试一个 failed 的 Run，推荐怎么做？
+```python
+count = 0
+print(count or 10)
+```
 
-- A. 直接 UPDATE status = 'running'
-- B. 新建一次 attempt（或新 Run 关联旧 Run），旧记录保持 failed
-- C. 删掉旧 Run 重新插入
+- A. 0
+- B. 10
+- C. True
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。终态不可逆，保留旧记录便于统计和审计；新 attempt 从 pending 开始走正常流程。
+**正确答案：B**。or 返回第一个真值，0 是假，所以得到 10。要保留 0 应该写 10 if count is None else count。
 
 </details>
 
 ### 4. 先作答
 
-下面哪个状态不占用 Worker？
+print({1: "a", True: "b"})
 
-- A. running
-- B. waiting
-- C. 都占用
+- A. {1: 'a', True: 'b'}
+- B. {1: 'b'}
+- C. {True: 'b'}
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。waiting 是在等人工审批或外部回调，Worker 应该释放出来去做别的任务，恢复时重新领取。
+**正确答案：B**。True == 1 且哈希相同，被当成同一个键；键保留第一次的 1，值被覆盖成 "b"。
+
+</details>
+
+### 5. 先作答
+
+print(round(2.5), round(3.5))
+
+- A. 3 4
+- B. 2 4
+- C. 2 3
+
+<details><summary>答案与解析</summary>
+
+**正确答案：B**。round 用银行家舍入，.5 时取最近的偶数。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Run 的六个状态和三个终态？</summary>
+<details><summary>1. Python 里哪些值是假？和 JS 最大的不同？</summary>
 
-pending、running、waiting、succeeded、failed、cancelled；终态是 succeeded、failed、cancelled，进入后不可再变。
-
-</details>
-
-<details><summary>2. 为什么状态更新要带 WHERE status = 旧状态？</summary>
-
-这是条件更新（乐观并发），两个 Worker 同时改时只有一个成功，另一个影响行数为 0，避免重复执行。
+0、0.0、""、None、空容器（[]、{}、set()）是假。JS 里空数组和空对象是真。
 
 </details>
 
-<details><summary>3. 状态机怎么测试？</summary>
+<details><summary>2. == 和 is 的区别？什么时候用 is？</summary>
 
-转换表是纯数据，用参数化测试穷举 (状态, 事件)：表里有的必须成功，没有的必须被拒绝。
+== 比值，is 比是不是同一个对象；只在判断 None / True / False 这种单例时用 is。
+
+</details>
+
+<details><summary>3. / 和 // 的区别？</summary>
+
+/ 永远返回 float；// 向下取整（-7 // 2 是 -4），不是向 0 截断。
 
 </details>
 
 ## 动手任务
 
-在今天代码基础上：① 加一个 `retry` 事件，只允许 `failed → pending`，并在 `runs` 表加 `attempt` 列，retry 时 +1；② 写一个循环穷举所有 (状态, 事件) 组合，打印合法转换的数量和非法转换的数量（不要求 pytest，用 assert 即可）；③ 想一想 retry 违反了"终态不可逆"吗？用两句话写出你的取舍。交付：代码 + 输出 + 两句取舍。
+写 `price.py`：给定 token 单价 `"0.000002"` 元、用量 `[1200, 0, 3500]`（0 表示这次调用没用 token，None 表示没统计到，自己再加一个 None）。① 用 Decimal 算总费用；② 统计"没统计到"的次数，要求 0 不能被算进去；③ 打印 `f"共 {n} 次调用，费用 {total} 元"`。写完故意把 `is None` 改成 `not x`，看结果哪里变了。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天设计了 Agent Run 的状态机：六个状态、转换表、条件更新和事件日志，代码如下（粘贴）。请你当代码评审：检查我的转换表有没有漏掉的场景（比如 waiting 超时、running 中途取消、Worker 失联），条件更新能不能防住并发。每次只指出一个问题并反问我怎么改，不要直接给改好的代码。
+我今天学了 Python 的类型和真假值，我是 JS 背景。请出 5 道"猜输出"题考我，重点是和 JS 行为不同的地方（真假值、//、%、round、==/is、and/or）。一次只出一道，我答完你再告诉我对错并解释原理，答错的题最后汇总成一张对照表。
 ```
 
 ## 完成标准（今天算学会的证据）

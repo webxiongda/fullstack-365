@@ -1,42 +1,54 @@
-# 小模型路由：全用大模型 / 全用小模型 / 规则路由 / 级联（小模型先做，校验不过再升级），比较成功率和成本
-PRICE = {"small": 0.3, "large": 4.0}                   # 每次调用的假价格（分）
-LATENCY = {"small": 400, "large": 1800}                # 每次调用的假耗时（ms）
+# ① 分析 Nginx access.log（等价于 awk / sort / uniq 那套命令）② 模拟 location 匹配规则
+import re
+from collections import Counter
 
-# 评测任务：(名字, 类型, 难度 1～3)。真实项目里类型由意图分类给出，难度是评测集标注，线上看不到
-TASKS = [("问营业时间", "faq", 1), ("问退货政策", "faq", 1), ("提取订单号", "extract", 1), ("提取地址", "extract", 2),
-         ("闲聊问候", "chitchat", 1), ("总结工单", "summary", 2), ("多步退款", "agent", 3), ("对比套餐", "reason", 3),
-         ("改写邮件", "summary", 1), ("排查报错", "agent", 3)]
+# log_format 里加了 $request_time（秒），排查慢请求必备
+LOG = """\
+1.2.3.4 - - [12/Dec/2026:10:00:01 +0800] "GET /api/agents HTTP/1.1" 200 512 0.031
+1.2.3.4 - - [12/Dec/2026:10:00:02 +0800] "POST /api/login HTTP/1.1" 401 64 0.120
+5.6.7.8 - - [12/Dec/2026:10:00:02 +0800] "GET /api/agents/a1 HTTP/1.1" 200 256 0.012
+1.2.3.4 - - [12/Dec/2026:10:00:03 +0800] "POST /api/login HTTP/1.1" 429 48 0.002
+9.9.9.9 - - [12/Dec/2026:10:00:04 +0800] "POST /api/runs HTTP/1.1" 502 157 0.001
+5.6.7.8 - - [12/Dec/2026:10:00:05 +0800] "GET /api/runs/r1/events HTTP/1.1" 504 157 60.002
+1.2.3.4 - - [12/Dec/2026:10:00:06 +0800] "GET /health HTTP/1.1" 200 15 0.001
+5.6.7.8 - - [12/Dec/2026:10:00:07 +0800] "GET /api/agents HTTP/1.1" 200 512 0.045
+"""
+PAT = re.compile(r'(\S+) .*?"(\w+) (\S+) [^"]+" (\d{3}) \d+ ([\d.]+)')
+rows = [PAT.match(line).groups() for line in LOG.splitlines()]
 
-
-def fake_model(model: str, difficulty: int) -> dict:
-    # 假模型：小模型只能稳定做难度 1；大模型都能做。输出带 JSON 是否合法，用来做确定性校验
-    ok = difficulty <= (3 if model == "large" else 1)
-    return {"ok": ok, "valid_json": ok or model == "large"}
-
-
-def by_rule(kind: str) -> str:
-    return "small" if kind in {"faq", "extract", "chitchat"} else "large"   # 简单类型走小模型
-
-
-def solve(strategy: str, kind: str, difficulty: int) -> tuple[bool, float, int, list[str]]:
-    if strategy == "cascade":
-        first = fake_model("small", difficulty)
-        if first["valid_json"]:                    # 校验通过（Schema / 规则 / 打分）就直接用
-            return first["ok"], PRICE["small"], LATENCY["small"], ["small"]
-        second = fake_model("large", difficulty)   # 校验失败：升级到大模型重做
-        return second["ok"], PRICE["small"] + PRICE["large"], LATENCY["small"] + LATENCY["large"], ["small", "large"]
-    model = {"all_large": "large", "all_small": "small"}.get(strategy) or by_rule(kind)
-    return fake_model(model, difficulty)["ok"], PRICE[model], LATENCY[model], [model]
+status = Counter(r[3] for r in rows)
+print("状态码:", dict(sorted(status.items())))
+print("请求最多的 IP:", Counter(r[0] for r in rows).most_common(1))
+print("5xx:", [(r[2], r[3]) for r in rows if r[3].startswith("5")])
+times = sorted(float(r[4]) for r in rows)
+p95 = times[min(len(times) - 1, int(len(times) * 0.95))]
+print("最慢请求:", max(rows, key=lambda r: float(r[4]))[2], "p95 耗时:", p95)
 
 
-print(f"{'策略':<10}{'成功':>6}{'总成本(分)':>12}{'平均时延':>10}{'小模型占比':>10}")
-for strategy in ["all_large", "all_small", "rule", "cascade"]:
-    rows = [solve(strategy, kind, d) for _, kind, d in TASKS]
-    ok = sum(r[0] for r in rows)
-    cost = sum(r[1] for r in rows)
-    lat = sum(r[2] for r in rows) // len(rows)
-    small_only = sum(r[3] == ["small"] for r in rows)
-    print(f"{strategy:<12}{ok:>4}/10{cost:>12.1f}{lat:>10}ms{small_only:>10}/10")
+# Nginx location 选择规则：= 精确 > ^~ 最长前缀 > 正则（按书写顺序）> 普通最长前缀
+LOCATIONS = [
+    ("=", "/health"),
+    ("^~", "/static/"),
+    ("~", r"\.(png|jpg)$"),
+    ("", "/api/"),
+    ("", "/api/runs/"),
+    ("", "/"),
+]
 
-wrong = [name for name, kind, d in TASKS if by_rule(kind) == "small" and not fake_model("small", d)["ok"]]
-print("规则路由翻车的任务:", wrong, "→ 类型简单不等于题目简单，需要校验兜底")
+
+def match(uri: str) -> str:
+    for mod, p in LOCATIONS:
+        if mod == "=" and uri == p:
+            return f"= {p}"
+    prefixes = [(mod, p) for mod, p in LOCATIONS if mod in ("", "^~") and uri.startswith(p)]
+    longest = max(prefixes, key=lambda x: len(x[1]))
+    if longest[0] == "^~":
+        return f"^~ {longest[1]}"  # 命中 ^~ 就不再看正则
+    for mod, p in LOCATIONS:
+        if mod == "~" and re.search(p, uri):
+            return f"~ {p}"
+    return longest[1]
+
+
+for uri in ["/health", "/static/logo.png", "/api/avatar.png", "/api/runs/r1/events", "/api/agents", "/about"]:
+    print(f"{uri:<22} -> location {match(uri)}")

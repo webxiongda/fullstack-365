@@ -1,68 +1,68 @@
-# Plan-and-Execute：先让"规划模型"出整份计划，再逐步执行；某步失败就带着原因重规划
-import json
-import operator
-from typing import Annotated, TypedDict
+# 会话存储 + 按 token 预算裁剪：SQLite 演示，PostgreSQL 表结构一样
+import re
+import sqlite3
 
-from langgraph.graph import END, START, StateGraph
-
-
-def fake_planner(task: str, feedback: str) -> str:
-    # 假模型：第一次给 3 步计划；收到失败原因后换备用数据源（真实项目这里调 LLM）
-    if not feedback:
-        return json.dumps(["search:武汉 Agent 岗位", "fetch:site_a", "summarize:技能要求"])
-    return json.dumps(["fetch:site_b", "summarize:技能要求"])
-
-
-def run_tool(step: str) -> str:
-    name, arg = step.split(":", 1)
-    if step == "fetch:site_a":
-        raise RuntimeError("403 被反爬拦截")
-    return {"search": f"找到 12 条「{arg}」", "fetch": f"{arg} 抓到 12 份 JD",
-            "summarize": "Python、LangGraph、RAG 出现最多"}[name]
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE conversations (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, title TEXT);
+CREATE TABLE messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,            -- 自增 id 就是消息顺序，不靠时间戳排序
+  conversation_id TEXT NOT NULL REFERENCES conversations(id),
+  role TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
+  content TEXT NOT NULL, tokens INT NOT NULL);
+CREATE INDEX idx_msg_conv ON messages (conversation_id, id);
+""")
 
 
-class State(TypedDict):
-    task: str
-    plan: list[str]                            # 还没执行的步骤
-    done: Annotated[list[str], operator.add]   # 已完成步骤的结果，reducer 追加
-    feedback: str                              # 上一次失败原因，给重规划用
-    replans: int
+def count_tokens(text: str) -> int:
+    # 粗估：中文 1 字 ≈ 1 token，英文 / 数字约 4 个字符 1 token；生产环境换成模型对应的 tokenizer
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
+    other = len(re.sub(r"[\u4e00-\u9fff\s]", "", text))
+    return cjk + (other + 3) // 4
 
 
-def planner(s: State) -> dict:
-    plan = json.loads(fake_planner(s["task"], s["feedback"]))
-    print(f"[planner] 第 {s['replans'] + 1} 版计划: {plan}")
-    return {"plan": plan, "replans": s["replans"] + 1, "feedback": ""}
+def add(conv: str, role: str, content: str) -> None:
+    db.execute("INSERT INTO messages (conversation_id, role, content, tokens) VALUES (?, ?, ?, ?)",
+               (conv, role, content, count_tokens(content)))
 
 
-def executor(s: State) -> dict:
-    step, rest = s["plan"][0], s["plan"][1:]
-    try:
-        result = run_tool(step)
-    except RuntimeError as e:
-        print(f"[executor] {step} 失败: {e}")
-        return {"plan": [], "feedback": f"{step} 失败：{e}"}
-    print(f"[executor] {step} -> {result}")
-    return {"plan": rest, "done": [f"{step} => {result}"]}
+def load(conv: str) -> list[dict]:
+    rows = db.execute("SELECT role, content, tokens FROM messages WHERE conversation_id = ? ORDER BY id", (conv,))
+    return [{"role": r, "content": c, "tokens": t} for r, c, t in rows]
 
 
-def route(s: State) -> str:
-    if s["feedback"]:
-        return "planner" if s["replans"] < 3 else END   # 重规划有上限，防止无限循环
-    return "executor" if s["plan"] else END
+def trim(msgs: list[dict], budget: int) -> list[dict]:
+    system, rest = msgs[0], msgs[1:]
+    turns: list[list[dict]] = []  # 按"轮"分组：一条 user + 它后面的 assistant / tool，整轮保留或整轮丢弃
+    for m in rest:
+        if m["role"] == "user" or not turns:
+            turns.append([])
+        turns[-1].append(m)
+    kept, used = [], system["tokens"]
+    for turn in reversed(turns):  # 从最新的一轮往回装
+        cost = sum(m["tokens"] for m in turn)
+        if kept and used + cost > budget:  # 最新一轮哪怕超预算也必须保留
+            break
+        kept.insert(0, turn)
+        used += cost
+    print(f"  预算 {budget}：保留 {len(kept)}/{len(turns)} 轮，共 {used} tokens")
+    return [system] + [m for t in kept for m in t]
 
 
-g = StateGraph(State)
-g.add_node("planner", planner)
-g.add_node("executor", executor)
-g.add_edge(START, "planner")
-g.add_edge("planner", "executor")
-g.add_conditional_edges("executor", route, ["planner", "executor", END])
-app = g.compile()
+db.execute("INSERT INTO conversations VALUES ('c1', 't_acme', 'u_1', '请假制度')")
+add("c1", "system", "你是 YokeAgent 的企业知识助手，只根据资料回答。")
+add("c1", "user", "年假有几天？")
+add("c1", "assistant", "入职满一年有 5 天年假，满十年 10 天。")
+add("c1", "user", "病假怎么请？")
+add("c1", "assistant", "调用工具查询制度。")
+add("c1", "tool", "病假需在 OA 提交并附医院证明，3 天以内主管审批。")
+add("c1", "assistant", "病假在 OA 提交，附医院证明，3 天内主管审批即可。")
+add("c1", "user", "那婚假呢？")
+db.commit()
 
-final = app.invoke({"task": "调研武汉 Agent 岗位技能要求", "plan": [], "done": [],
-                    "feedback": "", "replans": 0})
-print("规划次数:", final["replans"])
-print("完成步骤:", len(final["done"]))
-for line in final["done"]:
-    print(" -", line)
+msgs = load("c1")
+print("库里消息数:", len(msgs), "总 tokens:", sum(m["tokens"] for m in msgs))
+print("英文估算:", count_tokens("hello world"), "中文估算:", count_tokens("你好世界"))
+for budget in (200, 80, 30):
+    result = trim(msgs, budget)
+    print("  发给模型:", [m["role"] for m in result])

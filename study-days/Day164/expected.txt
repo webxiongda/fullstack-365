@@ -1,5 +1,4 @@
-planner {'subtasks': ['写数据表', '写接口文档', '写单元测试'], 'round': 1}
-executor x3: ['写单元测试：完成', '写数据表：完成', '文档：POST /runs']
-reviewer: {'写单元测试': 'ok', '写接口文档': '缺少错误码说明', '写数据表': 'ok'}
-executor x1: ['写接口文档：完成（已补充 401/429 错误码）']
-reviewer: {'写单元测试': 'ok', '写接口文档': 'ok', '写数据表': 'ok'}
+最多 3 次: ['write#1', 'check:fail', 'write#2', 'check:fail', 'write#3', 'check:ok']
+最多 2 次: ['write#1', 'check:fail', 'write#2', 'check:fail', 'give_up']
+recursion_limit=6 -> GraphRecursionError
+Command 跳转: ['triage', 'write#1']

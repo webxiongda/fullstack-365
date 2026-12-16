@@ -1,21 +1,21 @@
-# Day 333 · 推理模型与 Agent 规划
+# Day 333 · 薄弱点补强（一）
 
-> 第 48 周 · 前沿跟进 ｜ 阶段 P6 · 投递与面试
-> 日期：2027-11-11（周四） ｜ 类型：课程日
+> 第 48 周 · 投递与面试（一） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-11-18（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：讲清推理模型和普通模型的区别（思考 token、推理强度、成本和时延），以及它和 Agent 规划的关系：推理模型做规划、快模型做执行，计划是依赖图，失败时只局部重规划
+**今天学完你要能做到**：补强并发三个高频失分点：线程池提交顺序和参数怎么定、count++ 为什么要换原子类、CompletableFuture 的异常和线程池用法
 
-**为什么值得学**："推理模型出来以后还需要 ReAct 和 Plan-and-Execute 吗""什么时候用推理模型"是近期 Agent 面试的高频题；答出分工、成本账和评测方法，比只说"推理模型更聪明"高一个层次
+**为什么值得学**：并发题是 Java 后端面试的必考项，而且很容易被追问到线上场景（线程池打满、接口超时）。前端出身最容易在这里露怯
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 推理模型和普通模型的区别？
-2. 推理模型在 Agent 里放哪？
-3. 局部重规划的要点？
+1. 线程池提交任务的顺序？
+2. 为什么不用 Executors.newFixedThreadPool？
+3. AtomicInteger 和 LongAdder 怎么选？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,45 +23,48 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 推理模型 | 回答前先在内部生成一段"思考"再输出结果的模型，擅长多步推导、规划、代码和数学 |
-| 思考 token | 模型内部推理消耗的 token，通常**也要计费**，而且可能不完整返回给你 |
-| 推理强度 | 一些 API 提供的参数（如低 / 中 / 高或思考预算），控制想多久，越高越慢越贵 |
-| Plan-and-Execute | 先生成完整计划，再逐步执行，第 155 天学过 |
-| 局部重规划 | 某一步失败时，只让规划器针对失败点修补计划，不从头再来 |
+| OOM | 内存用光，JVM 抛 OutOfMemoryError（见第 53 天） |
+| 反压 | 下游忙不过来时让上游放慢，CallerRuns 让提交者自己执行（见第 244 天） |
+| 公共 ForkJoinPool | JDK 自带、全进程共用的线程池，线程数约 CPU 核数 − 1（见第 25 天） |
+| 并行流 | parallelStream()，把 Stream 拆到多线程跑，默认也用公共池 |
+| CPU 密集 / IO 密集 | CPU 密集一直在算（加密、压缩）；IO 密集大多时间在等网络、磁盘、数据库 |
+| 载体线程“钉住” | 虚拟线程卡在 synchronized 里阻塞时，底层真实线程也被占住不能换人（见第 40 天） |
+| CAS | 比较并交换：内存值还等于我读到的旧值才写入新值，否则重读重试（见第 50 天） |
 
-**结论**：推理模型把 ReAct 里"写在 Prompt 里的思考"搬进了模型内部，**单步决策质量更高，但更慢更贵**。所以它最适合放在 Agent 里**"想一次能省很多步"的地方**：任务分解、计划修补、复杂判断；执行单步工具调用这类简单决策，用快模型更划算。推理强度参数、思考内容是否返回、多轮工具调用时思考内容要不要回传，**各厂商做法不同，截至 2026-12 请以官方文档为准**。
+先说结论：线程池的提交顺序是**核心线程 → 队列 → 非核心线程 → 拒绝**，不是“先把线程开到最大再排队”。这是并发题里最常见的错误。
 
-#### 1. 推理模型和普通模型怎么选
+**线程池 7 个参数**
 
-| 场景 | 用推理模型？ | 原因 |
+| 参数 | 含义 | 常见错误 |
 | --- | --- | --- |
-| 把需求拆成有依赖的步骤 | ✅ | 规划错了后面全错，想一次值得 |
-| 失败后分析原因、修补计划 | ✅ | 需要理解错误和上下文 |
-| 代码修复、复杂 SQL | ✅ 通常 | 多步推导，用评测集确认 |
-| 选一个工具、填参数 | ❌ 通常不用 | 快模型够用，推理模型每步多花几秒和很多 token |
-| 分类、抽取、改写 | ❌ | 简单任务，思考 token 是浪费 |
+| corePoolSize | 常驻线程数 | 以为任务少时线程会降到 0 |
+| maximumPoolSize | 最大线程数 | 以为超过 core 就马上开新线程 |
+| keepAliveTime + unit | 非核心线程空闲多久回收 | - |
+| workQueue | 任务队列 | 用无界队列，max 永远不生效，还可能 OOM |
+| threadFactory | 给线程起名字 | 不起名，线上 jstack 看不出是哪个池 |
+| handler | 拒绝策略 | 默认 AbortPolicy 抛异常，没人捕获 |
 
-这个表只是起点，**最终以你的评测集为准**（第 330 天的方法）：同一批规划类用例，比较推理模型和普通模型的成功率、步骤数和每千次成本。
+今天的代码：core=1、max=2、队列容量 2，提交 6 个卡住的任务。任务 1 交给核心线程，任务 2、3 进队列，任务 4 队列满了才开第 2 个线程，任务 5、6 被拒绝。
 
-#### 2. 和 Agent 规划的三种组合
+**为什么不用 Executors 的快捷方法**：`newFixedThreadPool` 用的是无界 `LinkedBlockingQueue`，任务堆积会 OOM；`newCachedThreadPool` 最大线程数是 Integer.MAX_VALUE，会把线程开爆。生产代码手动 new ThreadPoolExecutor。
 
-| 组合 | 做法 | 适合 |
-| --- | --- | --- |
-| 推理模型直接跑 ReAct 循环 | 每一步都由推理模型决定，部分 API 支持在工具调用之间继续思考 | 步骤少但每步都难的任务 |
-| 推理模型规划 + 快模型执行 | 规划器输出依赖图，执行器逐步执行，失败回到规划器 | 步骤多、单步简单的任务（大多数平台任务） |
-| 普通模型 + 显式规划 Prompt | 经典 Plan-and-Execute / ReAct | 成本敏感、任务简单 |
+**参数怎么定**：CPU 密集型取 CPU 核数 + 1；IO 密集型按“核数 × (1 + 等待时间 / 计算时间)”估一个起点，比如 8 核、等待 90ms 计算 10ms，起点是 80。**最终以压测为准**，并通过监控活跃线程数、队列长度、拒绝次数动态调整。
 
-今天的代码演示第二种：规划器产出 5 步的依赖图，按批次执行（s1、s2 可以并行）；s3 失败后只把"失败信息"交给规划器做**局部重规划**，插入"回滚旧迁移"一步，其余步骤不动。账算下来：分工方案约 0.18 元，每步都用推理模型约 0.78 元（示例价格，只看量级）。
+**拒绝策略**：AbortPolicy 抛异常；CallerRunsPolicy 让提交任务的线程自己执行，起到反压作用；DiscardPolicy 静默丢弃；DiscardOldestPolicy 丢最老的。核心业务一般用 CallerRuns 或自定义（记日志 + 落库补偿）。
 
-#### 3. 工程上要注意的
+**count++ 不是原子操作**：它是“读 → 加 1 → 写回”三步，多线程会互相覆盖。解决办法：
 
-- **计划要结构化**：让规划器输出 JSON（步骤 id、说明、依赖、验收条件），用 Pydantic 校验，环依赖直接拒绝。
-- **思考 token 进预算**：成本看板单独统计思考 token，规划调用设单独的预算和超时，超了就降低推理强度或转人工。
-- **思考内容不当日志用**：返回的思考摘要可以展示给用户，但不要把它当成可信的审计记录，审计以实际工具调用为准。
-- **局部重规划要有上限**：同一步重规划超过 2 次就停，避免"规划—失败—再规划"的死循环（第 116 天的停止条件）。
-- **评测规划质量**：步骤数是否合理、依赖是否正确、重规划次数、最终成功率，放进第 213 天的轨迹评测。
+- `AtomicInteger`：CAS 自旋，竞争激烈时大量失败重试。
+- `LongAdder`：把计数分散到多个格子，各线程加自己的格子，读的时候求和。高并发计数（比如接口调用次数）用它。
+- `volatile` 只保证可见性和有序性，**不保证原子性**，不能修 count++。
 
-**面试这样答：**（题目：有了推理模型，还需要 Agent 规划吗？）需要，只是分工变了。推理模型把思考放进了模型内部，单步决策更准，但思考 token 要计费、时延也高，所以我把它放在"想一次能省很多步"的地方：任务分解成依赖图、失败后的局部重规划；执行单步工具调用用快模型。计划用 JSON 输出并校验，失败时只把失败信息交给规划器修补，重规划有次数上限。用不用、用哪档推理强度，最后看评测集上的成功率和每千次成本。
+**CompletableFuture 两个坑**：一是异常不会自动打印，必须用 `exceptionally` / `handle` 接住，否则 join 时才炸或者被悄悄吞掉；二是不传线程池时用的是公共 ForkJoinPool（并行流 parallelStream 默认也跑在它上面），在里面跑阻塞 IO 会把它占满，拖慢所有用到它的代码，应该传自定义线程池。
+
+前端类比：`CompletableFuture.allOf` 像 `Promise.all`，`exceptionally` 像 `.catch`。区别是 Node 只有一个 JS 线程，不会有 count++ 被覆盖的问题；Java 是真并行。
+
+**JDK 21 虚拟线程**：适合 IO 密集型任务，一个请求一个虚拟线程，不需要池化。注意在 JDK 21 上，虚拟线程在 synchronized 块里阻塞会“钉住”载体线程，长时间阻塞的地方改用 ReentrantLock。
+
+**面试这样答：**“线程池提交任务时，先用核心线程，核心满了进队列，队列满了才扩到最大线程，再满就走拒绝策略。所以用无界队列时最大线程数等于没配。参数我会按任务类型估起点：CPU 密集取核数加一，IO 密集按等待和计算时间的比例放大，然后压测确定，上线后监控活跃线程、队列长度和拒绝次数。队列一定用有界的，拒绝策略核心业务用 CallerRuns 做反压，或者自定义记录后补偿。”
 
 ## 代码：一行一行敲
 
@@ -70,8 +73,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day333_plan_execute.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `PoolOrder.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -82,208 +85,170 @@ node study-days/day.js 333 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day333_plan_execute.py
+java PoolOrder.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 5 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 8 | `def fake_planner()` |
-| 19 | `def fake_executor()` |
-| 25 | `def batches()` |
+#### 第 1 段 · 原文件第 1～3 行
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 推理模型做规划、快模型做执行：计划是一张依赖图，失败时只重规划出错的那一块
-# 两个模型都是假模型；价格和 token 是示例数字，只用来对比量级
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 ```
 
-#### 第 2 段 · 原文件第 4～5 行
+#### 第 2 段 · 原文件第 5～20 行
 
-```python
-PRICE = {"reasoning": 16.0, "fast": 2.0}  # 元 / 百万 token（示例）
-usage: dict[str, int] = {"reasoning": 0, "fast": 0}
+```java
+// 并发补强：线程池的提交顺序是 核心线程 → 队列 → 非核心线程 → 拒绝；以及 count++ 为什么要换 LongAdder
+public class PoolOrder {
+    public static void main(String[] args) throws Exception {
+        CountDownLatch gate = new CountDownLatch(1); // 先让所有任务卡住，方便观察池子状态
+        AtomicInteger done = new AtomicInteger();
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                1, 2, 30, TimeUnit.SECONDS,              // core=1, max=2
+                new ArrayBlockingQueue<>(2),             // 有界队列，容量 2
+                new ThreadPoolExecutor.AbortPolicy());   // 满了直接抛异常
+        List<String> log = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) {
+            int id = i;
+            try {
+                pool.execute(() -> {
+                    try { gate.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    done.incrementAndGet();
 ```
 
-#### 第 3 段 · 原文件第 8～16 行
+#### 第 3 段 · 原文件第 21～31 行
 
-```python
-def fake_planner(goal: str, failure: str | None = None) -> dict[str, tuple[str, list[str]]]:
-    """推理模型：先"想"很多 token，再输出结构化计划（步骤 -> (说明, 依赖)）"""
-    if failure is None:
-        usage["reasoning"] += 6000 + 800  # 思考 token + 输出 token，都要计费
-        return {"s1": ("读需求文档", []), "s2": ("查现有表结构", []),
-                "s3": ("写数据库迁移", ["s2"]), "s4": ("写 API 接口", ["s1", "s3"]),
-                "s5": ("跑测试", ["s4"])}
-    usage["reasoning"] += 3000 + 300  # 只针对失败点重新想，比从头规划便宜
-    return {"s3a": ("回滚冲突的旧迁移", ["s2"]), "s3": ("重写数据库迁移", ["s3a"])}
+```java
+                });
+                log.add("任务" + id + " → 线程数 " + pool.getPoolSize() + "，队列 " + pool.getQueue().size());
+            } catch (RejectedExecutionException e) {
+                log.add("任务" + id + " → 被拒绝");
+            }
+        }
+        log.forEach(System.out::println);
+        gate.countDown();
+        pool.shutdown();
+        pool.awaitTermination(5, TimeUnit.SECONDS);
+        System.out.println("执行完成 " + done.get() + " 个，拒绝 " + (6 - done.get()) + " 个");
 ```
 
-#### 第 4 段 · 原文件第 19～22 行
+#### 第 4 段 · 原文件第 33～43 行
 
-```python
-def fake_executor(step: str, attempt: int) -> str | None:
-    """快模型 + 工具：执行单步，返回错误信息或 None"""
-    usage["fast"] += 1500
-    return "迁移版本号冲突" if step == "s3" and attempt == 1 else None
+```java
+        // count++ 不是原子操作：读 → 加 1 → 写回。用 LongAdder 后 8 个线程各加 10 万次，结果一定对
+        LongAdder adder = new LongAdder();
+        ExecutorService es = Executors.newFixedThreadPool(8);
+        CountDownLatch end = new CountDownLatch(8);
+        for (int t = 0; t < 8; t++) es.execute(() -> {
+            for (int j = 0; j < 100_000; j++) adder.increment();
+            end.countDown();
+        });
+        end.await();
+        es.shutdown();
+        System.out.println("LongAdder 结果：" + adder.sum());
 ```
 
-#### 第 5 段 · 原文件第 25～32 行
+#### 第 5 段 · 原文件第 45～51 行
 
-```python
-def batches(plan: dict[str, tuple[str, list[str]]], done: set[str]) -> list[list[str]]:
-    left, out = {k for k in plan if k not in done}, []
-    finished = set(done)
-    while left:
-        ready = sorted(k for k in left if all(d in finished for d in plan[k][1]))
-        out.append(ready)  # 同一批互不依赖，可以并行
-        finished |= set(ready); left -= set(ready)
-    return out
-```
-
-#### 第 6 段 · 原文件第 35～49 行
-
-```python
-plan = fake_planner("给 YokeAgent 加一个任务标签接口")
-print("初始计划批次：", batches(plan, set()))
-done: set[str] = set()
-attempts: dict[str, int] = {}
-while len(done) < len(plan):
-    for step in batches(plan, done)[0]:
-        attempts[step] = attempts.get(step, 0) + 1
-        err = fake_executor(step, attempts[step])
-        if err:
-            print(f"  ❌ {step} {plan[step][0]}：{err} -> 请推理模型局部重规划")
-            plan.update(fake_planner("同上", failure=f"{step}: {err}"))
-            print("  新的剩余批次：", batches(plan, done))
-            break
-        done.add(step)
-        print(f"  ✅ {step} {plan[step][0]}")
-```
-
-#### 第 7 段 · 原文件第 51～55 行
-
-```python
-cost = sum(usage[m] / 1e6 * PRICE[m] for m in usage)
-print(f"token：推理 {usage['reasoning']}，快模型 {usage['fast']}，费用 {cost:.4f} 元")
-steps_run = sum(attempts.values())
-all_reasoning = (6800 + 3300 + steps_run * (1500 + 4000)) / 1e6 * PRICE["reasoning"]
-print(f"对比：每步都用推理模型（每步多想 4000 token）约 {all_reasoning:.4f} 元")
+```java
+        // CompletableFuture 的异常不会自己打印，必须 exceptionally / handle 接住
+        String r = CompletableFuture.supplyAsync(() -> { if (true) throw new IllegalStateException("下游超时"); return "ok"; })
+                .exceptionally(e -> "降级结果（" + e.getCause().getMessage() + "）")
+                .get();
+        System.out.println(r);
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-初始计划批次： [['s1', 's2'], ['s3'], ['s4'], ['s5']]
-  ✅ s1 读需求文档
-  ✅ s2 查现有表结构
-  ❌ s3 写数据库迁移：迁移版本号冲突 -> 请推理模型局部重规划
-  新的剩余批次： [['s3a'], ['s3'], ['s4'], ['s5']]
-  ✅ s3a 回滚冲突的旧迁移
-  ✅ s3 重写数据库迁移
-  ✅ s4 写 API 接口
-  ✅ s5 跑测试
-token：推理 10100，快模型 10500，费用 0.1826 元
-对比：每步都用推理模型（每步多想 4000 token）约 0.7776 元
+任务1 → 线程数 1，队列 0
+任务2 → 线程数 1，队列 1
+任务3 → 线程数 1，队列 2
+任务4 → 线程数 2，队列 2
+任务5 → 被拒绝
+任务6 → 被拒绝
+执行完成 4 个，拒绝 2 个
+LongAdder 结果：800000
+降级结果（下游超时）
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-# 初始计划的第一批可以并行执行的步骤是？
-```
+core=2, max=10, 队列用无界 LinkedBlockingQueue。持续提交 1000 个慢任务，最多会有几个线程？
 
-- A. ['s1']
-- B. ['s1', 's2']
-- C. ['s1', 's2', 's3']
-- D. ['s2', 's3']
+- A. 10
+- B. 2
+- C. 1000
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。s1、s2 都没有依赖，是第一批；s3 依赖 s2，要等下一批。
+**正确答案：B**。队列永远不满，就永远不会扩到 max，任务全堆在队列里。
 
 </details>
 
 ### 2. 先作答
 
-# s3 失败后，规划器做了什么？
+volatile int count; 10 个线程各执行 1000 次 count++，结果一定是 10000 吗？
 
-- A. 从头重新规划全部 5 步
-- B. 只插入 s3a"回滚冲突的旧迁移"，并让 s3 依赖 s3a
-- C. 跳过 s3
-- D. 把任务标记失败
+- A. 一定是
+- B. 不一定，volatile 不保证原子性
+- C. 编译错误
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。局部重规划：新的剩余批次是 s3a → s3 → s4 → s5，已完成的 s1、s2 不动。
+**正确答案：B**。count++ 是读、加、写三步，volatile 只保证每次读到最新值，挡不住两个线程同时读到同一个值。
 
 </details>
 
 ### 3. 先作答
 
-# 快模型一共用了多少 token？
+在 CompletableFuture.supplyAsync(() -&gt; httpCall()) 里调用一个要 2 秒的 HTTP 接口，没传线程池。主要风险是？
 
-- A. 7500
-- B. 9000
-- C. 10500
-- D. 10100
-
-<details><summary>答案与解析</summary>
-
-**正确答案：C**。执行了 s1、s2、s3（失败）、s3a、s3、s4、s5 共 7 次，每次 1500，共 10500；10100 是推理模型的用量。
-
-</details>
-
-### 4. 先作答
-
-下面哪种请求最不需要推理模型？
-
-- A. 把需求拆成有依赖的步骤
-- B. 测试失败后分析原因修补计划
-- C. 从一句话里抽取订单号
-- D. 复杂的代码修复
+- A. 没有风险
+- B. 占用公共 ForkJoinPool，拖慢其他用到它的任务（包括并行流）
+- C. 会抛编译错误
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。简单抽取用快模型就够，思考 token 是浪费。
+**正确答案：B**。公共池线程数约等于 CPU 核数减一，阻塞 IO 很快把它占满。应该传自定义的 IO 线程池。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 推理模型和普通模型的区别？</summary>
+<details><summary>1. 线程池提交任务的顺序？</summary>
 
-先在内部生成思考再回答，多步推导和规划更强；思考 token 通常也计费，更慢更贵，推理强度可调。
-
-</details>
-
-<details><summary>2. 推理模型在 Agent 里放哪？</summary>
-
-放在想一次能省很多步的地方：任务分解成依赖图、失败后局部重规划；单步工具调用用快模型。
+核心线程 → 队列 → 非核心线程（到 max）→ 拒绝策略。
 
 </details>
 
-<details><summary>3. 局部重规划的要点？</summary>
+<details><summary>2. 为什么不用 Executors.newFixedThreadPool？</summary>
 
-只把失败步骤和错误信息交给规划器修补，已完成步骤不动；同一步重规划有次数上限，计划用 JSON 校验。
+它用无界队列，任务堆积会 OOM，max 也不生效；生产要手动指定有界队列和拒绝策略。
+
+</details>
+
+<details><summary>3. AtomicInteger 和 LongAdder 怎么选？</summary>
+
+低竞争用 AtomicInteger（CAS）；高并发计数用 LongAdder（分段累加，读时求和）。
 
 </details>
 
 ## 动手任务
 
-① 跑今天的代码，把 `fake_executor` 改成 s4 也失败一次，让规划器返回一个修补（自己设计），确认已完成步骤不会重跑；② 给 `fake_planner` 的返回加一个环依赖（s4 依赖 s5、s5 依赖 s4），给 `batches` 加检测，遇到环直接报错；③ 写一段 5 行的说明：YokeDev 里哪 2 个环节用推理模型、哪 3 个环节用快模型，理由是什么。交付：修改后的代码和输出 + 说明。
+① 运行 `PoolOrder.java`，先预测：把队列容量改成 3、提交 7 个任务，线程数和拒绝数各是多少，再运行验证。② 把拒绝策略换成 `CallerRunsPolicy`，观察任务 5、6 发生了什么（提示：主线程会被卡住，可以先把 gate 换成短暂 sleep）。③ 写下你知识库项目里哪里用了线程池、参数是多少、为什么，作为面试素材。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我在准备"推理模型与 Agent 规划"的面试题。请你扮演面试官，依次问我：① 推理模型和普通模型在 Agent 里分别放在哪；② 规划失败后为什么局部重规划而不是从头规划；③ 思考 token 的成本怎么控制；④ 怎么评测规划质量。一次一个问题，不要提示答案；我回答后如果没有给出具体机制（比如预算、上限、校验），就追问一次"具体怎么做"。最后给我一个 1～10 分的评分和最需要补的一点。
+你是字节的 Java 并发面试官。请出一个线上场景：“接口在大促时大量超时，jstack 发现某个线程池的线程全部 WAITING”。一步步追问我：可能原因是什么、怎么定位、线程池参数怎么调、拒绝策略怎么选。每次只问一个问题，我答完你再追问，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

@@ -1,12 +1,7 @@
-第一次: 按「langgraph 0.2 checkpoint」检索到的结论
---- 历史（新 → 旧）---
-step= 2 next=() query='langgraph 0.2 checkpoint'
-step= 1 next=('search',) query='langgraph 0.2 checkpoint'
-step= 0 next=('plan',) query=''
-step=-1 next=('__start__',) query=None
-回放后执行次数: {'plan': 1, 'search': 2}
-分叉后: 按「langgraph 1.3 checkpoint」检索到的结论
-分叉后执行次数: {'plan': 1, 'search': 3}
-当前最新状态: 按「langgraph 1.3 checkpoint」检索到的结论
-历史条数: 4 -> 8
-新增的 (step, source)，新 → 旧: [(3, 'loop'), (2, 'update'), (3, 'loop'), (2, 'fork')]
+['<资料>', '[1] VIP 用户 30 天内可退款。', '[2] 退款原路退回，5 个工作日内到账。']
+通过 | VIP 用户 30 天内可以退款。
+数字不符 ['3'] | 退款 3 个工作日到账。
+引用越界 [5] | 退款不收手续费。
+最终回答: VIP 用户 30 天内可以退款[1]。
+来源: [{'n': 1, 'doc': '退款政策.pdf', 'loc': 'p2', 'chunk': 'c7'}]
+{'answer': '不知道：知识库里没有找到相关内容。', 'sources': []}

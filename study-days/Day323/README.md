@@ -1,21 +1,21 @@
-# Day 323 · 面试复盘（三）
+# Day 323 · 场景题：高并发设计
 
-> 第 47 周 · 投递与面试（二） ｜ 阶段 P6 · 投递与面试
-> 日期：2027-11-01（周一） ｜ 类型：课程日
+> 第 47 周 · 面试冲刺（二） ｜ 阶段 P4 · Q4 · 大厂冲刺与履历变现
+> 日期：2027-11-08（周一） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：用一份"系统设计面"示例面经做复盘：知道这类面试 60 分钟怎么分配，能按"澄清 → 估算 → 架构 → 深挖 → 取舍"答出企业级 Agent 平台，并接住 6 层追问
+**今天学完你要能做到**：用"先问量级 → 画链路 → 逐层削峰 → 一致性兜底"的框架答秒杀等高并发场景题，并能讲清防超卖和一人一单
 
-**为什么值得学**：武汉 Agent 平台研发岗的二面、三面基本都有系统设计；挂在这一轮的人，多数不是不会，而是没澄清需求就画图、没数字就谈扩容、被追问时只会说"加机器"
+**为什么值得学**：高并发场景题是大厂二面的固定环节，考的不是背方案，而是能不能把每一层为什么这么做、出问题怎么兜底讲清楚
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 系统设计面的 5 段答法？
-2. Little 定律怎么用在 Agent 平台？
-3. Agent 平台的瓶颈一般在哪？
+1. 高并发场景题的答题框架？
+2. 秒杀怎么防超卖和一人一单？
+3. Redis 扣了库存但下单失败怎么办？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,78 +23,46 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| 系统设计面 | 面试官给一个开放题（如"设计一个 Agent 平台"），看你怎么拆需求、估规模、画架构、讲取舍 |
-| 容量估算 | 把"每天多少任务"换成"高峰多少 QPS、同时多少在跑、要几台机器、每天花多少钱" |
-| Little 定律 | 同时在系统里的数量 L = 到达速率 λ × 每个停留时间 W，排队论里最常用的公式 |
-| TPM | Tokens Per Minute，模型厂商按每分钟 token 数限流，Agent 平台的真实瓶颈常在这里 |
-| 追问链 | 面试官顺着你的回答一层层往下问，直到你答不上来，看你的真实深度在哪一层 |
-| 面经复盘 | 面完当天按"题目 → 我的回答 → 标准答案 → 差距 → 补强动作"写下来 |
+| synchronized | 给方法加锁，同一时刻只让一个线程进，模拟 Redis 单线程执行 Lua |
+| ThreadPoolExecutor | 线程池本体，显式写核心数、队列、拒绝策略（见第 317 天） |
+| CountDownLatch | 倒数计数器，减到 0 才放行，像 Promise.all 等全部完成 |
+| 死信 | 重试多次仍失败的消息，单独存放等人工处理（见第 304 天） |
 
-**结论**：系统设计面考的是**思考顺序**，不是背架构图。先花 5 分钟问清楚规模和约束，再用数字推出瓶颈，最后围绕瓶颈讲设计和取舍。下面是一份**为教学整理的示例面经**（不是某家公司的真题），你面完真实面试后照这个格式写自己的。
+**先说结论**：高并发设计就是**一层层把流量挡在数据库之前**，每一层都要说清"挡掉多少、挡不住怎么办"。
 
-#### 示例面经：Agent 平台研发岗二面（60 分钟）
+**答题框架（5 步）**：① 先问量级（多少人抢、多少库存、峰值 QPS 多少）→ ② 画请求链路 → ③ 逐层说削峰手段 → ④ 说一致性怎么兜底 → ⑤ 说监控和降级。上来就说"用 Redis + MQ"会被打断。
 
-| 时间 | 面试官 | 示例候选人的表现 | 问题在哪 |
-| --- | --- | --- | --- |
-| 0–3 分 | "设计一个企业内部用的 Agent 执行平台" | 直接开始画网关、服务、数据库 | 没问规模、任务类型、SLA |
-| 3–25 分 | "每天大概 20 万任务，你算算要多少资源" | "大概要十几台机器" | 没有推导过程，数字拍脑袋 |
-| 25–45 分 | "Worker 挂了任务怎么办？模型限流怎么办？" | "重试"，"加机器" | 没讲 Checkpoint、幂等、令牌桶 |
-| 45–60 分 | "如果每个任务步数翻倍呢？" | 说不清哪里先扛不住 | 没有把估算和瓶颈联系起来 |
+**连环追问链**（起点："设计一个秒杀系统"）
 
-#### 标准答案（按 5 段答）
+| 层 | 追问 | 答题要点 |
+| --- | --- | --- |
+| 1 | 整体怎么设计？ | 前端：按钮置灰防连点、答题或验证码打散峰值；静态页走 CDN；网关按用户和接口限流；Redis 预扣库存；MQ 异步下单；数据库只承接成功的那几千单 |
+| 2 | 怎么防超卖？ | Redis 里"判断库存 + 扣减"用 Lua 脚本原子执行；数据库兜底用 `UPDATE ... SET stock = stock - 1 WHERE id = ? AND stock > 0`，影响行数为 0 就是卖完了 |
+| 3 | 怎么保证一人一单？ | Lua 里先查 Redis Set 是否买过，和扣库存放在同一个脚本里；数据库建 (用户 ID, 活动 ID) 唯一索引做最后一道防线 |
+| 4 | Redis 扣了库存，下单失败怎么办？ | MQ 消费失败重试，超过次数进死信并回补 Redis 库存；发消息用事务消息或本地消息表保证不丢；每晚 Redis 和数据库对账 |
+| 5 | 热点和极端情况？ | 库存 key 是热点：拆成多个分段 key 分散到不同节点；售罄后在本地内存打标记，后续请求不再访问 Redis；Redis 挂了直接降级成"活动太火爆"，绝不放流量打数据库 |
 
-**① 澄清需求（3～5 分钟）**：问这 6 件事——每天任务量和高峰倍数、平均步数、单步模型和工具耗时、能不能丢任务、多租户隔离要求、是否需要人工审批。把答案写在白板角上，后面的数字都从这里来。
-
-**② 容量估算（5 分钟）**：用今天的代码那套算法。20 万任务 / 天，高峰 3 倍 → 约 6.9 个新任务 / 秒；每个任务 8 步 × 5 秒 = 40 秒 → **高峰同时在跑约 278 个**（Little 定律）；模型调用约 55.6 QPS，每步 3000 token → **TPM 约 1000 万**。结论先说：**Worker 不是瓶颈（6 台够），模型配额和成本才是**。
-
-**③ 架构（10 分钟）**：
+**Redis Lua 脚本参考**（今天的代码用 synchronized 方法模拟它：Redis 单线程执行整段脚本，相当于整段加锁，顺序同样是"先查是否买过 → 再查库存 → 扣减成功后才记入已购"，售罄的用户不会被记成已购）：
 
 ```
-客户端 / API ──▶ API 网关（鉴权、租户、限流）
-                  │ 写任务表 + 投递队列（同一事务或 Outbox）
-                  ▼
-           调度器（按租户公平调度、优先级、截止时间）
-                  ▼
-           Worker 池（Agent Loop，每步写 Checkpoint）
-             │            │              │
-       模型网关       工具执行（沙箱）    Trace / 评测
-   （令牌桶、Fallback、 （幂等键、超时、   （OpenTelemetry、
-     缓存、预算）       权限分级）         成本看板）
-                  ▼
-     PostgreSQL（任务、步骤、Checkpoint）+ Redis（队列、限流计数）
+-- KEYS[1] 库存 key，KEYS[2] 已购用户 Set，ARGV[1] 用户 ID
+if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then return 2 end  -- 重复购买
+local stock = tonumber(redis.call('GET', KEYS[1]))
+if stock == nil or stock <= 0 then return 1 end                     -- 售罄
+redis.call('DECR', KEYS[1])
+redis.call('SADD', KEYS[2], ARGV[1])
+return 0                                                             -- 成功，发 MQ
 ```
 
-**④ 深挖（20 分钟）**：主动挑 3 个最难的讲——**不丢**（每步 Checkpoint + 至少一次投递 + 工具幂等）、**扛得住**（模型网关做全局令牌桶，按租户分配 TPM，排队超过截止时间直接失败而不是无限等）、**安全**（工具在沙箱里跑，高危操作人工确认）。
+**为什么"查库存"和"扣库存"必须原子**：库存剩 1，请求 A 执行 GET 得到 1，还没来得及 DECR；这时请求 B 也 GET，同样得到 1。两个都认为有货，各自 DECR，库存变成 -1，超卖。两步之间这段空档就是并发窗口，放进同一个 Lua 脚本后，Redis 执行完 A 的整段才处理 B。
 
-**⑤ 取舍与演进（5 分钟）**：先单库 + Redis，任务表按租户和时间分区；Trace 每天约 30 GB，热数据 7 天、冷数据转对象存储；规模再大再拆调度器、引入 Temporal 一类的持久化执行引擎。
+**代码里的线程池**：按第 317 天的规范用 `new ThreadPoolExecutor` 显式写核心线程数、有界队列和拒绝策略，不用 `Executors.newFixedThreadPool`（它的队列无界，任务堆积会撑爆内存）。
 
-#### 追问链（每层都要能接住）
+**其他高频高并发题**：点赞 / 计数（Redis 计数 + 定时批量落库）、热点新闻 Feed（推拉结合、大 V 用拉模式）、短链生成（发号器 + Base62）、排行榜（ZSet）。框架都一样：先问量级，再逐层削峰。
 
-| 层 | 追问 | 标准答案要点 | 回看 |
-| --- | --- | --- | --- |
-| 1 | 步数翻倍哪里先扛不住？ | 同时在跑和 TPM 都翻倍（278→556，1000 万→2000 万），成本翻倍；先撞的是模型配额，不是 Worker | 第 255 天 |
-| 2 | 模型配额不够怎么办？ | 网关令牌桶 + 按租户配额；多厂商 Fallback；缓存和小模型路由降 token；排队有截止时间 | 第 192、235 天 |
-| 3 | Worker 被杀，任务怎么继续？ | 任务租约过期后重新投递，从最后一个 Checkpoint 恢复；已执行的工具靠幂等键不重复 | 第 185 天 |
-| 4 | 一个大租户提交 1 万个任务？ | 按租户分队列 + 轮询或加权公平调度，单租户并发上限，其他租户不被饿死 | 第 191 天 |
-| 5 | 怎么知道平台变差了？ | Trace 看每步时延和 token；成功率、P95、成本告警；模型或 Prompt 变更先跑评测集回归 | 第 204、214 天 |
-| 6 | 为什么不直接用 Temporal？ | 规模和团队熟悉度；先自研轻量状态机满足需求，接口按 Workflow / Activity 划分，后面可迁移 | 第 186 天 |
+前端类比：按钮置灰、防抖就是第一层削峰，你天天在做，答题时可以从这里讲起，显得很自然。
 
-#### 面完当天的复盘模板
-
-```
-公司 / 轮次 / 日期：
-题目原文：
-我的回答（按时间线，尽量还原原话）：
-卡住的那一层追问：第 __ 层，问题是：
-标准答案（查课程第 __ 天）：
-差距类型：□ 不知道  □ 知道但讲不清  □ 没有数字  □ 没有项目证据
-补强动作（今天做 / 本周做）：
-下次开口第一句话：
-```
-
-**今天的代码**：容量估算小工具。面试时不用写代码，但你要能在白板上 2 分钟算出同样的数，并且**只改一个参数**就能回答"步数翻倍会怎样"。
-
-**面试这样答：**（题目：设计一个每天 20 万任务的企业 Agent 平台）我先确认规模：高峰 3 倍、每个任务约 8 步、单步 5 秒，按 Little 定律高峰同时在跑约 280 个，模型 TPM 约 1000 万，所以瓶颈是模型配额和成本，不是 Worker。架构上 API 网关做鉴权和租户限流，任务进队列，调度器按租户公平调度，Worker 每步写 Checkpoint，工具带幂等键在沙箱里执行，模型网关统一做令牌桶、Fallback 和预算，Trace 和评测保证能看见、不变差。步数翻倍时配额和成本也翻倍，我会先上缓存和小模型路由，再谈加配额。
+**面试这样答：**"我先确认量级，假设 100 万人抢 1000 件。设计上一层层削峰：前端置灰和验证码打散请求，网关按用户限流，Redis 用 Lua 原子地判断一人一单并预扣库存，成功的只发 MQ 消息，消费者异步写库，数据库用 stock > 0 条件更新和唯一索引兜底。下单失败会回补库存，每晚对账。Redis 不可用时直接降级，不让流量打到数据库。"
 
 ## 代码：一行一行敲
 
@@ -103,8 +71,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day323_capacity.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `SeckillSim.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -115,111 +83,88 @@ node study-days/day.js 323 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day323_capacity.py
+java SeckillSim.java
 ```
 
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 6 | `class Load` |
-| 17 | `def estimate()` |
-
-### 分段参考（共 6 段，建议每段敲完保存一次）
+### 分段参考（共 5 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～2 行
 
-```python
-# 系统设计面的"容量估算"小工具：把面试官给的业务量换成机器、配额和钱
-from dataclasses import dataclass
+```java
+import java.util.*;
+import java.util.concurrent.*;
 ```
 
-#### 第 2 段 · 原文件第 5～14 行
+#### 第 2 段 · 原文件第 4～9 行
 
-```python
-@dataclass(frozen=True)
-class Load:
-    tasks_per_day: int      # 每天提交的 Agent 任务数
-    peak_ratio: float       # 高峰时段流量是平均值的几倍
-    steps_per_task: int     # 每个任务平均几步（每步一次模型调用）
-    llm_latency_s: float    # 每次模型调用平均耗时（秒）
-    tool_latency_s: float   # 每步工具执行平均耗时（秒）
-    tokens_per_step: int    # 每步输入 + 输出 token
-    price_per_mtok: float   # 每百万 token 价格（元，示例值）
-    trace_kb_per_step: int  # 每步 Trace 和日志大小（KB）
+```java
+// 秒杀场景模拟：一人一单去重 → 预扣库存（模拟 Redis Lua）→ 队列异步落库（模拟 MQ）
+public class SeckillSim {
+    static int stock = 10;                                                // Redis 里的库存
+    static final Set<Integer> bought = new HashSet<>();                   // Redis Set：已抢到的用户
+    static final BlockingQueue<Integer> mq = new LinkedBlockingQueue<>(); // MQ：下单消息
+    static int dup = 0, soldOut = 0, ok = 0;
 ```
 
-#### 第 3 段 · 原文件第 17～32 行
+#### 第 3 段 · 原文件第 11～20 行
 
-```python
-def estimate(load: Load, worker_slots: int) -> dict[str, str]:
-    avg_tps = load.tasks_per_day / 86400                      # 平均每秒新任务
-    peak_tps = avg_tps * load.peak_ratio
-    task_seconds = load.steps_per_task * (load.llm_latency_s + load.tool_latency_s)
-    in_flight = peak_tps * task_seconds                       # Little 定律：L = λ × W
-    llm_qps = peak_tps * load.steps_per_task
-    tpm = llm_qps * 60 * load.tokens_per_step                 # 模型厂商按每分钟 token 限流
-    daily_tokens = load.tasks_per_day * load.steps_per_task * load.tokens_per_step
-    cost = daily_tokens / 1_000_000 * load.price_per_mtok
-    trace_gb = load.tasks_per_day * load.steps_per_task * load.trace_kb_per_step / 1024 / 1024
-    workers = -(-in_flight // worker_slots)                   # 向上取整
-    return {
-        "高峰新任务/秒": f"{peak_tps:.2f}",
-        "单任务耗时(秒)": f"{task_seconds:.0f}",
-        "高峰同时在跑": f"{in_flight:.0f}",
-        "高峰模型 QPS": f"{llm_qps:.1f}",
-```
-
-#### 第 4 段 · 原文件第 33～38 行
-
-```python
-        "高峰 TPM": f"{tpm / 10000:.0f} 万",
-        "每天 token": f"{daily_tokens / 1e8:.2f} 亿",
-        "每天模型费用": f"{cost:,.0f} 元",
-        "每天 Trace": f"{trace_gb:.1f} GB",
-        f"Worker 数(每台 {worker_slots} 槽)": f"{workers:.0f}",
+```java
+    // 对应 Redis Lua 脚本：Redis 单线程执行整段脚本，中间不会插入别的请求，这里用 synchronized 模拟
+    // 顺序和 Lua 一致：先查是否买过 → 再查库存 → 扣减成功后才记入已购
+    static synchronized void tryBuy(int userId) {
+        if (bought.contains(userId)) { dup++; return; }   // 已经抢到过：重复请求被挡
+        if (stock <= 0) { soldOut++; return; }             // 售罄：不记入已购，库存永远不会扣成负数
+        stock--;
+        bought.add(userId);                                // 扣减成功后才 SADD
+        ok++;
+        mq.offer(userId); // 不在请求线程里写数据库，只发消息
     }
 ```
 
-#### 第 5 段 · 原文件第 41～46 行
+#### 第 4 段 · 原文件第 22～37 行
 
-```python
-base = Load(tasks_per_day=200_000, peak_ratio=3.0, steps_per_task=8,
-            llm_latency_s=4.0, tool_latency_s=1.0, tokens_per_step=3000,
-            price_per_mtok=4.0, trace_kb_per_step=20)
-print("== 基线：每天 20 万任务 ==")
-for k, v in estimate(base, worker_slots=50).items():
-    print(f"{k}：{v}")
+```java
+    public static void main(String[] args) throws Exception {
+        // 显式参数建线程池：16 个核心线程、有界队列 256、满了直接拒绝（不用 Executors 的无界队列）
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(16, 16, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(256), new ThreadPoolExecutor.AbortPolicy());
+        CountDownLatch start = new CountDownLatch(1), done = new CountDownLatch(200);
+        // 100 个用户，每人狂点 2 次，共 200 个并发请求
+        for (int i = 0; i < 200; i++) {
+            int userId = i % 100;
+            pool.execute(() -> {
+                try { start.await(); tryBuy(userId); } catch (InterruptedException ignored) {
+                } finally { done.countDown(); }
+            });
+        }
+        start.countDown(); // 所有请求同时放出去
+        done.await();      // 等 200 个请求都处理完再统计，输出才确定
+        pool.shutdown();
 ```
 
-#### 第 6 段 · 原文件第 48～53 行
+#### 第 5 段 · 原文件第 39～49 行
 
-```python
-# 面试官追问：步数翻倍会怎样？只改一个参数重新算
-double = Load(**{**base.__dict__, "steps_per_task": 16})
-print("== 追问：每个任务 16 步 ==")
-r1, r2 = estimate(base, 50), estimate(double, 50)
-for k in ("高峰同时在跑", "高峰 TPM", "每天模型费用"):
-    print(f"{k}：{r1[k]} -> {r2[k]}")
+```java
+        // 消费者：异步创建订单（真实场景写 MySQL，用订单号唯一索引兜底防重）
+        List<Integer> orders = new ArrayList<>();
+        mq.drainTo(orders);
+        synchronized (SeckillSim.class) {
+            System.out.println("请求总数：200");
+            System.out.println("抢购成功：" + ok + "，重复请求被挡：" + dup + "，已售罄：" + soldOut);
+            System.out.println("剩余库存：" + stock + "（不会出现负数）");
+            System.out.println("MQ 里的订单消息：" + orders.size() + " 条，用户不重复：" + (new HashSet<>(orders).size() == orders.size()));
+        }
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-== 基线：每天 20 万任务 ==
-高峰新任务/秒：6.94
-单任务耗时(秒)：40
-高峰同时在跑：278
-高峰模型 QPS：55.6
-高峰 TPM：1000 万
-每天 token：48.00 亿
-每天模型费用：19,200 元
-每天 Trace：30.5 GB
-Worker 数(每台 50 槽)：6
-== 追问：每个任务 16 步 ==
-高峰同时在跑：278 -> 556
-高峰 TPM：1000 万 -> 2000 万
-每天模型费用：19,200 元 -> 38,400 元
+请求总数：200
+抢购成功：10，重复请求被挡：10，已售罄：180
+剩余库存：0（不会出现负数）
+MQ 里的订单消息：10 条，用户不重复：true
 ```
 
 ## 自测题（先作答，再点开答案）
@@ -227,94 +172,90 @@ Worker 数(每台 50 槽)：6
 ### 1. 看代码，猜输出
 
 ```python
-# 运行今天的代码
-# 基线参数下，"高峰同时在跑"是多少？
+UPDATE goods SET stock = stock - 1 WHERE id = 1 AND stock > 0;
+库存已经是 0 时执行，结果是？
 ```
 
-- A. 6.94
-- B. 40
-- C. 278
-- D. 556
+- A. 库存变成 -1
+- B. 影响 0 行，库存不变
+- C. 抛出异常
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。高峰 6.94 个新任务 / 秒 × 每个任务 40 秒 ≈ 278，这就是 Little 定律 L = λ × W。
+**正确答案：B**。条件不满足就不更新，应用层根据影响行数判断是否售罄，这是数据库层防超卖的兜底。
 
 </details>
 
 ### 2. 先作答
 
-每个任务的步数从 8 步变成 16 步，下面哪个说法正确？（看代码输出）
+SeckillSim 中 100 个用户各请求 2 次、库存 10，扣减成功才记入已购。"重复请求被挡"是多少？
 
-- A. 只有成本翻倍
-- B. 同时在跑、TPM、成本都翻倍
-- C. Worker 数不变，所以没有影响
-- D. TPM 不变，因为 QPS 没变
+- A. 10
+- B. 90
+- C. 100
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。步数翻倍，单任务耗时和模型调用次数都翻倍：278→556，1000 万→2000 万 TPM，19,200→38,400 元。
+**正确答案：A**。只有抢到的 10 个用户会被记入已购，他们的另一次请求被挡，共 10 次；没抢到的 90 人没被记入已购，两次请求都返回售罄，共 180 次。
 
 </details>
 
 ### 3. 先作答
 
-系统设计面开场，面试官说"设计一个 Agent 平台"，第一步最该做什么？
+为什么"判断库存"和"扣减库存"要放在一个 Lua 脚本里？
 
-- A. 马上画架构图
-- B. 先问规模、步数、耗时、能否丢任务、租户隔离和审批
-- C. 先讲用 LangGraph 还是自研
-- D. 先报自己项目的技术栈
+- A. 写起来更短
+- B. 两步分开会有并发窗口，多个请求同时看到库存为 1，导致超卖
+- C. Lua 比 Java 快
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。后面的估算、瓶颈和取舍都依赖这些约束，不问就只能拍脑袋。
+**正确答案：B**。Redis 单线程执行一个 Lua 脚本，中间不会插入其他命令，保证"先查后改"是原子的。
 
 </details>
 
 ### 4. 先作答
 
-这道题按估算结果，最先撞上的瓶颈通常是？
+秒杀时 Redis 集群挂了，最合理的处理是？
 
-- A. Worker 机器数
-- B. PostgreSQL 磁盘
-- C. 模型 TPM 配额和成本
-- D. 前端带宽
+- A. 所有请求改走数据库扣库存
+- B. 降级返回"活动太火爆"，保护数据库
+- C. 无限重试 Redis
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。278 个在跑只要 6 台 50 槽的 Worker；而 1000 万 TPM 和每天约 2 万元模型费用才是要重点设计的。
+**正确答案：B**。数据库扛不住秒杀流量，放过去会让整个系统一起挂。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 系统设计面的 5 段答法？</summary>
+<details><summary>1. 高并发场景题的答题框架？</summary>
 
-澄清需求 → 容量估算 → 架构 → 主动深挖 3 个难点（不丢、扛得住、安全）→ 取舍与演进。
-
-</details>
-
-<details><summary>2. Little 定律怎么用在 Agent 平台？</summary>
-
-同时在跑 = 高峰到达速率 × 单任务耗时，例如 6.9 个 / 秒 × 40 秒 ≈ 278，用它推 Worker 槽位和并发上限。
+先问量级 → 画链路 → 逐层削峰（前端、CDN、网关限流、Redis、MQ）→ 一致性兜底 → 监控降级。
 
 </details>
 
-<details><summary>3. Agent 平台的瓶颈一般在哪？</summary>
+<details><summary>2. 秒杀怎么防超卖和一人一单？</summary>
 
-模型 TPM 配额和成本，不在 Worker；对策是网关令牌桶、租户配额、缓存、小模型路由、排队截止时间。
+Redis Lua 原子地判断已购 + 扣库存；数据库用 stock &gt; 0 条件更新和 (用户, 活动) 唯一索引兜底。
+
+</details>
+
+<details><summary>3. Redis 扣了库存但下单失败怎么办？</summary>
+
+MQ 重试，超限进死信并回补 Redis 库存；事务消息或本地消息表防丢；定时对账。
 
 </details>
 
 ## 动手任务
 
-① 把今天代码里的参数改成你最近一次面试（或第 254～255 天）的题目数字，跑一遍并把结果抄到白板草稿；② 按"复盘模板"写一份系统设计面复盘（真实面试优先，没有就用今天的示例面经，假装你是候选人重答一遍）；③ 6 层追问每层用 2 句话写出你的答案，标出哪一层你需要回看课程。交付：`docs/interview/review-03-system-design.md`（放私有笔记，不要提交公司名和面试官信息到公开仓库）。
+① 运行 `SeckillSim.java`，把库存改成 0、把每人请求次数改成 3，先预测三个计数再运行核对。② 在 `interview/scenario-seckill.md` 里画出你的秒杀链路图（ASCII 或 Mermaid），每一层标注"挡掉多少流量、挡不住怎么办"。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是一位 AI Agent 平台团队的面试官，正在进行 45 分钟的系统设计面。题目：设计一个每天 20 万任务的企业 Agent 执行平台。规则：我开场如果没问需求就直接画架构，请打断我并提醒；我给出估算后，请让我说出推导过程；然后按"步数翻倍 → 配额不够 → Worker 被杀 → 大租户 → 怎么发现变差"顺序追问，一次只问一个问题，不要给出答案或提示关键词。结束后按"澄清、估算、架构、深挖、取舍"5 项各打 1～5 分，并指出我哪一句话没有数字支撑。
+你是阿里的系统设计面试官。请出题"设计一个 100 万人抢 1000 件商品的秒杀系统"，先看我会不会主动问量级。然后按：整体链路 → 防超卖 → 一人一单 → 扣库存后下单失败 → 热点 key 和 Redis 故障，连环追问 5 层。一次一个问题，不给答案；我漏掉兜底方案时，追问"如果这一步失败了呢"。
 ```
 
 ## 完成标准（今天算学会的证据）

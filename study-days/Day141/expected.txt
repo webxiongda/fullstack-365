@@ -1,6 +1,7 @@
-第一次运行失败: 进程被 kill（模拟）
-重启后读到的进度: ['search: 查到 3 篇关于 LangGraph 的资料']
-下一个要跑的节点: ('write',)
-最终日志: ['search: 查到 3 篇关于 LangGraph 的资料', 'write: 报告已生成']
-节点执行次数: {'search': 1, 'write': 2}
-task-42 的 checkpoint 步号（新→旧）: [2, 1, 0, -1]
+handbook.pdf | p1 | Refund within 7 days.
+handbook.pdf | p2 | VIP refund within 30 days.
+policy.docx | 段1/标题 | 报销制度
+policy.docx | 段2/正文 | 差旅住宿每晚上限 500 元
+guide.md | 产品手册 | 简介
+guide.md | 产品手册 > 退款 | 7 天无理由
+guide.md | 产品手册 > 发票 | 联系财务

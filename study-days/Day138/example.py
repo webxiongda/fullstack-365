@@ -1,61 +1,50 @@
-# 工具调用节点：假模型节点产出 tool_calls -> ToolNode 执行 -> 结果回到模型（langgraph==1.3.2 + langchain-core==1.9.4）
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.tools import tool
-from langgraph.graph import START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode, tools_condition
+# Rerank：召回 top-N（快但粗）→ 交叉编码器逐对打分（慢但准）→ 取 top-k，低于阈值就承认"不知道"
+import re
 
-ORDERS = {"A100": "已发货", "A200": "待付款"}
-
-
-@tool
-def get_order(order_id: str) -> str:
-    """查询订单状态"""
-    if order_id not in ORDERS:
-        raise ValueError(f"订单 {order_id} 不存在")
-    return f"{order_id} {ORDERS[order_id]}"
+QUERY = "API Key 过期了怎么办"
+RECALLED = [  # 混合检索 RRF 后的前 6 名（召回阶段的顺序）
+    ("d7", "常见报错排查指南：先看错误码，再看日志"),
+    ("d2", "API Key 是调用接口的凭证，不要泄露"),
+    ("d9", "Key 的权限范围可以在控制台修改"),
+    ("d1", "ERR-4031 表示 API Key 已过期，请在控制台重新生成新的 Key"),
+    ("d4", "账号过期后数据会保留 30 天"),
+    ("d6", "API Key 过期前 7 天会发邮件提醒"),
+]
+RELEVANT = {"d1", "d6"}  # 人工标注：真正回答了问题的文档
 
 
-@tool
-def refund(order_id: str, amount: int) -> str:
-    """发起退款，amount 单位是分"""
-    return f"{order_id} 退款 {amount / 100:.2f} 元已受理"
+def terms(text: str) -> set[str]:
+    words = {w.lower() for w in re.findall(r"[A-Za-z0-9\-]+", text)}
+    for seg in re.findall(r"[\u4e00-\u9fff]+", text):
+        words |= {seg[i:i + 2] for i in range(len(seg) - 1)}
+    return words
 
 
-TOOLS = [get_order, refund]
+def fake_cross_encoder(query: str, doc: str) -> float:
+    """假的交叉编码器：真实模型（如 bge-reranker）把 query 和 doc 拼在一起过一遍 Transformer 输出 0～1 分。
+    这里用规则模拟它"同时看两边"的能力：覆盖率 + 关键短语是否连在一起 + 是否给出了动作"""
+    q, d = terms(query), terms(doc)
+    coverage = len(q & d) / len(q)
+    if coverage < 0.3:  # 话题都对不上，后面的加分不算
+        return round(coverage * 0.5, 2)
+    phrase = 0.3 if re.search(r"api key (已)?过期", doc.lower()) else 0.0
+    action = 0.2 if re.search(r"重新生成|更换|续期", doc) else 0.0
+    return round(min(1.0, coverage * 0.5 + phrase + action), 2)
 
 
-def on_tool_error(e: ValueError) -> str:  # 默认只兜住"参数不合法"；业务异常要自己声明，否则整张图崩掉
-    return f"工具报错：{e}。请换个参数或告诉用户。"
+def precision_at(ids: list[str], k: int) -> float:
+    return len(set(ids[:k]) & RELEVANT) / k
 
 
-def fake_model(s: MessagesState) -> dict:
-    """假模型：看最后几条 ToolMessage 决定下一步，结构和真实模型返回的 AIMessage 一样"""
-    results = [m for m in s["messages"] if isinstance(m, ToolMessage)]
-    if not results:  # 第 1 轮：一次返回两个工具调用（并行工具调用）
-        calls = [{"name": "get_order", "args": {"order_id": "A100"}, "id": "c1"},
-                 {"name": "get_order", "args": {"order_id": "A999"}, "id": "c2"}]
-        return {"messages": [AIMessage(content="", tool_calls=calls)]}
-    if len(results) == 2:  # 第 2 轮：看到 A999 报错，只给 A100 退款
-        return {"messages": [AIMessage(content="", tool_calls=[
-            {"name": "refund", "args": {"order_id": "A100", "amount": 2990}, "id": "c3"}])]}
-    return {"messages": [AIMessage(content="A100 已退款 29.90 元；A999 查无此单，请核对单号。")]}
+before = [d for d, _ in RECALLED]
+scored = sorted(((fake_cross_encoder(QUERY, t), d) for d, t in RECALLED), key=lambda x: (-x[0], x[1]))
+after = [d for _, d in scored]
+print("召回顺序:", before, "P@2 =", precision_at(before, 2))
+print("重排打分:", [(d, s) for s, d in scored])
+print("重排顺序:", after, "P@2 =", precision_at(after, 2))
 
-
-g = StateGraph(MessagesState)
-g.add_node("model", fake_model)
-g.add_node("tools", ToolNode(TOOLS, handle_tool_errors=on_tool_error))  # 执行 tool_calls，结果包成 ToolMessage
-g.add_edge(START, "model")
-g.add_conditional_edges("model", tools_condition)  # 有 tool_calls 去 tools，否则结束
-g.add_edge("tools", "model")  # 工具结果回到模型：这就是 Agent Loop
-app = g.compile()
-
-print("工具 Schema:", get_order.name, get_order.args)
-for chunk in app.stream({"messages": [HumanMessage(content="A100 和 A999 帮我退款")]}, stream_mode="updates"):
-    for node, update in chunk.items():
-        for m in update["messages"]:
-            if isinstance(m, AIMessage) and m.tool_calls:
-                print(f"[{node}] 调用", [(c["name"], c["args"]) for c in m.tool_calls])
-            elif isinstance(m, ToolMessage):
-                print(f"[{node}] {m.tool_call_id} status={m.status} -> {m.content}")
-            else:
-                print(f"[{node}] 回答: {m.content}")
+THRESHOLD = 0.5  # 最高分都低于阈值：不把无关片段塞给大模型，直接回答"没找到"
+for q in [QUERY, "发票怎么开"]:
+    ranked = sorted(((fake_cross_encoder(q, t), d) for d, t in RECALLED), reverse=True)
+    ctx = [d for s, d in ranked[:3] if s >= THRESHOLD]
+    print(f"{q}: 最高分 {ranked[0][0]} ->", f"送给模型 {ctx}" if ctx else "回答：知识库里没有找到相关内容")

@@ -1,20 +1,21 @@
-# Day 243 · Git 分支隔离与 worktree
+# Day 243 · 时间旅行与状态回放
 
-> 第 35 周 · Coding Agent 原理 ｜ 阶段 P4 · Agent 工程化
-> 日期：2027-08-13（周五） ｜ 类型：课程日
+> 第 35 周 · LangGraph 生产化 ｜ 阶段 P3 · Q3 · Python 双栈与 AI 工程壁垒
+> 日期：2027-08-20（周五） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能用 git worktree 给每个 Agent 任务开独立分支和目录，在 Python 里用 subprocess 安全地调 git，并能列出 diff、丢弃失败任务、说清为什么同一分支不能开两个 worktree
+**今天学完你要能做到**：能用 get_state_history 翻出一个任务的所有 Checkpoint，从过去某一步回放，或用 update_state 改状态分叉重跑，并说清原历史为什么还在
 
-**为什么值得学**：M35 的验收第一条就是"每个任务一个独立分支和 worktree"；面试官会问"Agent 改坏了怎么办""多个 Agent 同时改一个仓库怎么办"
+**为什么值得学**：Agent 出错时最难的是复现；时间旅行让你回到出错前一步改一个值再跑，是调试、人工纠错和回归测试的利器，面试官常拿它考你对 Checkpoint 的理解深度
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 2 个问题：
+先不看答案，试着回答下面 3 个问题：
 
-1. 为什么 Agent 任务用 git worktree？
-2. Python 里调 git 要注意什么？
+1. LangGraph 的回放和分叉怎么做？
+2. 时间旅行之后原来的历史还在吗？
+3. 生产里用时间旅行要注意什么？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -22,58 +23,64 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| git worktree | 同一个仓库同时检出多个工作目录，每个目录对应一个分支，共享同一份 .git 对象库 |
-| 分支隔离 | Agent 只在自己的分支上提交，主干 main 不受影响，最后通过 PR / 合并进入主干 |
-| porcelain 输出 | git 给脚本用的稳定格式（`--porcelain`），字段固定，适合程序解析 |
-| GIT_CONFIG_GLOBAL | 环境变量，指定全局配置文件；设成空设备就不读用户的 ~/.gitconfig |
-| prune | 清理已经被删掉目录的 worktree 记录 |
+| 时间旅行 | 回到某个历史 Checkpoint，从那里重新执行 |
+| get_state_history | 按新到旧列出一个 thread 的所有快照，支持 `limit`、`before`、`filter` |
+| 回放 replay | `invoke(None, 历史快照的 config)`：从那一步往后重新执行，之前的不动 |
+| 分叉 fork | `update_state(历史 config, 新值)` 生成一张改过的新快照，再从它继续，形成一条新分支 |
+| as_node | `update_state` 的参数：假装这次修改是某个节点做的，决定接下来跑哪个节点 |
+| source | 快照 metadata 里的来源：input、loop（正常执行）、update（人工修改）、fork（回放时复制） |
 
-**结论**：每个 Agent 任务 = **一个新分支 + 一个 worktree 目录**。好处有三个：① 多个 Agent 并行互不干扰，不用每个任务都 clone 一份仓库；② 主干永远干净，改坏了直接删掉 worktree 和分支；③ 所有改动都在分支上，`git diff main..agent/task-1` 就能完整审查。
+**结论**：Checkpoint 是一条链表，每张快照都有自己的 config（里面带 checkpoint_id）。拿着某张历史快照的 config 调 `invoke(None, ...)` 就是回放；先 `update_state` 改值再 invoke 就是分叉。两种操作都只**追加**新快照，不删除旧的，`get_state(cfg)` 永远返回最新的那张。以 langgraph==1.3.2 为准。
 
-**1. 为什么不用 clone 或 stash**
-
-| 方案 | 问题 |
-| --- | --- |
-| 直接在用户的工作目录改 | 和人的改动混在一起，改坏了难撤回；两个 Agent 同时改会互相覆盖 |
-| 每个任务 git clone 一份 | 大仓库每次 clone 慢、占磁盘；对象库不共享 |
-| git stash / checkout 切换 | 同一时间只能有一个分支在工作，不能并行 |
-| **git worktree** | 共享对象库，创建快；每个目录独立，可以并行；天然按分支隔离 |
-
-**2. 常用命令**
+**1. 今天代码的历史长什么样**
 
 ```
-git worktree add -b agent/task-1 ../wt-task-1 main   # 基于 main 新建分支并检出到新目录
-git worktree list --porcelain                         # 列出所有 worktree（给程序解析）
-git worktree remove ../wt-task-2                      # 删除；有未提交改动会拒绝
-git worktree remove --force ../wt-task-2              # 确认丢弃时强制删除
-git branch -D agent/task-2                            # 删掉失败任务的分支
-git worktree prune                                    # 目录被手动删了，清理残留记录
+step= 2 next=()          query='langgraph 0.2 checkpoint'   ← 第一次跑完
+step= 1 next=('search',) query='langgraph 0.2 checkpoint'   ← plan 刚跑完：回到这里
+step= 0 next=('plan',)   query=''
+step=-1 next=('__start__',) query=None
 ```
 
-**3. 今天代码演示的几件事**
+找"出错前一步"的方法：用 `next` 判断，`next == ("search",)` 就是 plan 已完成、search 还没跑的那一刻。
 
-- 两个 worktree 各改各的：main 的 status 是空，task-1 是 `M app.py`，task-2 是 `?? notes.md`。
-- **同一个分支不能被两个 worktree 同时检出**，git 会报 "already used by worktree"。这正好保证了一个任务只有一个执行者，相当于免费的互斥锁。
-- 有未提交改动的 worktree，`remove` 会拒绝，要 `--force`。Agent 平台里"丢弃任务"是用户明确确认后的操作，所以平台代码才用 `--force`。
-- 最后 main 上的 app.py 仍然是 `TIMEOUT = 30`，改动只在 `agent/task-1` 分支上。
+**2. 回放和分叉的区别**
 
-**4. 在 Python 里调 git 的规范**
+|  | 回放 | 分叉 |
+| --- | --- | --- |
+| 写法 | `app.invoke(None, before.config)` | `new_cfg = app.update_state(before.config, {...})` `app.invoke(None, new_cfg)` |
+| 状态 | 和当时一模一样 | 改过的值 |
+| 今天的结果 | search 重跑（2 次），plan 不重跑 | search 用新 query 再跑（3 次） |
+| 用途 | 复现问题、模型输出不稳定时看看换一次结果 | 人工纠正模型的错误决定、试"如果当时这样会怎样" |
 
-- **参数用列表，不拼字符串，不用 shell=True**：分支名来自用户输入时，拼字符串会被注入（`task-1; rm -rf ~`）。分支名还要按 `^[a-z0-9/_-]+$` 校验。
-- **不读用户的全局配置**：用户的 ~/.gitconfig 可能开了提交签名、配了 hooks、改了默认分支名，Agent 跑起来会卡在输密码或行为不一致。今天用 `GIT_CONFIG_GLOBAL=/dev/null` 和 `GIT_CONFIG_NOSYSTEM=1`，提交者用环境变量指定为 yoke-agent。
-- **固定语言**：`LC_ALL=C` 让 git 输出英文，解析错误信息时不会因为系统语言变了而失效。
-- **不打印不稳定的内容**：commit hash、时间、绝对路径每次都变。今天 diff 跳过了带 hash 的 index 行，worktree 列表只数个数。
-- 能用 porcelain 或 `--format` 的地方都用，别去解析给人看的输出。
+历史条数从 4 变成 8，新增的 4 张是：回放时先复制一张 `fork`、跑出一张 `loop`；分叉时 `update` 一张、再跑出一张 `loop`。旧的 4 张原封不动，所以审计时能看到"模型最初决定了什么、人改成了什么"。
 
-**5. 生命周期设计**：任务创建 → `worktree add`（分支名 `agent/`）→ Agent 执行，每个有意义的步骤提交一次（方便回滚到中间状态）→ 完成后推送分支、创建 PR，人审查合并 → 清理 worktree。失败或取消：保留分支一段时间方便排查，定时任务清理超过 7 天的 worktree 和分支。磁盘上 worktree 放在专门的目录（比如 `/var/yoke/worktrees/`），不要放在用户仓库里面。
+**3. 用 checkpoint_id 精确定位**
 
-**6. worktree 不是沙箱**：worktree 只隔离了"改哪个目录、哪个分支"，Agent 跑的测试仍然能读整台机器、能联网。所以 M35 还要求"运行测试在沙箱里"：把 worktree 目录挂进 Docker 容器执行（第 29 周），网络关掉，资源限制好。
+```
+# 前端的"执行回放"页面会传一个具体的快照 id 回来
+cfg = {"configurable": {"thread_id": "debug-7", "checkpoint_id": "从历史里拿到的 id"}}
+app.get_state(cfg)              # 查看那一刻的状态
+app.invoke(None, cfg)           # 从那一刻回放
+# 分页翻历史：每页 20 张，before 传上一页最后一张的 config
+app.get_state_history(cfg, limit=20, before=last_cfg)
+```
 
-**前端类比**：worktree 像 **Vercel 的 Preview Deployment**：每个 PR 一个独立的预览环境，互不影响，合并前随便折腾，主站不受影响。
+**4. as_node：改完之后从哪里继续**
 
-**在 YokeAgent 里**：YokeDev 的每个 Run 创建时分配 `agent/run-` 分支和 worktree，路径记在 Run 表里；Run 结束后在详情页展示 `git diff main...agent/run-`，用户点"创建 PR"才推送。
+`update_state(cfg, values)` 不写 as_node 时，LangGraph 按"最后一个更新状态的节点"决定后续；写 `as_node="plan"` 表示"就当是 plan 节点产出了这个值"，接下来按图的边走到 search。人工改完想跳过某个节点、或者想让某个节点重跑时，就靠它控制。
 
-**面试这样答：**Agent 改代码我用 git worktree 做隔离：每个任务基于 main 新建 agent/任务号 分支，并检出到独立目录。worktree 共享对象库，比 clone 快，多个任务能并行；同一分支不能被两个 worktree 检出，天然保证一个任务一个执行者；改坏了直接删 worktree 和分支，主干不受影响；所有改动用 git diff 审查，合并走 PR 由人确认。调 git 时参数用列表不用 shell，不读用户全局配置，输出固定英文、用 porcelain 格式解析。worktree 只隔离文件，执行测试还要放进 Docker 沙箱。
+**5. 坑**
+
+- **回放会重新执行副作用**：回放到工具调用之前，工具会再调一次。生产里回放调试要在沙箱或只读模式下做，或者确保工具幂等。
+- **回放不保证结果一样**：真实模型有随机性，回放 LLM 节点可能得到不同输出。要严格复现，就分叉并把模型输出直接写进状态。
+- **历史无限增长**：每次回放、分叉都追加快照，调试多了很快膨胀，要有保留策略。
+- 用 step 号找快照不可靠（分叉后会出现多个 step=2），用 next、source 或 checkpoint_id 定位。
+
+**前端类比**：Redux DevTools 的时间旅行 + git 的分支。回放像 `git checkout 某个 commit` 再执行一遍，分叉像在那个 commit 上改一行再 commit，原来的分支还在。
+
+**在 YokeAgent 里**：执行详情页列出一个 run 的所有步骤，运维人员可以选中某一步"从这里重跑"或"改参数后重跑"；线上出错的 run，把它的历史状态导出来，变成回归测试用例（第 37 周）。
+
+**面试这样答：**LangGraph 的每张 Checkpoint 都有自己的 checkpoint_id，用 get_state_history 能按新到旧拿到一个 thread 的全部快照。拿某张历史快照的 config 调 invoke(None) 就是回放，之前的节点不重跑；先 update_state 改值再 invoke 就是分叉，可以用 as_node 控制从哪里继续。两种操作都只追加新快照，原历史保留，便于审计。我用它调试 Agent：回到出错前一步改掉错误的工具参数重跑；要注意回放会重新执行副作用，真实模型回放结果也不一定一样。
 
 ## 代码：一行一行敲
 
@@ -83,7 +90,7 @@ git worktree prune                                    # 目录被手动删了，
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
 | `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day243_worktree.py` | **你的练习文件**，从空行开始自己敲 |
+| `day145_time_travel.py` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -94,216 +101,239 @@ node study-days/day.js 243 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day243_worktree.py
+uv run --no-project --python 3.12 --with langgraph==1.3.2 --with langgraph-checkpoint-sqlite==3.2.0 python day145_time_travel.py
 ```
 
 ### 代码地图（先知道每一段在干什么）
 
 | 行 | 内容 |
 | --- | --- |
-| 12 | `def git()` |
+| 11 | `class State` |
+| 20 | `def plan()` |
+| 25 | `def search()` |
 
-### 分段参考（共 10 段，建议每段敲完保存一次）
+### 分段参考（共 12 段，建议每段敲完保存一次）
 
 #### 第 1 段 · 原文件第 1～5 行
 
 ```python
-# 每个 Agent 任务一个分支 + 一个 worktree：互不干扰，主干永远干净，改动随时能 diff、能丢弃
-import os
-import subprocess
+# 时间旅行：翻 checkpoint 历史 → 回到某一步 → 改状态分叉重跑（原历史保留）
+import sqlite3
 import tempfile
 from pathlib import Path
+from typing import TypedDict
 ```
 
-#### 第 2 段 · 原文件第 7～9 行
+#### 第 2 段 · 原文件第 7～8 行
 
 ```python
-ENV = {**os.environ, "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-       "GIT_AUTHOR_NAME": "yoke-agent", "GIT_AUTHOR_EMAIL": "agent@yoke.dev",
-       "GIT_COMMITTER_NAME": "yoke-agent", "GIT_COMMITTER_EMAIL": "agent@yoke.dev"}
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
 ```
 
-#### 第 3 段 · 原文件第 12～14 行
+#### 第 3 段 · 原文件第 11～14 行
 
 ```python
-def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    # 不读用户全局配置（签名、hooks 都可能让 Agent 卡住），输出统一英文方便解析
-    return subprocess.run(["git", *args], cwd=cwd, env=ENV, capture_output=True, text=True, check=check)
+class State(TypedDict):
+    question: str
+    query: str
+    answer: str
 ```
 
-#### 第 4 段 · 原文件第 17～24 行
+#### 第 4 段 · 原文件第 17 行
 
 ```python
-with tempfile.TemporaryDirectory() as d:
-    base = Path(d)
-    repo = base / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
-    (repo / "app.py").write_text("TIMEOUT = 30\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-q", "-m", "init")
+RUNS = {"plan": 0, "search": 0}
 ```
 
-#### 第 5 段 · 原文件第 26～28 行
+#### 第 5 段 · 原文件第 20～22 行
 
 ```python
-    for task in ["task-1", "task-2"]:          # 1. 每个任务：新分支 + 独立目录
-        git(repo, "worktree", "add", "-q", "-b", f"agent/{task}", str(base / f"wt-{task}"), "main")
-    wt1, wt2 = base / "wt-task-1", base / "wt-task-2"
+def plan(s: State) -> dict:
+    RUNS["plan"] += 1
+    return {"query": "langgraph 0.2 checkpoint"}  # 假模型：生成了一个过时的查询词
 ```
 
-#### 第 6 段 · 原文件第 30～34 行
+#### 第 6 段 · 原文件第 25～27 行
 
 ```python
-    (wt1 / "app.py").write_text("TIMEOUT = 60\n")          # 2. 两个 Agent 各改各的
-    (wt2 / "notes.md").write_text("draft\n")
-    print("main   status:", repr(git(repo, "status", "--short").stdout))
-    print("task-1 status:", repr(git(wt1, "status", "--short").stdout))
-    print("task-2 status:", repr(git(wt2, "status", "--short").stdout))
+def search(s: State) -> dict:
+    RUNS["search"] += 1
+    return {"answer": f"按「{s['query']}」检索到的结论"}
 ```
 
-#### 第 7 段 · 原文件第 36～38 行
+#### 第 7 段 · 原文件第 30～35 行
 
 ```python
-    print("task-1 diff:")                                  # 3. 所有改动都能列 diff 给人审查
-    print(git(wt1, "diff").stdout.split("\n", 2)[2].rstrip())
-    git(wt1, "commit", "-q", "-am", "agent: timeout 60")
+g = StateGraph(State)
+g.add_node("plan", plan)
+g.add_node("search", search)
+g.add_edge(START, "plan")
+g.add_edge("plan", "search")
+g.add_edge("search", END)
 ```
 
-#### 第 8 段 · 原文件第 40～41 行
+#### 第 8 段 · 原文件第 37～40 行
 
 ```python
-    r = git(repo, "worktree", "add", str(base / "wt-dup"), "agent/task-1", check=False)
-    print("同一分支再开 worktree:", "拒绝" if r.returncode else "成功", "| already used" if "already used" in r.stderr else "")
+conn = sqlite3.connect(Path(tempfile.mkdtemp()) / "tt.sqlite", check_same_thread=False)
+app = g.compile(checkpointer=SqliteSaver(conn))
+cfg = {"configurable": {"thread_id": "debug-7"}}
+print("第一次:", app.invoke({"question": "怎么持久化", "query": "", "answer": ""}, cfg)["answer"])
 ```
 
-#### 第 9 段 · 原文件第 43～46 行
+#### 第 9 段 · 原文件第 42～45 行
 
 ```python
-    r = git(repo, "worktree", "remove", str(wt2), check=False)   # 4. 丢弃失败的任务
-    print("删除有改动的 worktree:", "拒绝" if r.returncode else "成功")
-    git(repo, "worktree", "remove", "--force", str(wt2))
-    git(repo, "branch", "-D", "-q", "agent/task-2")
+print("--- 历史（新 → 旧）---")
+history = list(app.get_state_history(cfg))
+for snap in history:
+    print(f"step={snap.metadata['step']:>2} next={snap.next} query={snap.values.get('query')!r}")
 ```
 
-#### 第 10 段 · 原文件第 48～53 行
+#### 第 10 段 · 原文件第 47～48 行
 
 ```python
-    lines = git(repo, "worktree", "list", "--porcelain").stdout.splitlines()
-    print("worktree 数:", sum(l.startswith("worktree ") for l in lines))
-    print("分支:", git(repo, "branch", "--format=%(refname:short)").stdout.split())
-    print("main..task-1 提交:", git(repo, "log", "--format=%s", "main..agent/task-1").stdout.strip())
-    print(git(repo, "diff", "--stat", "main", "agent/task-1").stdout.rstrip())
-    print("main 上的 app.py:", (repo / "app.py").read_text().strip())
+# 找到"plan 刚跑完、search 还没跑"的那一刻
+before_search = next(s for s in history if s.next == ("search",))
+```
+
+#### 第 11 段 · 原文件第 50～52 行
+
+```python
+# 1) 回放：从这个 checkpoint 继续，plan 不会重跑，search 会重跑
+app.invoke(None, before_search.config)
+print("回放后执行次数:", RUNS)
+```
+
+#### 第 12 段 · 原文件第 54～62 行
+
+```python
+# 2) 分叉：改掉错误的 query，生成一个新 checkpoint，再从它继续
+fork_cfg = app.update_state(before_search.config, {"query": "langgraph 1.3 checkpoint"})
+print("分叉后:", app.invoke(None, fork_cfg)["answer"])
+print("分叉后执行次数:", RUNS)
+print("当前最新状态:", app.get_state(cfg).values["answer"])
+after = list(app.get_state_history(cfg))
+print("历史条数:", len(history), "->", len(after))
+print("新增的 (step, source)，新 → 旧:", [(s.metadata["step"], s.metadata["source"]) for s in after[:4]])
+conn.close()
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-main   status: ''
-task-1 status: ' M app.py\n'
-task-2 status: '?? notes.md\n'
-task-1 diff:
---- a/app.py
-+++ b/app.py
-@@ -1 +1 @@
--TIMEOUT = 30
-+TIMEOUT = 60
-同一分支再开 worktree: 拒绝 | already used
-删除有改动的 worktree: 拒绝
-worktree 数: 2
-分支: ['agent/task-1', 'main']
-main..task-1 提交: agent: timeout 60
- app.py | 2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
-main 上的 app.py: TIMEOUT = 30
+第一次: 按「langgraph 0.2 checkpoint」检索到的结论
+--- 历史（新 → 旧）---
+step= 2 next=() query='langgraph 0.2 checkpoint'
+step= 1 next=('search',) query='langgraph 0.2 checkpoint'
+step= 0 next=('plan',) query=''
+step=-1 next=('__start__',) query=None
+回放后执行次数: {'plan': 1, 'search': 2}
+分叉后: 按「langgraph 1.3 checkpoint」检索到的结论
+分叉后执行次数: {'plan': 1, 'search': 3}
+当前最新状态: 按「langgraph 1.3 checkpoint」检索到的结论
+历史条数: 4 -> 8
+新增的 (step, source)，新 → 旧: [(3, 'loop'), (2, 'update'), (3, 'loop'), (2, 'fork')]
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 先作答
+### 1. 看代码，猜输出
 
-# 运行今天的代码，task-2 的 status 是？
+```python
+# 今天代码：回放 before_search 之后
+print("回放后执行次数:", RUNS)
+```
 
-- A. ' M notes.md\n'
-- B. '?? notes.md\n'
-- C. ''
+- A. {'plan': 2, 'search': 2}
+- B. {'plan': 1, 'search': 2}
+- C. {'plan': 1, 'search': 1}
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。notes.md 是新文件，没有 add，所以是未跟踪 ??。
+**正确答案：B**。回放点在 plan 完成之后，所以 plan 不重跑，只有 search 再跑一次。
 
 </details>
 
-### 2. 先作答
+### 2. 看代码，猜输出
 
-# 对已经被 wt-task-1 检出的 agent/task-1 再 worktree add 一次，结果是？
+```python
+# 分叉之后
+print("历史条数:", len(history), "->", len(after))
+```
 
-- A. 成功，两个目录共享改动
-- B. 拒绝，stderr 里有 already used
-- C. 自动新建 agent/task-1-2 分支
+- A. 4 -&gt; 4
+- B. 4 -&gt; 6
+- C. 4 -&gt; 8
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。同一分支只能被一个 worktree 检出，这保证一个任务只有一个执行者。
+**正确答案：C**。回放新增 fork + loop 两张，分叉新增 update + loop 两张，旧的 4 张都保留，共 8 张。
 
 </details>
 
 ### 3. 先作答
 
-# 最后一行：main 上的 app.py 是？
+分叉重跑之后，app.get_state({"configurable": {"thread_id": "debug-7"}}) 返回哪一张？
 
-- A. TIMEOUT = 60
-- B. TIMEOUT = 30
-- C. 文件不存在
+- A. 第一次运行的最终快照
+- B. 最新的那张，也就是分叉分支的结果
+- C. 报错，因为有两个分支
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。改动提交在 agent/task-1 分支上，main 工作目录不受影响。
+**正确答案：B**。只带 thread_id 时总是返回最新快照；今天输出的"当前最新状态"是 1.3 的检索结论。
 
 </details>
 
 ### 4. 先作答
 
-为什么 subprocess 调 git 时设置 GIT_CONFIG_GLOBAL=/dev/null？
+为什么不建议用 metadata["step"] 来定位"出错前一步"？
 
-- A. 让 git 跑得更快
-- B. 不读用户全局配置，避免提交签名、hooks 等让 Agent 卡住或行为不一致
-- C. git 要求必须设置
+- A. step 是随机数
+- B. 分叉后同一个 thread 里会出现多张同 step 的快照
+- C. step 只在 SQLite 里有
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。用户的 ~/.gitconfig 可能开了 GPG 签名、改了默认分支，Agent 环境要可控、可复现。
+**正确答案：B**。今天输出里分叉后出现了两个 step=2 和两个 step=3，要用 next、source 或 checkpoint_id 定位。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 为什么 Agent 任务用 git worktree？</summary>
+<details><summary>1. LangGraph 的回放和分叉怎么做？</summary>
 
-一个任务一个分支 + 目录：共享对象库比 clone 快、能并行；同一分支不能被两个 worktree 检出，天然互斥；改坏了删掉即可，改动用 diff 审查。
+回放：拿历史快照的 config 调 invoke(None)；分叉：update_state(历史 config, 新值) 得到新 config，再 invoke(None, 新 config)。
 
 </details>
 
-<details><summary>2. Python 里调 git 要注意什么？</summary>
+<details><summary>2. 时间旅行之后原来的历史还在吗？</summary>
 
-参数用列表不用 shell=True，分支名做校验；不读用户全局配置；LC_ALL=C 固定输出语言；用 porcelain / --format 解析，不依赖 hash、时间、路径。
+在。回放和分叉只追加新快照（source 为 fork / update / loop），get_state 返回最新的，旧快照可以用来审计。
+
+</details>
+
+<details><summary>3. 生产里用时间旅行要注意什么？</summary>
+
+回放会重新执行副作用，要幂等或在沙箱里做；真实模型回放结果不一定一样；历史会膨胀，要有保留策略。
 
 </details>
 
 ## 动手任务
 
-在今天的代码上：① 写一个 `create_task(repo, task_id)`，用正则校验 task_id 只能是小写字母、数字和横线，非法时抛 ValueError（用 `"1; rm -rf ~"` 测试）；② 写 `cleanup(repo, task_id, force)`：force 为 False 且有改动时返回"有未提交改动"；③ 用 `git worktree list --porcelain` 解析出每个 worktree 的分支名（`branch refs/heads/...` 那一行）并打印。交付：代码 + 输出，不打印 hash 和路径。
+在今天代码基础上：① 写一个 `find(history, next_node)` 函数，按 next 找到第一张匹配的快照，代替代码里的 `next(...)`；② 分叉时分别试 `as_node="plan"` 和不写 as_node，打印两种情况下 `update_state` 后的 `get_state(new_cfg).next`，写下区别；③ 打印分叉后完整历史的 `(step, source, next)` 列表，在纸上画出两条分支的树状图。交付：代码 + 输出截图 + 树状图照片。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了用 git worktree 给 Coding Agent 做分支隔离，并用 Python subprocess 演示了创建、并行修改、diff、丢弃（粘贴代码）。请你扮演面试官追问：为什么不用 clone 或 Docker 镜像快照、多个 Agent 改了同一个文件最后怎么合并、worktree 积累太多怎么清理、worktree 和沙箱分别隔离了什么。一次一个问题，等我回答后再追问，不要直接给答案。
+我今天学了 LangGraph 的时间旅行：get_state_history、回放、update_state 分叉（代码在下面）。请你出 3 个调试场景题让我用时间旅行解决（例如"模型第 3 步选错了工具""工具返回了脏数据""想对比两个 prompt 版本"），每次只出一题，等我说出具体操作步骤后再点评有没有副作用风险，不要直接给出操作步骤。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 2 张回忆卡能不看资料说清楚
+- [ ] 3 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 243 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）

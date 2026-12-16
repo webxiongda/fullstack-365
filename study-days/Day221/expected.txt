@@ -1,7 +1,4 @@
-事件数 1001 步骤数 100 Run 状态 failed
-s42 {"name":"思考","status":"failed","output":"01234567"}
-重复事件返回同一个对象: true 初始状态未被修改: true
-只改 s100，s1 引用不变（React.memo 可跳过）: true false
-逐个 setState 渲染次数 1001 按帧批量渲染次数 126
-滚到中间 {"start":495,"end":522,"rendered":28,"totalHeight":36036}
-滚到底部 {"start":979,"end":1000,"rendered":22,"totalHeight":36036}
+懒加载被拦截: 'Run.steps' is not available
+预加载: 写周报 [(1, 'search'), (2, 'write')]
+每个 run 的步数: [('写周报', 2), ('查数据', 1)]
+更新后: succeeded

@@ -1,9 +1,14 @@
-system            你是电商客服 Agent
-user              我的 A1001 和 A1002 到哪了？
-assistant         调用 get_order#call_1
-tool      call_1  {"order_id": "A1001", "status": "已发货", "carrier": "顺丰"}
-assistant         调用 track#call_2, get_order#call_3
-tool      call_2  {"location": "武汉转运中心", "eta": "明天"}
-tool      call_3  {"order_id": "A1002", "status": "已发货", "carrier": "顺丰"}
-assistant         A1001 已到武汉转运中心，预计明天送达；A1002 也已发货。
-模型调用次数: 3 | 每次输入的消息条数: [2, 4, 7]
+→ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo-client","version":"0.1"}}}
+← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"weather-server","version":"1.0.0"}}}
+→ {"jsonrpc":"2.0","method":"notifications/initialized"}
+← (通知，无响应)
+→ {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+← {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_weather","description":"查询城市气温","inputSchema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}}
+→ {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_weather","arguments":{"city":"深圳"}}}
+← {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"28°C"}],"isError":false}}
+→ {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_weather","arguments":{"city":"火星"}}}
+← {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"没有这个城市的数据"}],"isError":true}}
+→ {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"delete_db","arguments":{}}}
+← {"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"未知工具: delete_db"}}
+→ {"jsonrpc":"2.0","id":6,"method":"resources/foo","params":{}}
+← {"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Method not found: resources/foo"}}

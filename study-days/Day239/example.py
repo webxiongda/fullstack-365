@@ -1,68 +1,66 @@
-# Coding Agent 主循环：读（search / read）→ 改（edit）→ 跑（run_tests）→ 验（看测试结果决定是否结束）
-import re
-import subprocess
-import sys
+# Checkpoint 落盘到 SQLite：第一次运行在第 2 步"崩溃"，换一个连接（模拟重启）用同一个 thread_id 续跑
+import operator
+import sqlite3
 import tempfile
 from pathlib import Path
+from typing import Annotated, TypedDict
 
-CALC = "def total(prices: list[int], discount: float) -> int:\n    return int(sum(prices) * discount)\n"
-TEST = ("import unittest\nfrom calc import total\n\nclass T(unittest.TestCase):\n"
-        "    def test_discount(self):\n        self.assertEqual(total([100, 100], 0.2), 160)\n"
-        "    def test_no_discount(self):\n        self.assertEqual(total([50], 0), 50)\n")
-
-
-def run_tests(root: Path) -> str:
-    # 真实项目要放进沙箱（第 29 周），这里只做超时 + 固定工作目录
-    r = subprocess.run([sys.executable, "-B", "-m", "unittest", "-q"], cwd=root,
-                       capture_output=True, text=True, timeout=30)
-    ran = re.search(r"Ran (\d+) test", r.stderr).group(1)
-    bad = re.search(r"failures=(\d+)", r.stderr)
-    return f"ran={ran} failed={bad.group(1) if bad else 0}"      # 不把耗时等不稳定内容回给模型
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
 
 
-def tool(root: Path, name: str, args: dict) -> str:
-    if name == "search":       # 简化版 grep：返回 文件:行号:内容
-        hits = [f"{p.name}:{i}:{line.strip()}" for p in sorted(root.glob("*.py"))
-                for i, line in enumerate(p.read_text().splitlines(), 1) if args["q"] in line]
-        return "\n".join(hits)
-    if name == "read_file":
-        return (root / args["path"]).read_text()
-    if name == "edit":         # 精确替换，old 必须唯一出现，防止改错地方
-        p = root / args["path"]
-        text = p.read_text()
-        if text.count(args["old"]) != 1:
-            return f"edit 失败：old 出现 {text.count(args['old'])} 次"
-        p.write_text(text.replace(args["old"], args["new"]))
-        return "edit ok"
-    if name == "run_tests":
-        return run_tests(root)
-    return f"未知工具 {name}"
+class State(TypedDict):
+    task: str
+    logs: Annotated[list[str], operator.add]  # reducer：每个节点返回的日志追加进来
 
 
-def fake_llm(history: list[tuple[str, str]]) -> tuple[str, dict]:
-    # 假模型：按"读 → 改 → 跑 → 验"的固定剧本出动作；真实模型会看 history 决定
-    script = [("search", {"q": "def total"}), ("read_file", {"path": "calc.py"}),
-              ("edit", {"path": "calc.py", "old": "* discount)", "new": "* (1 - discount))"}),
-              ("run_tests", {})]
-    step = len(history)
-    if step > 0 and history[-1][1].endswith("failed=0"):
-        return "finish", {"summary": "折扣应乘 (1 - discount)，测试全部通过"}
-    return script[step] if step < len(script) else ("finish", {"summary": "放弃"})
+CALLS: dict[str, int] = {"search": 0, "write": 0}  # 统计每个节点真实执行了几次
+CRASH = {"on": True}  # 第一次运行时让 write 节点模拟进程崩溃
 
 
-with tempfile.TemporaryDirectory() as d:
-    root = Path(d)
-    (root / "calc.py").write_text(CALC)
-    (root / "test_calc.py").write_text(TEST)
-    print("修改前:", run_tests(root))
-    history: list[tuple[str, str]] = []
-    for _ in range(8):                                  # 步数上限
-        name, args = fake_llm(history)
-        if name == "finish":
-            print("finish:", args["summary"])
-            break
-        obs = tool(root, name, args)
-        history.append((name, obs))
-        print(f"[{len(history)}] {name} -> {obs.splitlines()[0]}")
-    print("验证:", run_tests(root))
-    print("最终代码:", (root / "calc.py").read_text().splitlines()[1].strip())
+def search(state: State) -> dict:
+    CALLS["search"] += 1
+    return {"logs": [f"search: 查到 3 篇关于 {state['task']} 的资料"]}
+
+
+def write(state: State) -> dict:
+    CALLS["write"] += 1
+    if CRASH["on"]:
+        raise RuntimeError("进程被 kill（模拟）")
+    return {"logs": ["write: 报告已生成"]}
+
+
+def build(conn: sqlite3.Connection):
+    g = StateGraph(State)
+    g.add_node("search", search)
+    g.add_node("write", write)
+    g.add_edge(START, "search")
+    g.add_edge("search", "write")
+    g.add_edge("write", END)
+    return g.compile(checkpointer=SqliteSaver(conn))
+
+
+db = Path(tempfile.mkdtemp()) / "yoke_ckpt.sqlite"
+cfg = {"configurable": {"thread_id": "task-42"}}
+
+# ---- 第一次"进程"：跑到 write 时崩溃 ----
+conn1 = sqlite3.connect(db, check_same_thread=False)
+try:
+    build(conn1).invoke({"task": "LangGraph", "logs": []}, cfg)
+except RuntimeError as e:
+    print("第一次运行失败:", e)
+conn1.close()  # 进程退出，内存里的图对象全部丢掉
+
+# ---- 第二次"进程"：重新连库、重新编译图 ----
+CRASH["on"] = False
+conn2 = sqlite3.connect(db, check_same_thread=False)
+app = build(conn2)
+snap = app.get_state(cfg)
+print("重启后读到的进度:", snap.values["logs"])
+print("下一个要跑的节点:", snap.next)
+result = app.invoke(None, cfg)  # 传 None = 不给新输入，从断点继续
+print("最终日志:", result["logs"])
+print("节点执行次数:", CALLS)
+steps = [c.metadata["step"] for c in app.checkpointer.list(cfg)]
+print("task-42 的 checkpoint 步号（新→旧）:", steps)
+conn2.close()

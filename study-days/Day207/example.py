@@ -1,67 +1,71 @@
-# 日志、指标、告警：结构化日志带 run_id；指标用 OpenTelemetry Metrics 记录；告警规则带"持续 N 个窗口"才触发
-import json
-import logging
-import sys
-
-from opentelemetry.sdk.metrics import Histogram, MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
+"""超时、取消与 TaskGroup：对照 AbortController / AbortSignal.timeout。"""
+import asyncio
 
 
-class JsonFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:   # 一行一个 JSON，方便 Loki / ELK 按字段查
-        return json.dumps({"level": record.levelname, "msg": record.getMessage(),
-                           **getattr(record, "ctx", {})}, ensure_ascii=False)
+async def run_step(name: str, sec: float, fail: bool = False, log: list[str] | None = None) -> str:
+    say = log.append if log is not None else print  # 传了 log 就先记下来，不直接打印
+    try:
+        await asyncio.sleep(sec)
+        if fail:
+            raise ValueError(f"{name} 参数错误")
+        return f"{name}:ok"
+    except asyncio.CancelledError:
+        say(f"  {name} 收到取消，清理中")
+        raise  # 一定要重新抛出，否则调用方以为任务正常结束
+    finally:
+        say(f"  {name} finally 释放资源")
 
 
-handler = logging.StreamHandler(sys.stdout)
-handler.setFormatter(JsonFormatter())
-log = logging.getLogger("yoke")
-log.addHandler(handler)
-log.setLevel(logging.INFO)
+async def main() -> None:
+    # 1. asyncio.timeout（3.11+）：到点取消里面的代码，再抛 TimeoutError
+    try:
+        async with asyncio.timeout(0.1):
+            await run_step("llm", 1.0)
+    except TimeoutError:
+        print("1. 超时 → TimeoutError")
 
-reader = InMemoryMetricReader()
-bounds = [100, 500, 1000, 3000]   # 延迟桶边界（毫秒）
-provider = MeterProvider(metric_readers=[reader], views=[
-    View(instrument_type=Histogram, aggregation=ExplicitBucketHistogramAggregation(boundaries=bounds))])
-meter = provider.get_meter("yoke.runtime")
-tool_calls = meter.create_counter("yoke.tool.calls")
-llm_latency = meter.create_histogram("yoke.llm.latency", unit="ms")
+    # 2. wait_for：给单个协程加超时，老写法，效果相同
+    try:
+        await asyncio.wait_for(run_step("tool", 1.0), timeout=0.1)
+    except TimeoutError:
+        print("2. wait_for 超时")
 
-TOOL_RESULTS = [("search", "ok")] * 6 + [("search", "error")] * 2 + [("fetch", "ok")] * 2   # 标签只放低基数字段
-for tool, status in TOOL_RESULTS:
-    tool_calls.add(1, {"tool": tool, "status": status})
-for ms in [80, 120, 300, 450, 700, 900, 1200, 2500, 4200, 6100]:
-    llm_latency.record(ms, {"model": "fake-4o"})
-log.error("tool failed", extra={"ctx": {"run_id": "run-42", "tool": "search", "error": "429"}})
-log.warning("llm slow", extra={"ctx": {"run_id": "run-42", "latency_ms": 6100}})
+    # 3. 手动取消：task.cancel() 只是"请求"取消，任务在下一个 await 点收到 CancelledError
+    task = asyncio.create_task(run_step("job", 1.0))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        print("3. 任务已取消:", task.cancelled())
 
-metrics = {m.name: m.data.data_points for rm in reader.get_metrics_data().resource_metrics
-           for sm in rm.scope_metrics for m in sm.metrics}
-calls = {(p.attributes["tool"], p.attributes["status"]): p.value for p in metrics["yoke.tool.calls"]}
-print("工具调用:", dict(sorted(calls.items())))
-hist = metrics["yoke.llm.latency"][0]
-print("延迟桶:", list(zip([f"<={b}" for b in bounds] + [">3000"], hist.bucket_counts)), "count", hist.count)
+    # 4. TaskGroup：一个失败，同组其他任务全部取消，异常打包成 ExceptionGroup
+    #    A、C 谁先收到取消不固定（TaskGroup 内部用 set 存任务），所以先记下来再排序打印
+    log: list[str] = []
+    try:
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(run_step("A", 0.3, log=log))
+            tg.create_task(run_step("B", 0.1, fail=True, log=log))
+            tg.create_task(run_step("C", 0.3, log=log))
+    except* ValueError as eg:
+        errors = [str(e) for e in eg.exceptions]
+    print("\n".join(sorted(log, key=lambda line: line.split()[0])))  # 按任务名排，同一任务内保持先后
+    print("4. TaskGroup 失败:", errors)
+
+    # 5. 全部成功时，TaskGroup 结束 = 所有任务都完成
+    async with asyncio.TaskGroup() as tg:
+        t1 = tg.create_task(run_step("X", 0.05))
+        t2 = tg.create_task(run_step("Y", 0.1))
+    print("5. 全部完成:", t1.result(), t2.result())
+
+    # 6. shield：外层超时了，里面关键的写库操作继续跑完
+    inner = asyncio.create_task(run_step("save", 0.2))
+    try:
+        async with asyncio.timeout(0.05):
+            await asyncio.shield(inner)
+    except TimeoutError:
+        print("6. 外层超时，save 还在跑:", not inner.done())
+    print("   save 结果:", await inner)
 
 
-def p95_upper(bucket_counts, bounds) -> str:   # 直方图只能估出"p95 落在哪个桶"，不是精确值
-    need, acc = 0.95 * sum(bucket_counts), 0
-    for i, c in enumerate(bucket_counts):
-        acc += c
-        if acc >= need:
-            return f"<={bounds[i]}ms" if i < len(bounds) else f">{bounds[-1]}ms"
-
-
-err_rate = calls[("search", "error")] / (calls[("search", "error")] + calls[("search", "ok")])
-print(f"search 错误率 {err_rate:.0%}，LLM p95 {p95_upper(hist.bucket_counts, bounds)}")
-
-
-def evaluate(windows: list[float], threshold: float, for_n: int) -> list[str]:
-    states, streak = [], 0                          # 连续 for_n 个窗口超阈值才 FIRING，防止抖动误报
-    for v in windows:
-        streak = streak + 1 if v > threshold else 0
-        states.append("FIRING" if streak >= for_n else ("PENDING" if streak else "OK"))
-    return states
-
-
-print("错误率告警（>10% 持续 3 个窗口）:", evaluate([0.02, 0.25, 0.04, 0.15, 0.18, err_rate, 0.03], 0.10, 3))
+asyncio.run(main())

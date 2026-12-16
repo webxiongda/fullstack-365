@@ -1,21 +1,21 @@
-# Day 116 · 手写 Agent Loop（下）：步数、预算与超时
+# Day 116 · 把内部业务接口封装成 MCP Server
 
-> 第 17 周 · Agent 入门 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-04-08（周四） ｜ 类型：课程日
+> 第 17 周 · Agent 与 MCP（Java 视角） ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-04-15（周四） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：给 Agent Loop 加上步数上限、token 预算和总超时三道闸，停下时返回已有结果和明确的停止原因
+**今天学完你要能做到**：能设计"系统提示 + 摘要 + 最近消息"的上下文组装策略，按 token 预算截断
 
-**为什么值得学**：Agent 最常见的线上事故是"跑不停、烧钱、卡死"；面试官问"怎么防止 Agent 无限循环"，标准答案就是这三道闸加停止原因
+**为什么值得学**：多轮对话和长任务 Agent 都会撞上下文上限；面试常问"对话太长怎么办、长期记忆怎么做、为什么不直接用超长上下文"
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. 怎么防止 Agent 无限循环、烧钱、卡死？
-2. 软预算和硬预算的区别？
-3. 为什么测试里要用假时钟？
+1. 对话太长怎么处理？
+2. 只做滑动窗口截断有什么问题？
+3. 为什么不无脑用超长上下文？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,46 +23,35 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| max_steps | 最多调用几次模型（也叫 max_turns、recursion_limit），防止一直不交卷 |
-| token 预算 | 这次任务最多花多少 token，防止上下文越滚越大把钱烧光 |
-| 总超时 deadline | 整个任务的截止时间点，不是每一步各算各的 |
-| stop_reason | 停止原因：completed / max_steps / token_budget / timeout，给前端和监控用 |
-| 部分结果 partial | 没跑完时已经拿到的工具结果，也要还给调用方 |
-| 假时钟 | 把"当前时间"做成可注入的对象，测试里手动拨动，结果可复现 |
+| tokenizer | 把文本切成 token 的分词器，每个模型自带一套，见第 92 天 |
+| 首字延迟 | 从发出请求到收到第一个字的时间，像前端的 TTFB |
 
-**结论**：Agent 必须有**三道闸**：步数、token、时间，任何一道触发都要**立即停下、带上已有结果、写清停止原因**，而不是抛一个 500。三道闸防的是不同的问题，缺一不可。
+**结论**：模型本身没有记忆，"记忆"就是你每次塞进上下文的内容。上下文有上限、按 token 计费、越长越慢，所以要分层管理：
 
-**1. 三道闸各防什么**
-
-| 闸 | 防什么 | 今天代码里的例子 |
+| 记忆层 | 存什么 | 怎么放进上下文 |
 | --- | --- | --- |
-| 步数上限 | 模型一直换着参数调工具，不交卷 | 一直翻页搜索，第 8 步被拦下 |
-| token 预算 | 单步不多但历史越滚越长；工具返回超大结果 | 每步 800 token，预算 2000，第 4 步前被拦下 |
-| 总超时 | 模型或工具很慢，用户等不了 | 每步 7 秒，总 30 秒，第 5 步时间不够 |
+| 短期记忆 | 最近几轮原文 | 滑动窗口，按 token 预算从新往旧放 |
+| 摘要记忆 | 被挤出窗口的旧对话 | 压缩成几句话，作为一条 system 消息 |
+| 长期记忆 | 用户画像、偏好、事实 | 存数据库 / 向量库，按当前问题检索相关的几条 |
 
-只设步数不够：3 步也可能因为一个工具返回 10 万字而烧掉几十万 token。只设超时也不够：模型很快，但每一步都在原地打转。
+**常见策略对比**：
 
-**2. 检查放在哪里**
+- **只保留最近 N 轮**：最简单，但早期的关键事实（名字、需求）会丢。示例最后一行就是在检查名字有没有丢。
+- **按 token 截断**：比按条数准。中文大约 1 个字对应 1～1.5 个 token，不同模型的 tokenizer 不一样，真实项目用 tokenizer 库计算，而且要给回答预留 `max_tokens`。
+- **摘要**：超过阈值时异步让模型把旧对话压缩，摘要要保留人名、数字、用户偏好、未完成的任务。缺点是摘要会丢细节，也要多花一次模型调用。
+- **检索式长期记忆**：把事实存起来，每轮按问题检索最相关的几条，和 RAG 是同一套技术。
 
-- **每次调模型之前**检查预算和剩余时间：已经超了就不要再发请求，钱是在发请求那一刻花出去的。
-- **超时要往下传**：单次模型调用的 timeout 用"剩余总时间"，不要每次都给固定 60 秒，否则总超时形同虚设。这和前端用一个 `AbortSignal.timeout()` 贯穿整条请求链是一个思路。
-- 生产环境用 asyncio 写法：`async with asyncio.timeout(remaining):` 包住模型调用和工具调用（第 4 周学过）。
+**为什么不直接用 100 万 token 的长上下文**：
 
-**3. 注意输出里的 tokens=2400（预算明明是 2000）**：因为是"调用前检查"，第 3 步前只花了 1600，没超，放行后这一步又花了 800。这叫**软预算**，会超出最多一步的量。要做**硬预算**，调用前先估算"本次输入 token + max_tokens"，并把 max_tokens 设成 `min(上限, 剩余预算 - 输入)`。面试时主动说出这个差别很加分。
+- **Lost in the middle**：放在上下文中间的信息更容易被模型忽略，重要内容放开头或结尾。
+- **成本和延迟**：每轮都要把全部历史重新发送，费用和首字延迟跟着涨。
+- **Prompt Caching**：很多厂商会缓存不变的前缀，命中后更便宜更快。所以 system 提示和工具定义放最前面、保持稳定，变化的对话放后面。
 
-**4. 停下之后怎么办**
+**Agent 的工作记忆**：工具返回几千行日志或整页 HTML 时，不要原样塞回上下文，先截断或提取关键字段，否则几步之后上下文就爆了。
 
-- **返回结构化结果**：`RunResult(stop_reason, answer, steps, tokens, partial)`。前端据此显示"已查到 4 条资料，因超时未完成，可继续"，而不是一个报错弹窗。
-- **收尾轮**（可选）：步数快用完时，最后一轮不再提供工具（OpenAI 接口里 `tool_choice="none"`），提示模型"根据已有信息给出结论"。代价是多一次调用，好处是用户拿到的是总结而不是半截日志。
-- **用户主动取消**：每步开始前检查取消标志，和三道闸走同一个出口，stop_reason 记为 cancelled。
+**前端类比**：像虚拟列表，只渲染视口附近的行（最近消息），其余的用占位和统计信息代替（摘要）。
 
-**5. 为什么用假时钟**：如果用 `time.time()` 判断超时，测试要真的等 30 秒，而且机器忙时结果会变。把时钟作为参数注入，测试里每次模型调用拨快 7 秒，结果 100% 可复现，和前端的 `jest.useFakeTimers()` 一样。M17 的 5 个测试都靠它。
-
-**6. 框架里对应的东西**：OpenAI Agents SDK 的 `Runner.run(agent, input, max_turns=...)` 超过轮数抛 `MaxTurnsExceeded`；LangGraph 用 `recursion_limit` 限制图的执行步数。它们默认只管步数，token 预算和总超时基本要自己做，这正是自研 Runtime 的价值之一。
-
-**在 YokeAgent 里**：三道闸的阈值放在 Agent 配置里（不同 Agent 不同，客服 Agent 8 步 / 30 秒，研发 Agent 50 步 / 20 分钟），租户级还有每日 token 配额（第 11 周的网关配额）。runs 表记录 stop_reason，看板上按停止原因统计，timeout 占比突然变高就说明某个工具变慢了。
-
-**面试这样答：**我给 Agent 设三道闸：最大步数防原地打转，token 预算防上下文和工具结果把钱烧光，总超时防模型或工具太慢。每次调模型前检查预算和剩余时间，单次调用的超时用剩余总时间；如果要硬预算，就预估输入 token 并动态设置 max_tokens。任何一道触发都返回结构化结果：停止原因、已完成步数、花了多少 token 和已拿到的部分结果，前端据此提示用户继续或调整。时钟做成可注入的，测试才能稳定复现。
+**面试这样答：**我把记忆分三层：最近几轮原文按 token 预算从新往旧放，system 提示永远保留；被挤出窗口的旧对话异步压缩成摘要，保留实体、数字和用户偏好；用户画像这类长期事实存数据库或向量库，每轮按问题检索。不直接用超长上下文，是因为中间内容容易被忽略、成本和延迟线性上涨；我还会把稳定的 system 和工具定义放在前面，提高 prompt cache 命中率。
 
 ## 代码：一行一行敲
 
@@ -71,8 +60,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day116_limits.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Memory.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -83,227 +72,182 @@ node study-days/day.js 116 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day116_limits.py
+java Memory.java
 ```
-
-### 代码地图（先知道每一段在干什么）
-
-| 行 | 内容 |
-| --- | --- |
-| 5 | `class FakeClock` |
-| 6 | `def __init__()` |
-| 8 | `def now()` |
-| 11 | `class FakeLLM` |
-| 13 | `def __init__()` |
-| 15 | `def chat()` |
-| 27 | `class RunResult` |
-| 35 | `def run()` |
-| 38 | `def done()` |
 
 ### 分段参考（共 7 段，建议每段敲完保存一次）
 
-#### 第 1 段 · 原文件第 1～3 行
+#### 第 1 段 · 原文件第 1 行
 
-```python
-# 手写 Agent Loop（下）：步数上限、token 预算、总超时，停下时返回已有结果和停止原因
-import json
-from dataclasses import dataclass, field
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 5～9 行
+#### 第 2 段 · 原文件第 3～6 行
 
-```python
-class FakeClock:  # 假时钟：时间只在"模型调用"时前进，输出完全确定
-    def __init__(self):
-        self.t = 0.0
-    def now(self) -> float:
-        return self.t
+```java
+public class Memory {
+    record Msg(String role, String text) {
+        int tokens() { return text.length(); } // 粗估：1 个汉字约 1 个 token，真实项目用 tokenizer 计算
+    }
 ```
 
-#### 第 3 段 · 原文件第 11～24 行
+#### 第 3 段 · 原文件第 8～16 行
 
-```python
-class FakeLLM:
-    """每次调用返回 (回复, 本次消耗 token, 本次耗时秒)；answer_at 轮之前一直翻页搜索"""
-    def __init__(self, clock: FakeClock, answer_at: int, latency: float = 2.0):
-        self.clock, self.answer_at, self.latency, self.n = clock, answer_at, latency, 0
-    def chat(self, messages: list[dict], timeout: float) -> tuple[dict, int]:
-        self.n += 1
-        if self.latency > timeout:  # 真实代码里是 httpx / asyncio.wait_for 抛超时
-            self.clock.t += timeout
-            raise TimeoutError
-        self.clock.t += self.latency
-        if self.n >= self.answer_at:
-            return {"content": "找到 3 篇相关文档，结论是……", "tool_calls": []}, 300
-        call = {"id": f"c{self.n}", "function": {"name": "search", "arguments": json.dumps({"page": self.n})}}
-        return {"content": None, "tool_calls": [call]}, 800
+```java
+    // 规则摘要：从被挤出窗口的旧消息里抽出"用户事实"，真实项目里这一步交给模型做
+    // maxTokens：摘要最多能占的 token，超出就截断，保证不突破总预算
+    static String summarize(List<Msg> old, int maxTokens) {
+        List<String> facts = old.stream()
+                .filter(m -> m.role().equals("user") && m.text().startsWith("我"))
+                .map(Msg::text).toList();
+        String s = "早期对话摘要：" + String.join("；", facts);
+        return s.length() <= maxTokens ? s : s.substring(0, Math.max(0, maxTokens - 1)) + "…";
+    }
 ```
 
-#### 第 4 段 · 原文件第 26～33 行
+#### 第 4 段 · 原文件第 18～33 行
 
-```python
-@dataclass
-class RunResult:
-    stop_reason: str            # completed / max_steps / token_budget / timeout
-    answer: str | None
-    steps: int
-    tokens: int
-    elapsed: float
-    partial: list[str] = field(default_factory=list)  # 已经拿到的工具结果，超限时也要还给调用方
+```java
+    // 组装发给模型的上下文：system 永远保留 + 摘要 + 从新到旧尽量多放最近的消息
+    static List<Msg> build(Msg system, List<Msg> history, int budget) {
+        int used = system.tokens();
+        LinkedList<Msg> recent = new LinkedList<>();
+        int i = history.size() - 1;
+        for (; i >= 0; i--) {
+            Msg m = history.get(i);
+            if (used + m.tokens() > budget * 0.7) break; // 最近消息最多占预算的 70%，剩下的留给摘要
+            used += m.tokens();
+            recent.addFirst(m);
+        }
+        List<Msg> ctx = new ArrayList<>(List.of(system));
+        if (i >= 0) ctx.add(new Msg("system", summarize(history.subList(0, i + 1), budget - used)));
+        ctx.addAll(recent);
+        return ctx;
+    }
 ```
 
-#### 第 5 段 · 原文件第 35～50 行
+#### 第 5 段 · 原文件第 35 行
 
-```python
-def run(llm: FakeLLM, clock: FakeClock, max_steps=8, token_budget=5000, total_timeout=30.0) -> RunResult:
-    start, tokens, partial = clock.now(), 0, []
-    msgs: list[dict] = [{"role": "user", "content": "帮我查资料"}]
-    def done(reason: str, answer=None, step=0) -> RunResult:
-        return RunResult(reason, answer, step, tokens, clock.now() - start, partial)
-    for step in range(1, max_steps + 1):
-        remaining = total_timeout - (clock.now() - start)
-        if remaining <= 0:
-            return done("timeout", step=step - 1)
-        if tokens >= token_budget:  # 调用前检查：已经花超了就不再发请求
-            return done("token_budget", step=step - 1)
-        try:
-            reply, used = llm.chat(msgs, timeout=remaining)  # 单次调用的超时 = 剩余总时间
-        except TimeoutError:
-            return done("timeout", step=step)
-        tokens += used
+```java
+    static int total(List<Msg> ms) { return ms.stream().mapToInt(Msg::tokens).sum(); }
 ```
 
-#### 第 6 段 · 原文件第 51～58 行
+#### 第 6 段 · 原文件第 37～52 行
 
-```python
-        msgs.append(reply)
-        if not reply["tool_calls"]:
-            return done("completed", reply["content"], step)
-        for c in reply["tool_calls"]:
-            out = f"第 {json.loads(c['function']['arguments'])['page']} 页结果"
-            partial.append(out)
-            msgs.append({"role": "tool", "tool_call_id": c["id"], "content": out})
-    return done("max_steps", step=max_steps)
+```java
+    public static void main(String[] args) {
+        Msg system = new Msg("system", "你是简历助手");
+        List<Msg> history = List.of(
+                new Msg("user", "我叫张小明"),
+                new Msg("assistant", "你好，有什么可以帮你"),
+                new Msg("user", "我做了7年前端"),
+                new Msg("assistant", "经验很丰富，想投什么岗位"),
+                new Msg("user", "目标是大厂AI应用岗"),
+                new Msg("assistant", "那项目要突出RAG和Agent"),
+                new Msg("user", "帮我改一下项目经历"));
+        int budget = 60;
+        System.out.println("原始历史：" + history.size() + " 条，" + total(history) + " tokens，预算 " + budget);
+        List<Msg> ctx = build(system, history, budget);
+        for (Msg m : ctx) System.out.println("  [" + m.role() + "] " + m.text());
+        System.out.println("压缩后：" + ctx.size() + " 条，" + total(ctx) + " tokens");
+        // 只截断不摘要的话，"我叫张小明"这个事实就丢了
 ```
 
-#### 第 7 段 · 原文件第 60～71 行
+#### 第 7 段 · 原文件第 53～56 行
 
-```python
-cases = {
-    "正常完成": dict(answer_at=3),
-    "步数上限": dict(answer_at=99, budget=100_000),
-    "token 预算": dict(answer_at=99, budget=2000),
-    "总超时": dict(answer_at=99, latency=7.0),
+```java
+        boolean kept = ctx.stream().anyMatch(m -> m.text().contains("张小明"));
+        System.out.println("名字还在上下文里：" + kept);
+    }
 }
-for name, cfg in cases.items():
-    clock = FakeClock()
-    llm = FakeLLM(clock, cfg["answer_at"], cfg.get("latency", 2.0))
-    r = run(llm, clock, token_budget=cfg.get("budget", 5000))
-    print(f"[{name}] {r.stop_reason}: steps={r.steps} tokens={r.tokens} "
-          f"elapsed={r.elapsed:.0f}s partial={len(r.partial)} answer={r.answer}")
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-[正常完成] completed: steps=3 tokens=1900 elapsed=6s partial=2 answer=找到 3 篇相关文档，结论是……
-[步数上限] max_steps: steps=8 tokens=6400 elapsed=16s partial=8 answer=None
-[token 预算] token_budget: steps=3 tokens=2400 elapsed=6s partial=3 answer=None
-[总超时] timeout: steps=5 tokens=3200 elapsed=30s partial=4 answer=None
+原始历史：7 条，68 tokens，预算 60
+  [system] 你是简历助手
+  [system] 早期对话摘要：我叫张小明；我做了7年前端
+  [user] 目标是大厂AI应用岗
+  [assistant] 那项目要突出RAG和Agent
+  [user] 帮我改一下项目经历
+压缩后：5 条，60 tokens
+名字还在上下文里：true
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码，"token 预算"那一行
-# 预算是 2000，打印出来的 tokens 是多少？
-```
+Memory 的输出里，"经验很丰富，想投什么岗位"这句去哪了？
 
-- A. 2000
-- B. 1600
-- C. 2400
+- A. 原样保留在上下文里
+- B. 被挤出窗口；它不是"我"开头的用户消息，没进摘要
+- C. 被删除后程序报错
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。调用前检查：第 3 步前只花了 1600，放行后又花 800，变成 2400，第 4 步前才拦下。这是软预算。
+**正确答案：B**。规则摘要只保留用户的事实陈述，助手的寒暄被丢弃。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# "总超时"那一行：每步 7 秒，总超时 30 秒
-# partial 有几条？
-```
+Lost in the middle 指的是？
 
-- A. 4
-- B. 5
-- C. 30
+- A. 上下文中间的信息更容易被模型忽略
+- B. 网络中间节点丢包
+- C. 消息队列中间件丢消息
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。前 4 步共 28 秒，各拿到 1 条结果；第 5 步剩 2 秒不够 7 秒，调用超时，停在 timeout。
+**正确答案：A**。重要信息放上下文开头或结尾效果更好。
 
 </details>
 
 ### 3. 先作答
 
-单次模型调用的超时应该设成多少？
+为了提高 Prompt Cache 命中率，上下文应该怎么排？
 
-- A. 固定 60 秒
-- B. 剩余总时间（deadline - now）
-- C. 不设，靠总超时兜底
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。超时要随调用链往下传，每次都给固定 60 秒，总超时就失效了。
-
-</details>
-
-### 4. 先作答
-
-任务触发了步数上限，API 应该怎么返回？
-
-- A. 抛 500，让前端显示"服务异常"
-- B. 返回 stop_reason=max_steps、已完成步数和部分结果
-- C. 静默返回空字符串
+- A. 每次变化的内容放最前面
+- B. 稳定的 system 提示和工具定义放前面，变化的对话放后面
+- C. 每次随机打乱顺序
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。停下不等于失败，结构化的停止原因和部分结果让前端可以提示用户继续或调整。
+**正确答案：B**。缓存按前缀匹配，前缀越稳定命中越多。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 怎么防止 Agent 无限循环、烧钱、卡死？</summary>
+<details><summary>1. 对话太长怎么处理？</summary>
 
-三道闸：最大步数、token 预算、总超时；每次调模型前检查，触发后返回停止原因和部分结果。
-
-</details>
-
-<details><summary>2. 软预算和硬预算的区别？</summary>
-
-软预算是调用前检查已花费，可能超出一步；硬预算先估算输入 token 并把 max_tokens 设为剩余预算，保证不超。
+system 永远保留，最近消息按 token 预算放，旧对话压缩成摘要，长期事实存库按需检索。
 
 </details>
 
-<details><summary>3. 为什么测试里要用假时钟？</summary>
+<details><summary>2. 只做滑动窗口截断有什么问题？</summary>
 
-真实时间受机器负载影响且要真等；注入时钟后手动拨动，超时测试快且 100% 可复现。
+早期关键事实（名字、需求）会丢，所以要配合摘要或长期记忆。
+
+</details>
+
+<details><summary>3. 为什么不无脑用超长上下文？</summary>
+
+中间信息易被忽略，成本和延迟随长度上涨；还会降低 prompt cache 命中。
 
 </details>
 
 ## 动手任务
 
-在今天的代码上：① 加一个 `cancelled` 停止原因：传入一个 `should_cancel(step) -> bool` 回调，第 3 步时返回 True；② 把 token 预算改成硬预算：给 FakeLLM.chat 加 `max_tokens` 参数，每步消耗取 `min(800, max_tokens)`，让"token 预算"那一行最终 tokens 不超过 2000；③ 写出 5 种停止原因各自前端该显示的一句提示文案。交付：代码、输出和文案表。
+在 `Memory.java` 里加"长期记忆"：① 新建 `Map profile`，在 summarize 时把"我叫 X"解析成 `name=X` 存进去；② build 时把 profile 拼成一条 system 消息放在最前面；③ 把预算降到 40，确认名字仍然在上下文里。交付：代码 + 两种预算下的输出对比。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我给手写的 Agent Loop 加了步数上限、token 预算和总超时（粘贴代码）。请你扮演面试官，从"怎么防止 Agent 无限循环"开始连环追问：三道闸各防什么、检查放在哪、软硬预算、超时怎么传递、停下后怎么返回。一次只问一个问题，我回答后再追问下一层，不要直接给答案，最后指出我最薄弱的一点。
+我今天学了 Agent 的记忆和长上下文管理。请给我一个场景：一个陪练面试的 AI 要连续对话 2 小时。让我设计它的记忆方案（哪些原文保留、什么时候摘要、哪些存长期记忆）。你只负责追问边界情况和指出问题，不要直接给方案。
 ```
 
 ## 完成标准（今天算学会的证据）

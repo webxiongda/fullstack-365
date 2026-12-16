@@ -1,12 +1,13 @@
-'coder' 8 int
-{'name': 'coder', 'model': 'deepseek-chat', 'max_steps': 8, 'budget_usd': 0.5, 'tools': [{'name': 'search', 'timeout_s': 10.0}]}
-{"name":"coder","max_steps":8,"budgetUsd":0.5,"tools":[{"name":"search"}]}
-5 个错误
-  model | literal_error
-  max_steps | less_than_equal
-  tools.0.name | string_pattern_mismatch
-  tools.0.timeout_s | greater_than
-  foo | extra_forbidden
-Value error, 工具名重复
-int_type
-['name'] {'default': 10.0, 'exclusiveMinimum': 0, 'maximum': 60, 'title': 'Timeout S', 'type': 'number'}
+java -> 桶 3
+go -> 桶 8
+ts -> 桶 15
+Aa 和 BB 同桶: true
+冲突也不会覆盖: 1 2
+tableSizeFor: 10->16 16->16 17->32
+5: 桶 5 -> 5（原位）
+21: 桶 5 -> 21（原位+16）
+37: 桶 5 -> 5（原位）
+53: 桶 5 -> 21（原位+16）
+默认构造放 100 个: 扩容 4 次 16 -> 32 -> 64 -> 128 -> 256
+new HashMap<>(1334) 实际容量 2048，阈值 1536
+链表长度 >= 8 且 数组容量 >= 64 才转红黑树，否则优先扩容；树节点 <= 6 退回链表

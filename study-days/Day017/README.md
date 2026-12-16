@@ -1,21 +1,21 @@
-# Day 017 · Pydantic v2：校验与序列化
+# Day 017 · HashMap 扩容与红黑树
 
-> 第 3 周 · 类型系统与工程化 ｜ 阶段 P1 · Python 后端基本盘
-> 日期：2026-12-30（周三） ｜ 类型：课程日
+> 第 3 周 · 集合框架与源码 ｜ 阶段 P1 · Q1 · Java 业务极速站稳
+> 日期：2027-01-06（周三） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：会用 Pydantic v2 定义模型、加字段约束和自定义校验，读懂 ValidationError，并完成 dict / JSON 之间的转换
+**今天学完你要能做到**：讲清 HashMap 的底层：数组 + 链表 + 红黑树、扰动函数、下标计算、扩容和树化条件
 
-**为什么值得学**：外部数据（请求体、配置文件、LLM 输出）进入系统的第一道门就是 Pydantic；FastAPI、OpenAI SDK、LangChain 全建在它上面，YokeAgent 的 Agent 配置和工具参数都用它
+**为什么值得学**：HashMap 原理是 Java 面试出现频率最高的题之一，几乎每家大厂一面都会问到 put 流程和扩容
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. Pydantic 和 zod 最大的行为差异？
-2. field_validator 和 model_validator 的区别？
-3. ValidationError 怎么用在接口和测试里？
+1. HashMap 的 put 流程？
+2. HashMap 容量为什么是 2 的幂？
+3. 为什么链表长度 8 才转红黑树？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,62 +23,41 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| BaseModel | Pydantic 的模型基类，继承它写字段和类型，实例化时自动校验 |
-| Field | 给字段加约束和元数据：`Field(ge=1, le=50, alias="budgetUsd")` |
-| ValidationError | 校验失败抛出的异常，`.errors()` 返回每个错误的字段路径 loc、类型 type、提示 msg |
-| lax / strict 模式 | lax（默认）会把 "8" 转成 8；strict 不做转换，类型不对直接报错 |
-| 序列化 | 模型转 dict / JSON：`model_dump()`、`model_dump_json()` |
-| alias 别名 | 外部字段名和内部不同，比如前端传 budgetUsd，Python 里叫 budget_usd |
-| JSON Schema | 描述 JSON 结构的标准格式，大模型的工具调用参数就用它描述 |
+| 红黑树 | 一种自动保持平衡的二叉查找树，查找和插入都是 O(log n) |
+| O(log n) | 每一步排除一半，100 万个元素大约 20 步就找到 |
+| ^ 异或 | 两位相同得 0、不同得 1，这里用来把高位信息混进低位 |
+| >>> 无符号右移 | 右移并在高位补 0；h >>> 16 把高 16 位挪到低 16 位 |
+| & 与 / 取模 | n 是 2 的幂时 (n-1) & hash 等于 hash % n，只取低几位，比除法快 |
+| 泊松分布 | 估算"某个桶里有几个元素"概率的公式，结论是链表到 8 几乎不可能 |
+| tableSizeFor | JDK 源码里的方法，把你传的容量向上取成最近的 2 的幂，如 10 → 16 |
 
-**结论**：Pydantic 用类型注解定义数据形状，**在运行时校验并转换**外部输入，失败时一次性告诉你所有字段哪里错了。前端类比：它就是 Python 版的 **zod**，`Model.model_validate(data)` ≈ `schema.parse(data)`，但默认会做宽松的类型转换。
+#### 核心讲解
 
-**1. 和 zod 对照**
+JDK 8 的 HashMap = **Node 数组（桶）+ 链表 + 红黑树**。每个桶放一条链表，链表太长就转成红黑树。
 
-| 做什么 | zod | Pydantic v2 |
-| --- | --- | --- |
-| 定义 | `z.object({ n: z.number().int().min(1) })` | `class M(BaseModel): n: int = Field(ge=1)` |
-| 校验 | `schema.parse(data)` / `safeParse` | `M.model_validate(data)`，失败抛 ValidationError |
-| 校验 JSON 字符串 | `schema.parse(JSON.parse(s))` | `M.model_validate_json(s)`（更快） |
-| 禁止多余字段 | `.strict()` | `model_config = ConfigDict(extra="forbid")` |
-| 自定义规则 | `.refine()` / `.superRefine()` | `@field_validator` / `@model_validator` |
-| 推导类型 | `z.infer<typeof schema>` | 类本身就是类型 |
-| 导出 JSON Schema | 需要 zod-to-json-schema | `M.model_json_schema()` 内置 |
+**put 一个元素的完整流程**：
 
-**2. 默认是 lax 模式：会帮你转换类型**
+1. 算 hash：`h ^ (h >>> 16)`，把 hashCode 的高 16 位混到低 16 位（扰动函数）。因为下标只用低几位，不混的话高位完全没用，冲突会变多。
+2. 算下标：`(n - 1) & hash`，n 是数组长度。
+3. 数组还没建（懒加载）就先 resize 初始化成 16。
+4. 桶为空：直接放新节点。
+5. 桶不为空：第一个节点 key 相同（hash 相等且 equals）就覆盖 value；是树节点就按红黑树插入；否则遍历链表，找到相同 key 就覆盖，没找到就**尾插**。
+6. 链表长度达到 **8** 时尝试树化：如果数组长度 ** threshold`（容量 × 0.75）就扩容。
 
-- `"8"` → `8`，`3.0` → `3`，但 `"3.5"` 转 int 会失败（`int_parsing`）。zod 默认不转换，`z.coerce` 才转。
-- 需要严格时：`ConfigDict(strict=True)` 或字段级 `Field(strict=True)`，示例里 `StrictStep(index="1")` 报 `int_type`。
-- 多余字段默认**静默忽略**（`extra="ignore"`）。配置文件建议 `forbid`，用户把 `max_step` 拼错时能立刻发现。
+**扩容**：容量翻倍，元素重新分配。巧的地方是不用重新算 hash，只看 `hash & oldCap` 那一位：0 留在原位 i，1 搬到 **i + oldCap**。原链表拆成高低两条，保持原顺序。
 
-**3. 三层校验**
-
-- **类型 + Field 约束**：`ge / gt / le / lt`（数字范围）、`min_length / max_length`、`pattern`（正则）、`Literal[...]`（枚举）。
-- **@field_validator("name")**：单字段的自定义规则，可以顺便清洗数据（示例里 strip 空格），返回值就是最终值。`mode="before"` 在类型转换前执行。
-- **@model_validator(mode="after")**：跨字段规则，比如"工具名不能重复""带危险工具时步数不能超过 20"。抛 `ValueError` 会被包装成 ValidationError，msg 前面带 `Value error,`。
-
-**4. 读懂 ValidationError**：示例一次性收集了 5 个错误，每个错误都有 `loc`（字段路径，嵌套用元组，例如 `('tools', 0, 'name')`）和 `type`（稳定的错误类型，如 `less_than_equal`）。**写测试和给前端返回错误时用 loc + type，不要比对 msg 文案**，文案会随版本变。
-
-**5. 序列化**
-
-- `model_dump()` → dict；`model_dump(mode="json")` → 只含 JSON 能表示的类型（datetime 变字符串）。
-- `model_dump_json(by_alias=True, exclude_defaults=True)`：按别名输出、去掉默认值，适合存库或回传前端。
-- 可变默认值不用担心：`tags: list[str] = []` 每个实例会拿到自己的一份（和函数默认参数陷阱不同），但写 `Field(default_factory=list)` 意图更清楚。
-
-**6. v1 → v2 改名表**（网上旧代码很多是 v1）
-
-| v1 | v2 |
+| 为什么 | 答案 |
 | --- | --- |
-| `.dict()` / `.json()` | `.model_dump()` / `.model_dump_json()` |
-| `parse_obj` / `parse_raw` | `model_validate` / `model_validate_json` |
-| `@validator` / `@root_validator` | `@field_validator` / `@model_validator` |
-| `class Config:` | `model_config = ConfigDict(...)` |
+| 容量为什么是 2 的幂 | 让 `(n-1) & hash` 等价于取模且更快；扩容时只需看一位就能决定去向。`new HashMap<>(10)` 实际容量是 16 |
+| 负载因子为什么是 0.75 | 空间和冲突的折中：太大冲突多，太小浪费内存、扩容频繁 |
+| 树化阈值为什么是 8 | hash 均匀时，链表长度到 8 的概率不到千万分之一（泊松分布），到了说明 hashCode 很差，用红黑树兜底成 O(log n)；节点降到 6 退回链表，留出缓冲防止来回转换 |
+| 为什么改成尾插 | JDK 7 头插法在多线程扩容时会把链表顺序反转，可能形成环，get 时死循环；JDK 8 尾插保持顺序 |
 
-v2 的校验核心 pydantic-core 用 Rust 写，比 v1 快很多，这也是 FastAPI 性能好的原因之一。
+**线程不安全**：两个线程同时 put 可能互相覆盖、size 不准。并发用 `ConcurrentHashMap`（第 20 周细讲）。
 
-**在 YokeAgent 里**：Agent 配置（第 20 天项目日）、接口请求体（第 5 周）、工具参数（第 10 周用 `model_json_schema()` 生成给大模型的工具描述）、LLM 结构化输出的校验和失败重试，全是 Pydantic。
+**预估容量**：阈值 = 容量 × 0.75，元素个数超过阈值就扩容；构造参数会被 tableSizeFor 向上取成 2 的幂。要放 1000 个元素，传 `1000 / 0.75 + 1`（实际容量 2048，阈值 1536，放满 1000 个也不扩容）；Java 19 起可以直接用 `HashMap.newHashMap(1000)`。
 
-**面试这样答：**Pydantic 用类型注解声明数据结构，在运行时做校验和类型转换，相当于 Python 的 zod。v2 核心用 Rust 实现，默认 lax 模式会把 "8" 转成 8，需要严格时开 strict；多余字段默认忽略，配置类我会设 extra="forbid"。单字段规则用 field_validator，跨字段规则用 model_validator；失败时 ValidationError 一次性给出所有错误，每个错误有 loc 和 type，接口返回和测试断言都基于这两个字段。它还能直接导出 JSON Schema，我在工具调用里用它生成参数描述。
+**面试这样答：**JDK 8 的 HashMap 是数组加链表加红黑树。put 时先用扰动函数把 hashCode 高 16 位异或到低位，再用 (n-1)&hash 算下标；桶空就直接放，不空就比较 key，相同覆盖，不同就尾插到链表，链表长度到 8 且数组长度至少 64 时转红黑树，否则先扩容。元素个数超过容量乘 0.75 时扩容为 2 倍，元素根据 hash&oldCap 那一位决定留在原位还是去原位加旧容量。它线程不安全，并发用 ConcurrentHashMap。
 
 ## 代码：一行一行敲
 
@@ -87,8 +66,8 @@ v2 的校验核心 pydantic-core 用 Rust 写，比 v1 快很多，这也是 Fas
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day17_pydantic.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `HashSim.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -99,276 +78,221 @@ node study-days/day.js 17 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with pydantic==2.14.4 python day17_pydantic.py
+java HashSim.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 11 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 7 | `class ToolSpec` |
-| 12 | `class AgentConfig` |
-| 23 | `def strip_name()` |
-| 30 | `def check_tools()` |
-| 37 | `# 1.` |
-| 45 | `# 2.` |
-| 55 | `# 3.` |
-| 62 | `# 4.` |
-| 63 | `class StrictStep` |
-| 73 | `# 5.` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 13 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-"""Pydantic v2：在边界上校验 + 序列化（对照 zod 的 parse / safeParse）。"""
-from typing import Literal
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 4 行
+#### 第 2 段 · 原文件第 3～8 行
 
-```python
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+```java
+public class HashSim {
+    // 和 JDK HashMap 一样的扰动函数：把高 16 位异或到低 16 位，让高位也参与定位
+    static int hash(Object key) {
+        int h;
+        return key == null ? 0 : (h = key.hashCode()) ^ (h >>> 16);
+    }
 ```
 
-#### 第 3 段 · 原文件第 7～9 行
+#### 第 3 段 · 原文件第 10～13 行
 
-```python
-class ToolSpec(BaseModel):
-    name: str = Field(min_length=1, pattern=r"^[a-z_]+$")
-    timeout_s: float = Field(default=10.0, gt=0, le=60)
+```java
+    // 下标 = hash & (容量 - 1)，容量是 2 的幂时等价于 hash % 容量，但更快
+    static int index(Object key, int cap) {
+        return hash(key) & (cap - 1);
+    }
 ```
 
-#### 第 4 段 · 原文件第 12～13 行
+#### 第 4 段 · 原文件第 15～19 行
 
-```python
-class AgentConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")  # 多传字段直接报错，对照 zod 的 .strict()
+```java
+    // 和 JDK 一样：把任意初始容量向上取到 2 的幂
+    static int tableSizeFor(int c) {
+        int n = -1 >>> Integer.numberOfLeadingZeros(c - 1);
+        return n < 0 ? 1 : n + 1;
+    }
 ```
 
-#### 第 5 段 · 原文件第 15～19 行
+#### 第 5 段 · 原文件第 21～25 行
 
-```python
-    name: str
-    model: Literal["deepseek-chat", "qwen-max"] = "deepseek-chat"
-    max_steps: int = Field(default=10, ge=1, le=50)
-    budget_usd: float = Field(default=1.0, gt=0, alias="budgetUsd")  # 前端传驼峰
-    tools: list[ToolSpec] = []
+```java
+    public static void main(String[] args) {
+        // 1. 算出每个 key 落在哪个桶
+        for (String k : List.of("java", "go", "ts")) {
+            System.out.println(k + " -> 桶 " + index(k, 16));
+        }
 ```
 
-#### 第 6 段 · 原文件第 21～27 行
+#### 第 6 段 · 原文件第 27～32 行
 
-```python
-    @field_validator("name")
-    @classmethod
-    def strip_name(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("名字不能为空")
-        return v
+```java
+        // 2. 哈希冲突："Aa" 和 "BB" 的 hashCode 相同，必然落进同一个桶，只能靠 equals 区分
+        System.out.println("Aa 和 BB 同桶: " + (index("Aa", 16) == index("BB", 16)));
+        Map<String, Integer> m = new HashMap<>();
+        m.put("Aa", 1);
+        m.put("BB", 2);
+        System.out.println("冲突也不会覆盖: " + m.get("Aa") + " " + m.get("BB"));
 ```
 
-#### 第 7 段 · 原文件第 29～34 行
+#### 第 7 段 · 原文件第 34～35 行
 
-```python
-    @model_validator(mode="after")
-    def check_tools(self) -> "AgentConfig":
-        names = [t.name for t in self.tools]
-        if len(names) != len(set(names)):
-            raise ValueError("工具名重复")
-        return self
+```java
+        // 3. 容量一定是 2 的幂
+        System.out.println("tableSizeFor: 10->" + tableSizeFor(10) + " 16->" + tableSizeFor(16) + " 17->" + tableSizeFor(17));
 ```
 
-#### 第 8 段 · 原文件第 37～43 行
+#### 第 8 段 · 原文件第 37～41 行
 
-```python
-# 1. 合法输入：字符串 "8" 会被宽松转换成 int（lax 模式）
-cfg = AgentConfig.model_validate(
-    {"name": "  coder ", "max_steps": "8", "budgetUsd": 0.5, "tools": [{"name": "search"}]}
-)
-print(repr(cfg.name), cfg.max_steps, type(cfg.max_steps).__name__)
-print(cfg.model_dump())
-print(cfg.model_dump_json(by_alias=True, exclude_defaults=True))
+```java
+        // 4. 扩容 16 -> 32：不用重新算 hash，看 (hash & 16) 这一位，0 留原位，1 去"原位 + 16"
+        for (int k : new int[]{5, 21, 37, 53}) {
+            String where = (hash(k) & 16) == 0 ? "原位" : "原位+16";
+            System.out.println(k + ": 桶 " + index(k, 16) + " -> " + index(k, 32) + "（" + where + "）");
+        }
 ```
 
-#### 第 9 段 · 原文件第 45～53 行
+#### 第 9 段 · 原文件第 43～53 行
 
-```python
-# 2. 非法输入：一次性收集所有错误，每个错误带字段路径
-try:
-    AgentConfig.model_validate(
-        {"name": "x", "model": "gpt-9", "max_steps": 100, "tools": [{"name": "Bad Name", "timeout_s": 0}], "foo": 1}
-    )
-except ValidationError as e:
-    print(e.error_count(), "个错误")
-    for err in e.errors():
-        print(" ", ".".join(str(p) for p in err["loc"]), "|", err["type"])
+```java
+        // 5. 什么时候扩容：元素个数 > 容量 × 0.75（负载因子）
+        int cap = 16, resizes = 0;
+        StringBuilder path = new StringBuilder("16");
+        for (int size = 1; size <= 100; size++) {
+            if (size > cap * 0.75) {
+                cap <<= 1;
+                resizes++;
+                path.append(" -> ").append(cap);
+            }
+        }
+        System.out.println("默认构造放 100 个: 扩容 " + resizes + " 次 " + path);
 ```
 
-#### 第 10 段 · 原文件第 55～59 行
+#### 第 10 段 · 原文件第 55～57 行
 
-```python
-# 3. model_validator：跨字段规则
-try:
-    AgentConfig(name="a", budgetUsd=1, tools=[ToolSpec(name="s"), ToolSpec(name="s")])
-except ValidationError as e:
-    print(e.errors()[0]["msg"])
+```java
+        // 6. 预估容量：要放 1000 个，传 1000 / 0.75 + 1，才能一次都不扩容
+        int init = (int) (1000 / 0.75f + 1);
+        System.out.println("new HashMap<>(" + init + ") 实际容量 " + tableSizeFor(init) + "，阈值 " + (int) (tableSizeFor(init) * 0.75));
 ```
 
-#### 第 11 段 · 原文件第 62～65 行
+#### 第 11 段 · 原文件第 59～62 行
 
-```python
-# 4. strict 模式：不做类型转换（对照 zod 默认就是 strict）
-class StrictStep(BaseModel):
-    model_config = ConfigDict(strict=True)
-    index: int
-```
-
-#### 第 12 段 · 原文件第 68～71 行
-
-```python
-try:
-    StrictStep(index="1")  # type: ignore[arg-type]
-except ValidationError as e:
-    print(e.errors()[0]["type"])
-```
-
-#### 第 13 段 · 原文件第 73～75 行
-
-```python
-# 5. 自动生成 JSON Schema：后面做工具调用直接用
-schema = ToolSpec.model_json_schema()
-print(schema["required"], schema["properties"]["timeout_s"])
+```java
+        // 7. 树化的两个条件
+        System.out.println("链表长度 >= 8 且 数组容量 >= 64 才转红黑树，否则优先扩容；树节点 <= 6 退回链表");
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-'coder' 8 int
-{'name': 'coder', 'model': 'deepseek-chat', 'max_steps': 8, 'budget_usd': 0.5, 'tools': [{'name': 'search', 'timeout_s': 10.0}]}
-{"name":"coder","max_steps":8,"budgetUsd":0.5,"tools":[{"name":"search"}]}
-5 个错误
-  model | literal_error
-  max_steps | less_than_equal
-  tools.0.name | string_pattern_mismatch
-  tools.0.timeout_s | greater_than
-  foo | extra_forbidden
-Value error, 工具名重复
-int_type
-['name'] {'default': 10.0, 'exclusiveMinimum': 0, 'maximum': 60, 'title': 'Timeout S', 'type': 'number'}
+java -> 桶 3
+go -> 桶 8
+ts -> 桶 15
+Aa 和 BB 同桶: true
+冲突也不会覆盖: 1 2
+tableSizeFor: 10->16 16->16 17->32
+5: 桶 5 -> 5（原位）
+21: 桶 5 -> 21（原位+16）
+37: 桶 5 -> 5（原位）
+53: 桶 5 -> 21（原位+16）
+默认构造放 100 个: 扩容 4 次 16 -> 32 -> 64 -> 128 -> 256
+new HashMap<>(1334) 实际容量 2048，阈值 1536
+链表长度 >= 8 且 数组容量 >= 64 才转红黑树，否则优先扩容；树节点 <= 6 退回链表
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-class M(BaseModel):
-    n: int
+new HashMap&lt;&gt;(10) 的实际数组容量是多少？
 
-print(M(n="3").n + 1)
-```
-
-- A. "31"
-- B. 4
-- C. ValidationError
+- A. 10
+- B. 16
+- C. 8
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。默认 lax 模式，"3" 被转成 int 3。
+**正确答案：B**。tableSizeFor 把容量向上取到 2 的幂，10 → 16。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-class M(BaseModel):
-    n: int
+容量 16、负载因子 0.75 的 HashMap，放第几个元素时会扩容？
 
-M(n="3.5")  # 结果？
-```
-
-- A. n = 3
-- B. n = 3.5
-- C. ValidationError，type 是 int_parsing
+- A. 第 12 个
+- B. 第 13 个
+- C. 第 16 个
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。"3.5" 不能无损转成 int，实际 errors()[0]["type"] 是 int_parsing。
+**正确答案：B**。阈值是 16 × 0.75 = 12，条件是 ++size &gt; 12，所以放第 13 个时扩容。
 
 </details>
 
-### 3. 看代码，猜输出
+### 3. 先作答
 
-```python
-class M(BaseModel):
-    n: int
-    tags: list[str] = []
+某个桶的链表长度达到 8，但数组长度只有 16，会怎样？
 
-a = M(n=1); b = M(n=2)
-a.tags.append("x")
-print(b.tags)
-```
-
-- A. ['x']
-- B. []
-- C. AttributeError
+- A. 立刻转红黑树
+- B. 先扩容，暂不树化
+- C. 抛出异常
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Pydantic 会为每个实例复制默认值，不会共享，和函数默认参数陷阱不同。
+**正确答案：B**。树化要同时满足链表长度 ≥ 8 和数组长度 ≥ 64，数组小的时候扩容更划算。
 
 </details>
 
-### 4. 看代码，猜输出
+### 4. 先作答
 
-```python
-class M(BaseModel):
-    n: int
-    tags: list[str] = []
+JDK 8 的 HashMap 往链表里插入新节点用的是？
 
-print(M(n=1, extra=2).model_dump())
-```
-
-- A. {'n': 1, 'tags': [], 'extra': 2}
-- B. {'n': 1, 'tags': []}
-- C. ValidationError
+- A. 头插法
+- B. 尾插法
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。默认 extra="ignore"，多余字段被静默丢弃。想报错要设 ConfigDict(extra="forbid")。
+**正确答案：B**。JDK 7 用头插法，并发扩容可能成环；JDK 8 改成尾插法。但 HashMap 依然不是线程安全的。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. Pydantic 和 zod 最大的行为差异？</summary>
+<details><summary>1. HashMap 的 put 流程？</summary>
 
-Pydantic 默认 lax 模式会做类型转换（"8"→8），多余字段默认忽略；zod 默认不转换。要严格就开 strict / extra="forbid"。
-
-</details>
-
-<details><summary>2. field_validator 和 model_validator 的区别？</summary>
-
-field_validator 管单个字段，可以清洗返回新值；model_validator(mode="after") 拿到整个模型，做跨字段规则。
+扰动 hash → (n-1)&hash 定位桶 → 空桶直接放 → 否则比较 key 覆盖或尾插链表 → 链表到 8 且容量 ≥ 64 转红黑树 → size 超过阈值扩容 2 倍。
 
 </details>
 
-<details><summary>3. ValidationError 怎么用在接口和测试里？</summary>
+<details><summary>2. HashMap 容量为什么是 2 的幂？</summary>
 
-用 errors() 里的 loc（字段路径）和 type（错误类型），不要比对 msg 文案。
+(n-1)&hash 等价于取模且更快；扩容时只看 hash&oldCap 一位就能决定留在原位还是去原位加旧容量。
+
+</details>
+
+<details><summary>3. 为什么链表长度 8 才转红黑树？</summary>
+
+hash 均匀时链表长到 8 的概率极低，红黑树节点占内存大，只作为 hashCode 很差时的兜底；降到 6 退回链表。
 
 </details>
 
 ## 动手任务
 
-写 `day17.py`：定义 `ChatRequest` 模型——`messages`（至少 1 条，每条 role 只能是 system / user / assistant）、`temperature`（0～2，默认 0.7）、`max_tokens`（可选，1～8192）、前端传 `maxTokens` 驼峰。准备 1 个合法、4 个非法的 dict，循环校验并打印每个错误的 loc 和 type。运行：`uv run --with pydantic==2.14.4 python day17.py`。
+不看资料，在纸上（或 `hashmap.md`）画出 HashMap 的 put 流程图，至少包含：扰动函数、下标计算、空桶、覆盖、尾插、树化判断、扩容判断 7 个节点。然后修改示例代码，把 key 换成 `1, 17, 33, 49`，先预测它们在容量 16 和 32 时的桶下标，再运行验证。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了 Pydantic v2。请你给我 3 段"外部输入数据"（一段前端请求、一段 YAML 配置、一段 LLM 返回的 JSON），让我分别设计 Pydantic 模型。我写完后你检查：约束是否完整、该不该用 strict / extra="forbid"、跨字段规则放对位置没有。只指出问题和原因，不要直接给完整答案。
+我在准备 HashMap 原理面试题。请你扮演字节跳动的面试官，从"HashMap 底层结构"开始，根据我的回答逐层追问（put 流程、扰动函数、扩容、树化、线程安全、JDK 7 和 8 的区别），一次只问一个，最后给我打分并指出哪里讲得不清楚。不要提前给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

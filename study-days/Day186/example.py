@@ -1,80 +1,79 @@
-# 用纯 Python 模拟 Temporal 的核心原理：Workflow 代码可重放，Activity 结果记进 History，重放时直接取结果
-from dataclasses import dataclass
-from typing import Callable, Generator
+# 第 4 天：函数——默认参数陷阱、*args / **kwargs、作用域
+from collections.abc import Callable
 
 
-@dataclass(frozen=True)
-class Call:                      # Workflow 发出的"请帮我执行 Activity"的命令
-    activity: str
-    arg: str
+# 1. 默认参数陷阱：默认值在 def 执行时只算一次，所有调用共用同一个 list
+def add_step_bad(step: str, history: list[str] = []) -> list[str]:
+    history.append(step)
+    return history
 
 
-class NonDeterminismError(Exception): ...
-
-executed: list[str] = []         # 统计 Activity 真正执行了几次
+print(add_step_bad("plan"), add_step_bad("act"))
 
 
-def activity(name: str, fn: Callable[[str], str]) -> Callable[[str], str]:
-    def run(arg: str) -> str:
-        executed.append(name)          # Activity：真正干活、可以有 IO 和副作用
-        return fn(arg)
-    return run
+# 正确写法：用 None 做哨兵，函数里再新建
+def add_step(step: str, history: list[str] | None = None) -> list[str]:
+    if history is None:
+        history = []
+    history.append(step)
+    return history
 
 
-ACTIVITIES: dict[str, Callable[[str], str]] = {
-    "search": activity("search", lambda q: f"3 篇关于{q}的资料"),
-    "write": activity("write", lambda m: f"草稿（基于{m}）"),
-    "send": activity("send", lambda d: "邮件已发"),
-}
+print(add_step("plan"), add_step("act"))
 
 
-def report_workflow(topic: str) -> Generator[Call, str, str]:
-    # Workflow：只编排、不做 IO，必须确定（不能用随机数、当前时间、直接发请求）
-    material = yield Call("search", topic)
-    draft = yield Call("write", material)
-    status = yield Call("send", draft)
-    return f"完成：{status}"
+# 2. *args 收集多余的位置参数（tuple），**kwargs 收集多余的关键字参数（dict）
+def call_tool(name: str, *args: int, **kwargs: str) -> str:
+    return f"{name} args={args} kwargs={kwargs}"
 
 
-def run_workflow(wf, arg: str, history: list[tuple[Call, str]], crash_at: int | None = None) -> str:
-    gen, result, i = wf(arg), None, 0
-    while True:
-        try:
-            call = gen.send(result) if i else next(gen)
-        except StopIteration as stop:
-            return stop.value
-        if i < len(history):                     # 重放：历史里有，直接拿结果
-            old_call, result = history[i]
-            if old_call != call:
-                raise NonDeterminismError(f"第 {i} 步历史是 {old_call}，代码现在发出 {call}")
-            print(f"  重放 {call.activity} -> {result}")
-        else:
-            if i == crash_at:
-                raise RuntimeError(f"Worker 在执行 {call.activity} 前崩溃")
-            result = ACTIVITIES[call.activity](call.arg)
-            history.append((call, result))       # 先记进 History，才算这一步完成
-            print(f"  执行 {call.activity} -> {result}")
-        i += 1
+print(call_tool("add", 1, 2, mode="fast"))
+
+# 调用时 * 和 ** 反过来是"展开"，类似 JS 的 ...
+nums = [3, 4]
+opts = {"mode": "safe"}
+print(call_tool("add", *nums, **opts))
 
 
-history: list[tuple[Call, str]] = []             # 真实 Temporal 里 History 存在服务端
-print("第 1 次运行：")
+# 3. / 之前只能按位置传，* 之后只能按关键字传
+def run_agent(task: str, /, *, max_steps: int = 5, dry_run: bool = False) -> str:
+    return f"{task}: max_steps={max_steps}, dry_run={dry_run}"
+
+
+print(run_agent("写周报", max_steps=3))
 try:
-    run_workflow(report_workflow, "断点续跑", history, crash_at=2)
-except RuntimeError as e:
-    print(" ", e)
-print("换一个 Worker 重放：")
-print(" ", run_workflow(report_workflow, "断点续跑", history))
-print("Activity 实际执行次数:", {k: executed.count(k) for k in ACTIVITIES})
+    run_agent("写周报", 3)  # 第二个参数只能写 max_steps=3
+except TypeError as e:
+    print("TypeError:", e)
+
+# 4. 作用域 LEGB：Local -> Enclosing -> Global -> Built-in
+total = 0
 
 
-def changed_workflow(topic: str) -> Generator[Call, str, str]:
-    draft = yield Call("write", topic)           # 有人改了代码：先 write 再 search，和历史对不上
-    return (yield Call("search", draft))
+def bump_bad() -> None:
+    try:
+        total += 1  # 函数里有赋值，total 就被当成局部变量
+    except UnboundLocalError as e:
+        print("UnboundLocalError:", e)
 
 
-print("改了代码后重放旧历史：")
-try:
-    run_workflow(changed_workflow, "断点续跑", history)
-except NonDeterminismError as e:
-    print("  NonDeterminismError:", e)
+bump_bad()
+
+
+def make_counter() -> Callable[[], int]:
+    count = 0
+
+    def inc() -> int:
+        nonlocal count  # 改外层函数的变量要声明 nonlocal
+        count += 1
+        return count
+
+    return inc
+
+
+counter = make_counter()
+print(counter(), counter(), counter())
+
+# 5. 函数是一等公民：可以当参数、放进 dict
+handlers = {"double": lambda x: x * 2, "square": lambda x: x**2}
+print({name: fn(5) for name, fn in handlers.items()})

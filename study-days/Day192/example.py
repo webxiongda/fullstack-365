@@ -1,69 +1,78 @@
-# 模型 API 限流：请求数桶（RPM）+ Token 桶（TPM）双桶，超速时排队等待而不是报错
-import asyncio
-import selectors
+# 第 10 天：迭代器与生成器 yield
+from collections.abc import Generator, Iterator
+from itertools import islice
 
 
-class FakeTimeLoop(asyncio.SelectorEventLoop):
-    """假时钟：没事可做时直接把时间拨到下一个定时器，顺序完全确定"""
-    def __init__(self) -> None:
-        self.now, sel = 0.0, selectors.DefaultSelector()
-        real = sel.select
-        def select(timeout=None):
-            self.now += timeout or 0
-            return real(0)
-        sel.select = select
-        super().__init__(sel)
-    def time(self) -> float: return self.now
+# 1. 手写迭代器协议：__iter__ 返回自己，__next__ 取下一个，没了就抛 StopIteration
+class Countdown:
+    def __init__(self, start: int) -> None:
+        self.current = start
+
+    def __iter__(self) -> "Countdown":
+        return self
+
+    def __next__(self) -> int:
+        if self.current <= 0:
+            raise StopIteration
+        self.current -= 1
+        return self.current + 1
 
 
-class TokenBucket:
-    def __init__(self, rate: float, capacity: float) -> None:
-        self.rate, self.capacity = rate, capacity   # 每秒补充 rate 个，最多存 capacity 个（允许的突发量）
-        self.tokens = capacity
-        self.last = asyncio.get_running_loop().time()
-        self.lock = asyncio.Lock()                  # 排队取令牌：先来先得，大请求不会被小请求一直插队
-
-    def _refill(self) -> None:
-        now = asyncio.get_running_loop().time()
-        self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)  # 惰性补充：用时才算
-        self.last = now
-
-    async def acquire(self, cost: float) -> None:
-        if cost > self.capacity:
-            raise ValueError(f"单次请求 {cost} 超过桶容量 {self.capacity}，永远拿不到")
-        async with self.lock:
-            self._refill()
-            while self.tokens < cost:
-                await asyncio.sleep((cost - self.tokens) / self.rate)   # 算出还差多久，睡到那时
-                self._refill()
-            self.tokens -= cost
-
-    def refund(self, n: float) -> None:
-        self.tokens = min(self.capacity, self.tokens + n)   # 预估多扣了，按实际用量退回
+print(list(Countdown(3)))
 
 
-async def main() -> None:
-    loop = asyncio.get_running_loop()
-    rpm = TokenBucket(rate=1, capacity=3)          # 每秒 1 个请求，可突发 3 个
-    tpm = TokenBucket(rate=500, capacity=4000)     # 每秒 500 token，可突发 4000
-    starts: list[str] = []
-
-    async def call_llm(name: str, est_tokens: int, real_tokens: int) -> None:
-        await rpm.acquire(1)
-        await tpm.acquire(est_tokens)              # 按预估 token（prompt + max_tokens）先扣
-        starts.append(f"{name}@{loop.time():.1f}s")
-        await asyncio.sleep(0.2)                   # 假模型调用
-        tpm.refund(est_tokens - real_tokens)
-
-    reqs = [("q1", 500, 300), ("q2", 500, 300), ("q3", 2500, 2000), ("q4", 2500, 2000),
-            ("q5", 500, 500), ("q6", 3000, 1000), ("q7", 500, 400)]
-    await asyncio.gather(*(call_llm(*r) for r in reqs))
-    print("开始时间:", ", ".join(starts))
-    print(f"全部完成 t={loop.time():.1f}s，0 个请求报错（超速的都在排队）")
-    try:
-        await tpm.acquire(5000)
-    except ValueError as e:
-        print("拒绝:", e)
+# 2. 生成器函数：带 yield 的函数，调用时不执行，返回一个生成器对象
+def run_events(task: str, steps: int) -> Iterator[str]:
+    print("  [生成器开始执行]")
+    yield f"start {task}"
+    for i in range(1, steps + 1):
+        yield f"step {i}"
+    yield "end"
+    print("  [生成器执行完毕]")
 
 
-asyncio.run(main(), loop_factory=FakeTimeLoop)
+gen = run_events("写周报", 2)
+print("调用后还没执行，类型：", type(gen).__name__)
+print(next(gen))  # 执行到第一个 yield 暂停
+print(next(gen))
+for event in gen:  # for 会自动处理 StopIteration
+    print(event)
+
+# 3. 生成器只能遍历一次，第二次是空的
+print("第二次遍历：", list(gen))
+
+
+# 4. 惰性：无限序列也没问题，要多少取多少
+def ids() -> Iterator[int]:
+    n = 0
+    while True:
+        n += 1
+        yield n
+
+
+print(list(islice(ids(), 5)))
+
+
+# 5. yield from：把另一个可迭代对象的元素逐个转交出去
+def all_events() -> Iterator[str]:
+    yield from ["queued"]
+    yield from run_events("查资料", 1)
+
+
+print([e for e in all_events()])
+
+# 6. 生成器表达式：圆括号，不会一次生成整个列表
+squares = (n * n for n in range(10))
+print(type(squares).__name__, sum(x for x in squares if x % 2 == 0))
+
+# 7. send：给暂停的生成器传值，yield 表达式的结果就是传进来的值
+def accumulator() -> Generator[int, int, None]:
+    total = 0
+    while True:
+        value = yield total
+        total += value
+
+
+acc = accumulator()
+next(acc)  # 先启动到第一个 yield
+print(acc.send(10), acc.send(5))

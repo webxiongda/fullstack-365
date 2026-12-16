@@ -1,8 +1,7 @@
-[triage] 第 1 条输入，可用工具 ['transfer_to_billing']
-[billing] 第 3 条输入，可用工具 ['query_order']
-[billing] 第 5 条输入，可用工具 ['query_order']
-最终回答: 订单 1024 未发货，已为你提交退款 199 元
-最后的 Agent: billing
-过程: ['handoff_call_item', 'handoff_output_item', 'tool_call_item', 'tool_call_output_item', 'message_output_item']
-模型调用次数: 3
-护栏拦截: {'hit': True}
+state=RUNNING
+state=WAITING_HUMAN
+state=RUNNING
+state=SUCCEEDED
+reject: SUCCEEDED -> RUNNING 不允许
+idempotent first=true
+idempotent second=false

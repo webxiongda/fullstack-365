@@ -1,21 +1,21 @@
-# Day 114 · ReAct：推理与行动循环
+# Day 114 · 任务规划与多工具编排
 
-> 第 17 周 · Agent 入门 ｜ 阶段 P3 · Agent 核心
-> 日期：2027-04-06（周二） ｜ 类型：课程日
+> 第 17 周 · Agent 与 MCP（Java 视角） ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-04-13（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能讲清 ReAct 的 Thought → Action → Observation 循环，手写一个文本版 ReAct 解析器，并说出它和原生 Function Calling 的关系
+**今天学完你要能做到**：能把一个复杂问题拆成带依赖的子任务，按拓扑顺序分层执行，同层并行，失败可重试
 
-**为什么值得学**：ReAct 是几乎所有 Agent 框架的思想源头，面试常问"ReAct 是什么、和 CoT 有什么区别、现在还用文本格式吗"
+**为什么值得学**：面试常问"Agent 怎么处理多步骤任务、Plan-and-Execute 和 ReAct 怎么选"；真实业务（客服、数据分析）都是多工具编排
 
 ## 30 秒判断：今天要不要细读
 
 先不看答案，试着回答下面 3 个问题：
 
-1. ReAct 是什么？
-2. 文本版 ReAct 的 stop 序列有什么用？
-3. 现在还用文本格式的 ReAct 吗？
+1. Plan-and-Execute 和 ReAct 怎么选？
+2. 执行模型给的计划前要校验什么？
+3. 同一层子任务怎么并行？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,55 +23,41 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| ReAct | Reasoning + Acting：让模型"想一步、做一步、看结果"，交替进行，2022 年 Yao 等人的论文提出 |
-| Thought | 模型写下的思考：现在知道什么、还缺什么、下一步干嘛 |
-| Action / Action Input | 模型决定调用的工具名和参数 |
-| Observation | 程序执行工具后得到的结果，拼回提示词让模型继续 |
-| scratchpad 草稿区 | 前面所有轮次的 Thought / Action / Observation 累积成的文本，每轮都带给模型 |
-| stop sequence | 调用 API 时传的 stop 参数，模型生成到这个字符串就停 |
-| CoT 思维链 | 只让模型一步步推理，不调用任何工具 |
+| 入度 | 一个步骤还有几个依赖没完成，为 0 就可以执行 |
+| Kahn 算法 | 反复取出入度为 0 的节点并给后继减 1 的拓扑排序 |
+| CompletableFuture.allOf | 等一组异步任务全部完成，相当于 Promise.all |
 
-**结论**：ReAct = **想（Thought）→ 做（Action）→ 看（Observation）**，循环到模型输出 Final Answer。它最早是用纯文本格式实现的，现在主流模型都有原生的 tool_calls，但"思考、行动、观察"这个循环结构没变，所有 Agent Runtime 都是它的变体。
+**结论**：复杂问题先拆（Plan）再做（Execute）。让模型一次性输出一份计划：有哪些步骤、每步调什么工具、依赖哪些前置步骤。程序按依赖关系执行，**没有依赖关系的步骤可以并行**，最后汇总结果。
 
-**1. 为什么要"想"和"做"交替**
-
-| 做法 | 做什么 | 问题 |
+|  | ReAct | Plan-and-Execute |
 | --- | --- | --- |
-| 只想（CoT） | 一口气推理出答案 | 没有外部数据，事实容易编，算错了也不知道 |
-| 只做（Act-only） | 直接连续调工具 | 不写思考，容易漫无目的地调用，出错后不会调整计划 |
-| ReAct | 每一步先写思考，再行动，再根据结果修正 | 步数多、token 多，但准确率和可解释性明显更好 |
+| 决策方式 | 走一步想一步 | 先出完整计划，再按计划执行 |
+| 模型调用次数 | 每一步都调一次 | 规划一次 + 汇总一次，中间不调 |
+| 并行 | 难 | 同一层的步骤天然可并行 |
+| 适合 | 探索型、下一步取决于上一步结果 | 步骤明确的任务（查订单 + 查物流 + 查券） |
+| 缺点 | 慢、贵、容易绕圈 | 计划错了要重新规划（replan） |
 
-**2. 文本版 ReAct 是怎么跑起来的（今天的代码）**
-
-1. 系统提示词规定输出格式：Thought / Action / Action Input，或者 Thought / Final Answer。
-2. 调用模型时传 `stop=["\nObservation:"]`（代码里的写法），模型写完 Action Input 就停。
-3. 程序用正则把工具名和参数解析出来，执行工具，把结果写成 `Observation: ...` 追加到草稿区。
-4. 带着更长的草稿区再调一次模型，直到出现 Final Answer。
-
-**3. stop 参数为什么关键**：代码第 2 轮，假模型"自作主张"写了一行 `Observation: 30000`，这是它编的结果。如果不截断，程序会把 30000 当成真实观察，后面全错。有了 stop，这行被切掉，程序真正执行 calc 得到 35988。**工具结果只能由程序写，不能由模型写**，这是 ReAct 的安全底线。
-
-**4. 文本版的坑**
-
-- **格式不稳**：模型可能写成 "Action：search"（中文冒号）、参数不是合法 JSON、一次写两个 Action。解析失败时要把"格式错误"作为 Observation 回传，让模型改，不要直接抛异常。
-- **上下文越滚越长**：草稿区每轮都在变长，第 124 天会讲怎么裁剪。
-- **思考内容泄露**：Thought 里可能有内部推理、甚至提示词内容，不要原样展示给终端用户。
-
-**5. 现在怎么做：原生 Function Calling**
+**计划长什么样**：要求模型按 JSON Schema 输出（结构化输出），程序才能可靠地解析：
 
 ```
-{"role": "assistant", "content": "需要先查付费租户数",          ← 相当于 Thought（可能为空）
- "tool_calls": [{"id": "call_1", "type": "function",
-   "function": {"name": "search", "arguments": "{\"query\": \"付费租户数\"}"}}]}   ← Action
-{"role": "tool", "tool_call_id": "call_1", "content": "付费租户 12 个"}               ← Observation
+{ "steps": [
+  { "id": "order",  "tool": "get_order",     "deps": [] },
+  { "id": "coupon", "tool": "list_coupons",  "deps": [] },
+  { "id": "ship",   "tool": "get_logistics", "deps": ["order"] },
+  { "id": "reply",  "tool": "compose",       "deps": ["ship", "coupon"] }
+] }
 ```
 
-模型经过专门训练，直接输出结构化的 tool_calls，不用正则解析，还支持一轮并行调用多个工具。推理模型（如 o 系列、DeepSeek-R1 一类）的"思考"放在单独的推理字段里，甚至不返回给你。所以面试时要说清：**文本格式已经过时，ReAct 的循环结构仍是主流**。没有原生工具调用能力的小模型或本地模型，才需要文本版兜底。
+**执行器的四个要点**：
 
-**前端类比**：文本版 ReAct 像从 HTML 里用正则抠数据，原生 tool_calls 像后端直接给你 JSON 接口。
+- **先校验计划**：工具名在白名单里、参数符合 Schema、步数不超上限、依赖里**没有环**。模型给的计划是不可信输入。
+- **拓扑排序分层**：**入度** = 一个步骤还有几个依赖没完成。**Kahn 算法**：把入度为 0 的步骤放进当前层，执行完后把依赖它们的步骤入度各减 1，减到 0 的进入下一层；如果还有步骤没执行、却找不到入度为 0 的，说明依赖里有环。真实执行器里同层用 `CompletableFuture.allOf` 并行，相当于前端的 `Promise.all`。下方演示代码为了看清顺序，同层是用 for 循环依次执行的（打印的"可并行"指可以并行），今天的任务就是把它改成 allOf 并行。
+- **结果通过上下文传递**：下游步骤从共享的结果 Map 里拿上游输出，示例里"写回复"读的是"查物流"和"查优惠券"的结果。
+- **失败处理**：只读、幂等的工具（查询）可以自动重试；有副作用的（扣款、发短信）不能盲目重试。重试还失败就降级（写"暂时查不到"），或把错误交给模型重新规划。
 
-**在 YokeAgent 里**：用原生 tool_calls，但每个 step 仍按 ReAct 三段存：`thought`（assistant 的 content）、`action`（工具名 + 参数）、`observation`（工具结果）。前端的执行时间线就按这三段渲染，排查问题时一眼能看出模型是"想错了"还是"工具返回错了"。
+**多 Agent**：一个"主管 Agent"把子任务分给专门的子 Agent（检索 Agent、写作 Agent），本质还是任务拆解 + 编排。面试时说清楚：能用单 Agent + 好的工具解决就不要上多 Agent，层数越多越难调试、成本越高。
 
-**面试这样答：**ReAct 是让模型交替进行推理和行动：先写思考，再调用工具，程序执行后把结果作为观察喂回去，循环到给出最终答案。相比只推理的 CoT，它能拿到外部事实并根据结果修正计划。早期用文本格式加 stop 序列实现，stop 是为了防止模型自己编造观察结果；现在主流用原生 tool_calls，结构化输出、支持并行调用，但"思考、行动、观察"的循环结构没变，我在 YokeAgent 里也按这三段记录每一步。
+**面试这样答：**步骤明确的任务我用 Plan-and-Execute：让模型按 JSON Schema 输出带依赖的计划，执行前校验工具白名单、参数和有没有环，再按拓扑排序分层执行，同层并行，结果通过上下文传给下游。查询类工具失败自动重试，有副作用的工具不重试，失败就降级或触发重新规划。下一步取决于上一步结果的探索型任务，才用 ReAct 一步一步走。
 
 ## 代码：一行一行敲
 
@@ -80,8 +66,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day114_react.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Planner.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -92,204 +78,217 @@ node study-days/day.js 114 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day114_react.py
+java Planner.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 9 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 21 | `def fake_llm()` |
-| 33 | `def react()` |
+#### 第 1 段 · 原文件第 1～2 行
 
-### 分段参考（共 7 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～3 行
-
-```python
-# ReAct（文本版）：模型输出 Thought / Action / Action Input，程序解析后执行工具，把 Observation 拼回去
-import json
-import re
+```java
+import java.util.*;
+import java.util.function.Function;
 ```
 
-#### 第 2 段 · 原文件第 5～13 行
+#### 第 2 段 · 原文件第 4～6 行
 
-```python
-PROMPT = """回答问题，可用工具：search(query)、calc(expr)。
-严格按格式输出：
-Thought: 你的思考
-Action: 工具名
-Action Input: JSON 参数
-（程序会把工具结果以 Observation: 追加给你）
-得到答案后输出：
-Thought: ...
-Final Answer: 最终答案"""
+```java
+public class Planner {
+    // 计划里的一个子任务：名字、依赖哪些任务、调用哪个工具
+    record Task(String name, List<String> deps, Function<Map<String, String>, String> tool) {}
 ```
 
-#### 第 3 段 · 原文件第 15～19 行
+#### 第 3 段 · 原文件第 8 行
 
-```python
-SCRIPT = [  # FakeLLM 每一轮的原始文本输出
-    'Thought: 需要先知道 YokeAgent 有几个付费租户\nAction: search\nAction Input: {"query": "付费租户数"}',
-    'Thought: 有 12 个租户，每个月费 2999 元，算一下月收入\nAction: calc\nAction Input: {"expr": "12 * 2999"}\nObservation: 30000',
-    "Thought: 已经算出来了\nFinal Answer: 月收入 35988 元",
-]
+```java
+    static int logisticsCalls = 0; // 模拟物流接口第一次超时
 ```
 
-#### 第 4 段 · 原文件第 21～25 行
+#### 第 4 段 · 原文件第 10～25 行
 
-```python
-def fake_llm(prompt: str, turn: int, stop: list[str]) -> str:
-    text = SCRIPT[turn]
-    for s in stop:  # 模拟 API 的 stop 参数：遇到 "Observation:" 就截断，防止模型自己编工具结果
-        text = text.split(s)[0]
-    return text.rstrip()
+```java
+    // 按依赖关系分层（拓扑排序 Kahn 算法）：入度 = 还没完成的依赖个数，入度为 0 的进入当前层
+    static List<List<Task>> layers(List<Task> plan) {
+        Map<String, Integer> indeg = new LinkedHashMap<>();
+        plan.forEach(t -> indeg.put(t.name(), t.deps().size()));
+        List<List<Task>> result = new ArrayList<>();
+        int doneCount = 0;
+        while (doneCount < plan.size()) {
+            List<Task> layer = plan.stream().filter(t -> indeg.get(t.name()) == 0).toList();
+            if (layer.isEmpty()) throw new IllegalStateException("计划里有环，无法执行");
+            for (Task t : layer) {
+                indeg.put(t.name(), -1); // 标记已完成
+                // 依赖它的任务入度减 1
+                for (Task d : plan) if (d.deps().contains(t.name())) indeg.merge(d.name(), -1, Integer::sum);
+            }
+            doneCount += layer.size();
+            result.add(layer);
 ```
 
-#### 第 5 段 · 原文件第 27～31 行
+#### 第 5 段 · 原文件第 26～28 行
 
-```python
-TOOLS = {
-    "search": lambda query: "付费租户 12 个，月费 2999 元/租户",
-    "calc": lambda expr: str(eval(expr, {"__builtins__": {}})),  # 演示用，生产环境禁止 eval
+```java
+        }
+        return result;
+    }
+```
+
+#### 第 6 段 · 原文件第 30～40 行
+
+```java
+    // 执行单个任务：失败重试 1 次，还失败就把错误写进结果，不让整个计划崩掉
+    static String exec(Task t, Map<String, String> ctx) {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            try {
+                return t.tool().apply(ctx);
+            } catch (RuntimeException e) {
+                System.out.println("  " + t.name() + " 第 " + attempt + " 次失败：" + e.getMessage());
+            }
+        }
+        return "失败";
+    }
+```
+
+#### 第 7 段 · 原文件第 42～52 行
+
+```java
+    public static void main(String[] args) {
+        // 用户问题："我的订单到哪了？有没有能用的优惠券？" —— 规划器拆成 4 步
+        List<Task> plan = List.of(
+                new Task("查订单", List.of(), c -> "订单#1001"),
+                new Task("查优惠券", List.of(), c -> "满100减10"),
+                new Task("查物流", List.of("查订单"), c -> {
+                    if (++logisticsCalls == 1) throw new RuntimeException("超时");
+                    return c.get("查订单") + " 已到深圳";
+                }),
+                new Task("写回复", List.of("查物流", "查优惠券"),
+                        c -> c.get("查物流") + "；可用券：" + c.get("查优惠券")));
+```
+
+#### 第 8 段 · 原文件第 54～62 行
+
+```java
+        Map<String, String> ctx = new LinkedHashMap<>(); // 任务之间共享的结果
+        List<List<Task>> ls = layers(plan);
+        for (int i = 0; i < ls.size(); i++) {
+            List<String> names = ls.get(i).stream().map(Task::name).toList();
+            System.out.println("第 " + (i + 1) + " 层（可并行）：" + names);
+            // 演示版同层先串行执行，方便看清顺序；真实执行器用 CompletableFuture.allOf 并行（今天的任务就是改成并行）
+            for (Task t : ls.get(i)) ctx.put(t.name(), exec(t, ctx));
+        }
+        System.out.println("最终回复：" + ctx.get("写回复"));
+```
+
+#### 第 9 段 · 原文件第 64～71 行
+
+```java
+        // 规划出错：A 依赖 B，B 又依赖 A
+        try {
+            layers(List.of(new Task("A", List.of("B"), c -> ""), new Task("B", List.of("A"), c -> "")));
+        } catch (IllegalStateException e) {
+            System.out.println("校验计划：" + e.getMessage());
+        }
+    }
 }
-ACTION_RE = re.compile(r"Action:\s*(\w+)\s*\nAction Input:\s*(\{.*\})", re.S)
-```
-
-#### 第 6 段 · 原文件第 33～47 行
-
-```python
-def react(question: str, max_turns: int = 5) -> str:
-    scratchpad = ""  # 每一轮的 Thought / Action / Observation 都累积在这里
-    for turn in range(max_turns):
-        out = fake_llm(f"{PROMPT}\nQuestion: {question}\n{scratchpad}", turn, stop=["\nObservation:"])
-        print(f"--- 第 {turn + 1} 轮模型输出 ---\n{out}")
-        if "Final Answer:" in out:
-            return out.split("Final Answer:")[1].strip()
-        m = ACTION_RE.search(out)
-        if not m:  # 格式不对也要回传给模型，而不是直接崩
-            obs = "格式错误：缺少 Action / Action Input"
-        else:
-            obs = TOOLS[m.group(1)](**json.loads(m.group(2)))
-        print(f"Observation: {obs}")
-        scratchpad += f"{out}\nObservation: {obs}\n"
-    return "超过最大轮数"
-```
-
-#### 第 7 段 · 原文件第 49 行
-
-```python
-print("答案:", react("YokeAgent 现在一个月收入多少？"))
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
---- 第 1 轮模型输出 ---
-Thought: 需要先知道 YokeAgent 有几个付费租户
-Action: search
-Action Input: {"query": "付费租户数"}
-Observation: 付费租户 12 个，月费 2999 元/租户
---- 第 2 轮模型输出 ---
-Thought: 有 12 个租户，每个月费 2999 元，算一下月收入
-Action: calc
-Action Input: {"expr": "12 * 2999"}
-Observation: 35988
---- 第 3 轮模型输出 ---
-Thought: 已经算出来了
-Final Answer: 月收入 35988 元
-答案: 月收入 35988 元
+第 1 层（可并行）：[查订单, 查优惠券]
+第 2 层（可并行）：[查物流]
+  查物流 第 1 次失败：超时
+第 3 层（可并行）：[写回复]
+最终回复：订单#1001 已到深圳；可用券：满100减10
+校验计划：计划里有环，无法执行
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码，第 2 轮模型原始文本里写了 "Observation: 30000"
-# 程序打印出来的第 2 个 Observation 是？
-```
+Planner 输出的第 1 层是？
 
-- A. 30000
-- B. 35988
-- C. 格式错误：缺少 Action / Action Input
+- A. [查订单]
+- B. [查订单, 查优惠券]
+- C. [查订单, 查物流]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。stop 参数把模型自己编的 Observation 截掉了，程序真正执行 calc("12 * 2999") 得到 35988。
+**正确答案：B**。查订单和查优惠券都没有依赖，入度为 0，同一层可并行。
 
 </details>
 
 ### 2. 先作答
 
-文本版 ReAct 调模型时传 stop=["\nObservation:"]，主要目的是？
+"查物流"第一次超时，代码会怎样？
 
-- A. 减少输出 token 省钱
-- B. 防止模型自己编造工具结果
-- C. 让模型输出更快
+- A. 整个计划失败
+- B. 重试一次，第二次成功
+- C. 跳过查物流，直接写回复
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。工具结果只能由程序执行后写入，模型写的 Observation 是幻觉。
+**正确答案：B**。exec 最多尝试 2 次，第二次 logisticsCalls 为 2，正常返回。
 
 </details>
 
 ### 3. 先作答
 
-ReAct 和 CoT（思维链）最大的区别？
+下面哪个工具失败后可以放心自动重试？
 
-- A. ReAct 不需要推理
-- B. ReAct 在推理之间插入真实的工具调用和观察
-- C. CoT 只能用于数学题
+- A. 发送短信
+- B. 扣减余额
+- C. 查询订单状态
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。CoT 只想不做，ReAct 想和做交替，能用外部事实修正推理。
+**正确答案：C**。查询是只读、幂等的；短信和扣款重试可能重复执行。
 
 </details>
 
 ### 4. 先作答
 
-2026 年做一个生产级 Agent，工具调用一般怎么实现？
+Plan-and-Execute 相比 ReAct 的主要好处？
 
-- A. 让模型输出 Thought/Action 文本再用正则解析
-- B. 用模型原生的 tool_calls 结构化输出
-- C. 让模型直接返回 Python 代码再 eval
+- A. 模型调用少、可并行、计划能先校验
+- B. 模型永远不会规划错
+- C. 不需要定义工具
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。原生工具调用是结构化 JSON，模型专门训练过，稳定且支持并行调用；文本版只给不支持工具调用的模型兜底。
+**正确答案：A**。计划一次生成，中间步骤由程序执行；计划可能错，所以要校验和 replan。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. ReAct 是什么？</summary>
+<details><summary>1. Plan-and-Execute 和 ReAct 怎么选？</summary>
 
-推理和行动交替：Thought 写思考 → Action 调工具 → Observation 拿结果，循环到 Final Answer。
-
-</details>
-
-<details><summary>2. 文本版 ReAct 的 stop 序列有什么用？</summary>
-
-让模型写完 Action 就停，防止它自己编造 Observation；工具结果只能由程序写入。
+步骤明确、可并行的用 Plan-and-Execute；下一步依赖上一步结果的探索型任务用 ReAct。
 
 </details>
 
-<details><summary>3. 现在还用文本格式的 ReAct 吗？</summary>
+<details><summary>2. 执行模型给的计划前要校验什么？</summary>
 
-主流用原生 tool_calls，结构化、可并行；但思考 → 行动 → 观察的循环结构仍是所有 Agent Runtime 的基础。
+工具在白名单、参数符合 Schema、步数不超上限、依赖无环。
+
+</details>
+
+<details><summary>3. 同一层子任务怎么并行？</summary>
+
+Java 用 CompletableFuture.allOf，JS 用 Promise.all，等一层全部完成再解锁下一层。
 
 </details>
 
 ## 动手任务
 
-运行今天的代码，然后：① 把 SCRIPT 第 1 轮的 `Action: search` 改成 `Action：search`（中文冒号），观察程序怎么处理；② 让解析器兼容中英文冒号；③ 加一个保护：如果模型在一轮里写了两个 Action，只执行第一个，并在 Observation 里提醒"一次只能调用一个工具"。交付：改后的代码和 3 种情况的运行输出。
+在 `Planner.java` 里：① 新增无依赖任务"查退款政策"，并让"写回复"也依赖它，确认它出现在第 1 层；② 把每一层的执行改成用 `CompletableFuture.supplyAsync` 并行，再用 `allOf` 等待，注意结果 Map 要换成 `ConcurrentHashMap`；③ 确认最终回复和串行版本一致。交付：代码 + 输出。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天手写了一个文本版 ReAct 解析器（粘贴代码）。请你扮演面试官，围绕 ReAct 连环追问：它和 CoT、Act-only 的区别；stop 序列的作用；文本版和原生 Function Calling 各自的问题。一次只问一个问题，我回答后先指出不准确的地方再追问，不要直接给我答案。
+我今天学了 Agent 的任务规划和多工具编排。请给我一个真实业务问题（比如电商客服或数据分析），让我先口述怎么拆成带依赖的子任务、哪些能并行、哪些失败不能重试。你只针对我的方案提问和指出漏洞，不要先给参考方案。
 ```
 
 ## 完成标准（今天算学会的证据）

@@ -1,21 +1,20 @@
-# Day 107 · 文件上传与异步解析任务
+# Day 107 · 切片策略与元数据
 
-> 第 16 周 · AI 全栈整合 ｜ 阶段 P2 · LLM 应用 × AI 全栈成型
-> 日期：2027-03-30（周二） ｜ 类型：课程日
+> 第 16 周 · 企业级 RAG 原理 ｜ 阶段 P2 · Q2 · Java + AI 生产落地
+> 日期：2027-04-06（周二） ｜ 类型：课程日
 
 ## 先说结论
 
-**今天学完你要能做到**：能实现"上传 → 校验 → 去重 → 返回 202 → 后台解析 → 前端轮询状态"的知识库文件上传，并说清直传 OSS、分片上传和解析状态机
+**今天学完你要能做到**：会按段落切片并设置重叠，能给每个切片带上元数据，并说清切片大小怎么选
 
-**为什么值得学**：知识库产品的第一步就是传文件，上传和解析是 RAG 应用里最容易出线上问题的环节（大文件超时、重复解析、解析失败无提示）；也是全栈面试的常见实操题
+**为什么值得学**：切片质量直接决定检索上限；"chunk size 怎么定""为什么要 overlap""表格和代码怎么切"是 RAG 面试必问
 
 ## 30 秒判断：今天要不要细读
 
-先不看答案，试着回答下面 3 个问题：
+先不看答案，试着回答下面 2 个问题：
 
-1. 知识库上传接口做哪几件事？
-2. 解析失败怎么处理？
-3. 什么时候用前端直传 OSS？
+1. 切片为什么要重叠？
+2. 切片要带哪些元数据？
 
 都能说清 → 直接跳到「代码」和「自测题」，用输出验证；说不清 → 按顺序读「核心讲解」。
 
@@ -23,58 +22,44 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| multipart/form-data | 浏览器上传文件用的请求格式，FastAPI 解析它需要安装 python-multipart |
-| UploadFile | FastAPI 的上传文件对象，小文件在内存，超过约 1MB 自动落到临时文件，不会撑爆内存 |
-| 202 Accepted | "收到了，正在处理"，适合解析这种耗时任务，配合查询状态的接口 |
-| 内容哈希去重 | 用 sha256 算文件指纹，同一知识库里内容相同的文件不重复解析，也是"秒传"的原理 |
-| 预签名 URL | 后端签一个有时效的上传地址，前端直接把文件传到 OSS，不经过业务服务器 |
-| 魔数 | 文件开头的几个固定字节，比如 PDF 以 %PDF 开头，比看后缀更可靠 |
+| 召回率 | 该找到的片段里，实际找到了多少比例 |
+| Top-K | 只取相似度最高的前 K 条结果 |
+| TokenTextSplitter | Spring AI 自带的切片器，按 Token 数切块 |
+| split("\n\\s*\n") | 正则按空行切段落：换行 + 任意空白 + 换行 |
 
-**结论**：上传接口只做四件事：**校验（类型、大小、文件名）→ 去重 → 落库 pending → 投递解析任务**，然后立刻返回 202。解析、切片、向量化放在 Worker 里，状态机是 `pending → parsing → ready / failed`，前端轮询或订阅状态。思路和第 50 天"API 只投递、Worker 执行"完全一样。
+#### 核心讲解
 
-**1. 两种上传架构**
+结论：**切片是把长文档切成适合检索的小段**。太大，一段里混着好几个主题，向量被"平均"得很模糊，还浪费 Prompt 空间；太小，一句话缺少上下文，检索到了模型也看不懂。
 
-|  | 经后端中转（今天代码） | 前端直传 OSS |
+| 策略 | 做法 | 优缺点 |
 | --- | --- | --- |
-| 流程 | 浏览器 → Nginx → FastAPI → 存储 | 后端签预签名 URL → 浏览器直传 OSS → 回调或前端通知后端 |
-| 优点 | 简单，校验都在后端 | 大文件不占业务服务器带宽和连接 |
-| 缺点 | 大文件占连接，要调 client_max_body_size 和超时 | 多一步签名，回调要验签，内容校验放到 Worker 里做 |
-| 适合 | 20MB 以内的文档 | 上百 MB 的文件、视频，配合分片上传和断点续传 |
+| 固定长度 | 每 500 字切一刀 | 最简单，但会把一句话切成两半 |
+| **按结构切** | 先按标题，再按段落，段落太长再按句子（递归切分） | 保留语义边界，最常用，今天的代码就是这种 |
+| 语义切分 | 相邻句子向量相似度突然下降处切开 | 效果好，但要多算一遍 Embedding |
+| 父子切片 | 小块用来检索，命中后把所在的大块交给模型 | 检索准、上下文全，存储多一份 |
 
-**2. 校验清单（今天代码的 upload 函数）**
+**重叠（overlap）**：下一块开头带上上一块的结尾，一般 10%～20%。今天代码里不重叠时，第二块只剩"所以自调用时事务会失效"，单独看不知道原因；加了重叠后，第二块带上了"自调用不经过代理"，检索和回答都更完整。代价是存储变多、相同内容可能被重复召回，要在拼 Prompt 前去重。
 
-- **类型**：后缀白名单 + MIME，正式环境再看魔数（`%PDF`、docx 是 zip 以 `PK` 开头），防止 exe 改个后缀混进来。不支持的返回 415。
-- **大小**：`await file.read(MAX + 1)`，多读 1 字节就能判断是否超限，超了返回 413。Nginx 的 `client_max_body_size` 也要配，在入口就挡掉。
-- **文件名**：只取 basename，丢掉 `../`（路径穿越）；落盘时用生成的 id 做文件名，原始文件名只存数据库用来展示。今天输出里 `../../etc/报销制度.md` 被存成了 `报销制度.md`。
-- **配额**：每个租户的文件数和总容量上限，超了返回 403 并提示升级。
+**切片大小怎么选**：常见起点是 300～800 Token。没有标准答案，准备一批"问题 + 应命中的片段"做评估集（第 110 天细讲），对比几组参数，看召回率和回答正确率再定。FAQ 类短内容可以一问一答一个块；长篇技术文档适合大一些的块加父子切片。
 
-**3. 去重和秒传**：按 `(kb_id, sha256)` 建唯一索引，同一知识库内容相同就返回已有的 file_id（今天的"重复上传"）。前端还能先在浏览器里算 hash（大文件用 Web Worker 分片算），先问后端"有没有"，有就直接秒传完成。
+**元数据（metadata）比你想的更重要**：
 
-**4. 解析状态机和失败处理**
+- **来源**：文档 ID、标题路径（第几章 / 第几节）、页码、切片序号。回答里的引用来源靠它，用户点击能跳回原文。
+- **过滤**：知识库 ID、权限标签、部门、更新时间。检索时带上过滤条件，**权限要在检索层过滤**，不能召回后再过滤（Top-K 可能全被过滤掉）。
+- **增量更新**：内容哈希、版本号。文档修改后只重算变了的块。
+- **标题拼进正文**：把"事务 > 自调用"这样的标题路径拼在切片前面再向量化，召回效果通常明显变好。
+
+**特殊内容**：表格不要按行切散，整表一块或转成"列名: 值"的文字；代码块保持完整；PDF 要先处理页眉页脚和分栏。
 
 ```
-pending ──► parsing ──► chunking ──► embedding ──► ready
-               │            │             │
-               └────────────┴─────────────┴──► failed(error_code, error_msg)
-                                                  │
-                                         用户点"重新解析" ──► pending
+// Spring AI：读取 → 切分 → 写入向量库（类名和参数以官方文档为准）
+List<Document> docs = new TextReader(resource).get();
+List<Document> chunks = new TokenTextSplitter().apply(docs);   // 按 Token 切
+chunks.forEach(c -> c.getMetadata().put("kbId", kbId));        // 带上元数据
+vectorStore.add(chunks);
 ```
 
-- 每一步都更新状态和进度，失败原因落库（今天的 `UnicodeDecodeError`），前端显示"编码不支持，请另存为 UTF-8"这类可操作的提示，而不是"解析失败"。
-- 解析任务要幂等：重试时先删掉这个文件已有的切片和向量再写，避免重复。
-- 删除文件要级联删除切片和向量（第 87 天的元数据过滤靠 file_id）。
-
-**5. BackgroundTasks 还是任务队列**：今天为了单文件演示用了 FastAPI 的 `BackgroundTasks`，它在同一个进程里、响应发出后执行，进程重启任务就丢了，也没有重试。**解析一律投递到 arq 队列**（第 50～51 天的重试、死信、幂等），BackgroundTasks 只适合发通知这种丢了也无所谓的小事。用 TestClient 测试时，后台任务会在请求返回前执行完，所以脚本里第二次上传时状态已经是 ready。
-
-**6. 前端这边**
-
-- **上传进度**：fetch 目前拿不到上传进度，用 XMLHttpRequest 的 `upload.onprogress`（axios 的 `onUploadProgress` 就是基于它）。
-- **状态更新**：轮询 `GET /api/files/{id}`，间隔从 1 秒逐渐退避到 5 秒，ready 或 failed 就停；文件多时改用一个 SSE 连接推送整个知识库的解析进度。
-- 多文件并发上传限制 3 个（第 26 天 Semaphore 的前端版：p-limit）。
-
-**在 YokeAgent 里**：知识库文件管理页就是今天的接口；第 17 周以后，Agent 的"读取附件"工具也复用这套上传和解析流程。
-
-**面试这样答：**上传接口只负责校验、去重、落库和投递：后缀加魔数校验类型，多读 1 字节判断大小，文件名只取 basename 防路径穿越，按知识库加 sha256 去重，然后返回 202 和 file_id。解析、切片、向量化在 arq Worker 里执行，状态机是 pending、parsing、ready、failed，失败原因落库并支持重新解析，重试前先清掉旧切片保证幂等。前端用 XHR 拿上传进度，轮询状态并逐步退避。大文件改成预签名 URL 直传 OSS 加分片上传。
+**面试这样答：**我们按文档结构递归切分：先按标题、再按段落，超长段落再按句子，块大小从 500 Token 左右起步，用评估集对比后确定，相邻块有 10%～20% 的重叠，避免关键句的上下文被切断。每个块带上文档 ID、标题路径、序号、知识库和权限标签、内容哈希，用于引用溯源、检索时的权限过滤和增量更新；标题路径还会拼进正文再向量化。表格和代码块单独处理，不切散。
 
 ## 代码：一行一行敲
 
@@ -83,8 +68,8 @@ pending ──► parsing ──► chunking ──► embedding ──► ready
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day107_upload_parse.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Chunker.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -95,224 +80,204 @@ node study-days/day.js 107 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-uv run --no-project --python 3.12 --with fastapi==0.167.0 --with httpx==0.29.0 --with python-multipart==0.0.34 python day107_upload_parse.py
+java Chunker.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 10 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 14 | `def parse_job()` |
-| 29 | `def upload()` |
-| 48 | `def status()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 8 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～3 行
-
-```python
-# 文件上传 + 异步解析：校验类型和大小 → 内容哈希去重 → 先返回 202 → 后台解析切片 → 前端轮询状态
-import hashlib
-from pathlib import PurePosixPath
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 5～6 行
+#### 第 2 段 · 原文件第 3～7 行
 
-```python
-from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
-from fastapi.testclient import TestClient
+```java
+// 按段落切片 + 重叠 + 元数据：先按空行切段落，段落拼到上限就出一块，下一块带上上一块的最后一段
+public class Chunker {
+    record Chunk(String docId, int index, String heading, String text) {
+        public String toString() { return docId + "#" + index + " [" + heading + "] " + text.length() + "字 | " + text.replace("\n", " / "); }
+    }
 ```
 
-#### 第 3 段 · 原文件第 8～11 行
+#### 第 3 段 · 原文件第 9～24 行
 
-```python
-app = FastAPI()
-FILES: dict[str, dict] = {}  # 代替 files 表：id、kb_id、sha256、status、chunks、error
-ALLOWED = {".md", ".txt"}
-MAX_BYTES = 2048  # 演示用 2KB，线上一般 20MB，同时在 Nginx 配 client_max_body_size
+```java
+    static List<Chunk> split(String docId, String markdown, int maxChars, boolean overlap) {
+        List<Chunk> chunks = new ArrayList<>();
+        List<String> buf = new ArrayList<>();
+        String heading = "", bufHeading = "";
+        for (String para : markdown.split("\n\\s*\n")) {
+            para = para.strip();
+            if (para.isEmpty()) continue;
+            if (para.startsWith("#")) { // 遇到新标题：先把手里的块交出去，块不跨标题
+                flush(chunks, docId, bufHeading, buf);
+                buf.clear();
+                String[] lines = para.split("\n", 2);
+                heading = lines[0].replaceFirst("^#+\\s*", "");
+                if (lines.length < 2) continue;
+                para = lines[1].strip();
+            }
+            int len = String.join("\n", buf).length();
 ```
 
-#### 第 4 段 · 原文件第 14～25 行
+#### 第 4 段 · 原文件第 25～37 行
 
-```python
-def parse_job(file_id: str, data: bytes) -> None:
-    """解析任务：生产环境投递到第 50 天的 arq 队列，这里用 BackgroundTasks 演示"""
-    f = FILES[file_id]
-    f["status"] = "parsing"
-    try:
-        text = data.decode("utf-8")
-        chunks = [c.strip() for c in text.split("\n## ") if c.strip()]  # 按二级标题切片
-        if not chunks:
-            raise ValueError("文件没有可解析的正文")
-        f.update(status="ready", chunks=len(chunks))
-    except (UnicodeDecodeError, ValueError) as e:
-        f.update(status="failed", error=type(e).__name__)  # 失败原因要落库，前端展示"重新上传"
+```java
+            if (!buf.isEmpty() && len + para.length() + 1 > maxChars) {
+                flush(chunks, docId, bufHeading, buf);
+                String last = buf.get(buf.size() - 1);
+                buf.clear();
+                // 重叠：上一块的最后一段放到下一块开头，避免一句话的上下文被切断
+                if (overlap && last.length() + para.length() + 1 <= maxChars) buf.add(last);
+            }
+            if (buf.isEmpty()) bufHeading = heading;
+            buf.add(para);
+        }
+        flush(chunks, docId, bufHeading, buf);
+        return chunks;
+    }
 ```
 
-#### 第 5 段 · 原文件第 28～43 行
+#### 第 5 段 · 原文件第 39～41 行
 
-```python
-@app.post("/api/kb/{kb_id}/files", status_code=202)
-async def upload(kb_id: str, file: UploadFile, background: BackgroundTasks) -> dict:
-    name = PurePosixPath(file.filename or "").name  # 只取文件名，丢掉 ../ 之类的路径
-    ext = PurePosixPath(name).suffix.lower()
-    if ext not in ALLOWED:
-        raise HTTPException(415, f"不支持的类型 {ext or '无后缀'}")
-    data = await file.read(MAX_BYTES + 1)  # 多读 1 字节就能判断是否超限，不把大文件整个读进内存
-    if len(data) > MAX_BYTES:
-        raise HTTPException(413, "文件过大")
-    sha = hashlib.sha256(data).hexdigest()
-    for fid, f in FILES.items():  # 同一知识库里内容相同的文件不重复解析
-        if f["kb"] == kb_id and f["sha"] == sha:
-            return {"file_id": fid, "status": f["status"], "dedup": True}
-    fid = f"f_{len(FILES) + 1}"
-    FILES[fid] = {"kb": kb_id, "name": name, "sha": sha, "status": "pending", "chunks": 0, "error": None}
-    background.add_task(parse_job, fid, data)
+```java
+    static void flush(List<Chunk> chunks, String docId, String heading, List<String> buf) {
+        if (!buf.isEmpty()) chunks.add(new Chunk(docId, chunks.size(), heading, String.join("\n", buf)));
+    }
 ```
 
-#### 第 6 段 · 原文件第 44 行
+#### 第 6 段 · 原文件第 43～46 行
 
-```python
-    return {"file_id": fid, "status": "pending", "dedup": False}  # 立刻返回，不让用户等解析
+```java
+    public static void main(String[] args) {
+        String doc = """
+            # 事务
+            Spring 用 AOP 代理实现声明式事务。
 ```
 
-#### 第 7 段 · 原文件第 47～52 行
+#### 第 7 段 · 原文件第 48 行
 
-```python
-@app.get("/api/files/{file_id}")
-def status(file_id: str) -> dict:
-    f = FILES.get(file_id) or {}
-    if not f:
-        raise HTTPException(404, "文件不存在")
-    return {k: f[k] for k in ("name", "status", "chunks", "error")}
+```java
+            同一个类里方法自调用，不经过代理。
 ```
 
-#### 第 8 段 · 原文件第 55～68 行
+#### 第 8 段 · 原文件第 50 行
 
-```python
-client = TestClient(app)
-doc = "# 报销制度\n## 时限\n30 天内提交\n## 材料\n发票和审批单\n## 例外\n丢票写情况说明".encode()
-cases = [
-    ("正常上传", ("../../etc/报销制度.md", doc)),
-    ("重复上传", ("报销-副本.md", doc)),
-    ("类型不对", ("setup.exe", b"MZ")),
-    ("文件过大", ("big.txt", b"x" * 4096)),
-    ("编码错误", ("gbk.txt", "报销".encode("gbk"))),
-]
-for label, (name, content) in cases:
-    r = client.post("/api/kb/kb_hr/files", files={"file": (name, content)})
-    print(f"{label}: {r.status_code} {r.json()}")
-for fid in sorted(FILES):
-    print("轮询", fid, client.get(f"/api/files/{fid}").json())
+```java
+            所以自调用时事务会失效。
+```
+
+#### 第 9 段 · 原文件第 52～53 行
+
+```java
+            # 索引
+            联合索引遵循最左前缀原则。
+```
+
+#### 第 10 段 · 原文件第 55～64 行
+
+```java
+            范围查询之后的列用不上索引。
+            """;
+        System.out.println("== 不重叠 maxChars=45 ==");
+        split("tx.md", doc, 45, false).forEach(System.out::println);
+        System.out.println("== 重叠 maxChars=45 ==");
+        split("tx.md", doc, 45, true).forEach(System.out::println);
+        System.out.println("== 太大 maxChars=200 ==");
+        split("tx.md", doc, 200, true).forEach(System.out::println);
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-正常上传: 202 {'file_id': 'f_1', 'status': 'pending', 'dedup': False}
-重复上传: 202 {'file_id': 'f_1', 'status': 'ready', 'dedup': True}
-类型不对: 415 {'detail': '不支持的类型 .exe'}
-文件过大: 413 {'detail': '文件过大'}
-编码错误: 202 {'file_id': 'f_2', 'status': 'pending', 'dedup': False}
-轮询 f_1 {'name': '报销制度.md', 'status': 'ready', 'chunks': 4, 'error': None}
-轮询 f_2 {'name': 'gbk.txt', 'status': 'failed', 'chunks': 0, 'error': 'UnicodeDecodeError'}
+== 不重叠 maxChars=45 ==
+tx.md#0 [事务] 41字 | Spring 用 AOP 代理实现声明式事务。 / 同一个类里方法自调用，不经过代理。
+tx.md#1 [事务] 12字 | 所以自调用时事务会失效。
+tx.md#2 [索引] 28字 | 联合索引遵循最左前缀原则。 / 范围查询之后的列用不上索引。
+== 重叠 maxChars=45 ==
+tx.md#0 [事务] 41字 | Spring 用 AOP 代理实现声明式事务。 / 同一个类里方法自调用，不经过代理。
+tx.md#1 [事务] 30字 | 同一个类里方法自调用，不经过代理。 / 所以自调用时事务会失效。
+tx.md#2 [索引] 28字 | 联合索引遵循最左前缀原则。 / 范围查询之后的列用不上索引。
+== 太大 maxChars=200 ==
+tx.md#0 [事务] 54字 | Spring 用 AOP 代理实现声明式事务。 / 同一个类里方法自调用，不经过代理。 / 所以自调用时事务会失效。
+tx.md#1 [索引] 28字 | 联合索引遵循最左前缀原则。 / 范围查询之后的列用不上索引。
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-r = client.post("/api/kb/kb_hr/files", files={"file": ("报销-副本.md", doc)})
-print(r.status_code, r.json())
-```
+切片太大（一块 5000 字）主要会带来什么问题？
 
-- A. 409 {'detail': '文件已存在'}
-- B. 202 {'file_id': 'f_2', 'status': 'pending', 'dedup': False}
-- C. 202 {'file_id': 'f_1', 'status': 'ready', 'dedup': True}
+- A. 向量混了多个主题变得模糊，Prompt 也放不下几块
+- B. 向量库存不下
+- C. 模型无法回答中文
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。内容和第一次上传完全一样，sha256 相同，直接返回已有的 f_1；TestClient 下后台任务已经跑完，所以是 ready。
+**正确答案：A**。一个向量要代表一大段内容，语义被平均掉；而且 Top-5 就把上下文窗口占满了。
 
 </details>
 
 ### 2. 先作答
 
-上传 setup.exe 和一个 4KB 的 big.txt，状态码分别是？
+用户只能看自己部门的文档。正确的做法是？
 
-- A. 415 和 413
-- B. 400 和 400
-- C. 413 和 415
+- A. 先检索 Top-5，再过滤掉没权限的
+- B. 检索时就带上部门过滤条件
+- C. 在 Prompt 里告诉模型不要说别的部门的内容
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。415 Unsupported Media Type 表示类型不支持；413 Content Too Large 表示超过大小限制。
+**正确答案：B**。召回后再过滤，Top-5 可能全被过滤掉；靠 Prompt 约束不可靠，还可能泄露。权限必须在检索层过滤。
 
 </details>
 
 ### 3. 先作答
 
-为什么用 await file.read(MAX_BYTES + 1) 而不是 await file.read()？
+今天代码里，不重叠时第二块是"所以自调用时事务会失效"，问题在哪？
 
-- A. 速度更快
-- B. 只需多读 1 字节就能判断是否超限，不会把超大文件整个读进内存
-- C. 这样能读出文件类型
-
-<details><summary>答案与解析</summary>
-
-**正确答案：B**。读到的长度大于 MAX_BYTES 就说明超了，直接 413。
-
-</details>
-
-### 4. 先作答
-
-前端要显示文件上传进度条，用什么？
-
-- A. EventSource
-- B. fetch 的 onprogress
-- C. XMLHttpRequest 的 upload.onprogress（或 axios 的 onUploadProgress）
+- A. 太短，缺少"为什么"的上下文
+- B. 没有问题
+- C. 标题错了
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。fetch 目前拿不到上传进度，下载进度可以通过读 ReadableStream 自己算。
+**正确答案：A**。原因在上一块里，单独检索到这一块时模型不知道为什么会失效。重叠就是为了解决这个问题。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. 知识库上传接口做哪几件事？</summary>
+<details><summary>1. 切片为什么要重叠？</summary>
 
-校验类型（后缀 + 魔数）、大小、文件名 → 按知识库 + sha256 去重 → 落库 pending → 投递解析任务 → 返回 202 和 file_id。
-
-</details>
-
-<details><summary>2. 解析失败怎么处理？</summary>
-
-状态改 failed 并落库错误码和可操作的提示；支持重新解析；解析任务幂等，重试前先删旧切片和向量。
+避免关键句的上下文被切到相邻块里；一般重叠 10%～20%，代价是存储增加，拼 Prompt 前要去重。
 
 </details>
 
-<details><summary>3. 什么时候用前端直传 OSS？</summary>
+<details><summary>2. 切片要带哪些元数据？</summary>
 
-大文件（上百 MB）时，后端签预签名 URL，浏览器直传并分片、断点续传，避免占用业务服务器带宽和连接。
+文档 ID、标题路径、序号用于引用溯源；知识库和权限标签用于检索时过滤；内容哈希和版本用于增量更新。
 
 </details>
 
 ## 动手任务
 
-在今天的代码上：① 加魔数校验：后缀是 .pdf 但内容不以 `%PDF` 开头就返回 415；② 加 `POST /api/files/{id}/reparse`，只有 failed 状态能重新解析，其他状态返回 409；③ 给 FILES 加租户配额：同一个 kb 最多 3 个文件，超过返回 403。打印每种情况的状态码。交付：代码 + 输出。
+改造 `Chunker.java`：① 给 `Chunk` 加一个 `hash` 字段（用 `text.hashCode()` 即可），模拟增量更新：修改文档里的一段后重新切片，打印哪些块的 hash 变了，只有这些需要重新向量化；② 把标题拼在切片正文前面（例如"【事务】Spring 用 AOP……"），思考这样做对检索有什么好处。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天实现了知识库文件上传：类型和大小校验、文件名清洗、sha256 去重、202 + 后台解析、状态轮询。请你扮演面试官，给我一个需求："支持用户一次上传 50 个文件，单个最大 200MB"，让我设计前后端方案，然后追问上传中断、重复上传、解析失败、删除文件时向量怎么处理。一次只问一个问题，等我回答后再点评，不要直接给答案。
+我在学 RAG 的切片策略。请给我一份真实场景：公司内部有 PDF 制度文件、带表格的产品价格表、Markdown 技术文档三类资料。让我分别设计切片方案和元数据，你逐个追问我的设计理由，指出可能的问题，不要直接给方案。
 ```
 
 ## 完成标准（今天算学会的证据）
 
-- [ ] 3 张回忆卡能不看资料说清楚
+- [ ] 2 张回忆卡能不看资料说清楚
 - [ ] `node study-days/day.js 107 check` 通过，输出和 `expected.txt` 一致
 - [ ] 自测题正确率 ≥ 80%，错题写进 `mistakes.md`
 - [ ] 动手任务有交付物（代码 / 文档 / 图 / 录音）
