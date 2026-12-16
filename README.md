@@ -15,14 +15,13 @@
 
 - **365 天课程全部完成**：每天有"一张图看懂"、知识流程图、详细讲解、本课新名词、可运行代码、猜输出题、回忆卡、动手任务。
 - **保姆级带学**：每天页面顶部有"照着做就行"的步骤、环境检查、复制即用命令、常见报错排查和完成标准；`study-days/` 的 README 同步生成，打开就能学。
-- **保姆级带学**：每天页面顶部有"照着做就行"的步骤、环境检查、复制即用命令、常见报错和完成标准；`study-days` 的 README 同步生成。
 - **Q2 全 Java 主线**：第 18～23、26 周从 Python 语料改写为 Java 版（JDK 21 单文件），第 24 周 LangGraph、第 25 周 Java Agent 工程化、第 159 天前端流式保留 .mjs；新代码在 build 时实际运行并回填输出。
 - **259 段代码在 JDK 21 / Python 3.12 / Node 24 上实际运行过**，页面上的输出就是真实输出；依赖固定版本，不联网。
 - **52 个项目里程碑**：每个项目日一个可验收交付物，围绕三场战役——140 万用户多端与 Java 业务治理、YokeAgent 生产级 AI 应用、大厂面试与作品包装。
 - **每周 10～12 小时**：第 1～5 天课程日（1 小时），第 6 天项目日（3 小时），第 7 天复盘日（2 小时）；Hot 100 每周至少 3 道。
 - 主线项目 **YokeAgent**：Java + Spring AI + Python FastAPI Sidecar + PostgreSQL/pgvector + LangGraph + MCP，覆盖流式多端、工具权限、断点续跑、人工审批、Trace、评测与成本。
 - 间隔重复复习卡、LeetCode Hot 100 重做队列、AI 模拟面试、投递看板、学习效果统计。
-- 旧路线备份：`v1-java-route`（Java 全栈旧版）、`v2-agent-route`（Python/Agent 版）；当前 v3 从两套已验证语料重组，并新增 21 天 Java Agent 工程化 / 算法 / JSBridge 课程。
+- 旧路线备份：`v1-java-route`（Java 全栈旧版）、`v2-agent-route`（Python/Agent 版）；当前 v3 从两套已验证语料重组，并新增 55 天课程（Java Agent 工程化 / 算法 / JSBridge + Q2 Java AI 主线）。
 
 在线体验：http://47.93.15.207:8090/（作者自己的部署，进度存在你的浏览器里）
 
