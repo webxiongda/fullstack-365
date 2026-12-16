@@ -1,7 +1,4 @@
-handbook.pdf | p1 | Refund within 7 days.
-handbook.pdf | p2 | VIP refund within 30 days.
-policy.docx | 段1/标题 | 报销制度
-policy.docx | 段2/正文 | 差旅住宿每晚上限 500 元
-guide.md | 产品手册 | 简介
-guide.md | 产品手册 > 退款 | 7 天无理由
-guide.md | 产品手册 > 发票 | 联系财务
+md  [产品手册 > 退款] 退款 7 天内可申请。
+md  [产品手册 > 发票] 电子发票 3 个工作日开出。
+docx 差旅住宿每晚上限 500 元
+pdf  [退款 7 天内可申请。, 发票 3 个工作日开出。]

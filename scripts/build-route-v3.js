@@ -11,7 +11,14 @@ const vm = require('vm');
 const { execFileSync } = require('child_process');
 const { START, PHASES, WEEKS, MILESTONES } = require('./route-v3');
 const { sections } = require('../web/flow');
-const NEW_DAYS = require('./route-v3-new-days');
+const { runCode } = require('./lib/lessons');
+const NEW_DAYS = {
+  ...require('./route-v3-new-days'),
+  ...require('./route-v3-q2-weeks-a'),
+  ...require('./route-v3-q2-weeks-b'),
+  ...require('./route-v3-q2-weeks-c'),
+  ...require('./route-v3-q2-weeks-d'),
+};
 
 const ROOT = path.join(__dirname, '..');
 const DATA = path.join(ROOT, 'web', 'data');
@@ -69,6 +76,22 @@ WEEKS.forEach((week, wi) => {
     if (!map.day[oldWeek * 7]) map.day[oldWeek * 7] = newWeek * 7;
   });
 });
+
+// 被新 Java 课替换掉的 v2 源天数仍保留映射，保证后文“第 N 天 / 第 N 周”引用指向新位置
+const V2_REPLACED = {
+  64: 120, 65: 121, 66: 122, 67: 123, 68: 124,
+  71: 127, 72: 128, 73: 129, 74: 130, 75: 131,
+  78: 134, 79: 135, 80: 136, 81: 137, 82: 138,
+  85: 141, 86: 142, 87: 143, 88: 144, 89: 145,
+  92: 148, 93: 149, 94: 150, 95: 151, 96: 152,
+  99: 155, 100: 156, 101: 157, 102: 158,
+  106: 176, 107: 177, 108: 178, 109: 179, 110: 180,
+};
+for (const [srcDay, newDay] of Object.entries(V2_REPLACED)) {
+  MAPS.v2.day[srcDay] = MAPS.v2.day[srcDay] || +newDay;
+  const oldWeek = Math.ceil(+srcDay / 7);
+  MAPS.v2.week[oldWeek] = MAPS.v2.week[oldWeek] || Math.ceil(+newDay / 7);
+}
 
 function transform(text, corpus, srcDay) {
   if (typeof text !== 'string') return text;
@@ -250,6 +273,15 @@ function annualDay() {
   };
 }
 
+// 新写的天：代码实际跑一遍回填 output，保证页面输出就是真实输出
+function fillOutput(d, n) {
+  if (!d || !d.code || d.code.output) return d;
+  const r = runCode(d.code, { src: d.code.src });
+  if (r.error) throw new Error(`第 ${n} 天代码运行失败：${r.error}`);
+  if (r.status !== 0) throw new Error(`第 ${n} 天代码退出码 ${r.status}：${(r.stderr || '').split('\n').slice(0, 3).join(' | ')}`);
+  return { ...d, code: { ...d.code, output: r.actual } };
+}
+
 // ---------- 生成课程 ----------
 const generated = {};
 const generatedVisuals = {};
@@ -260,7 +292,7 @@ WEEKS.forEach((week, wi) => {
   list.forEach((srcDay, di) => {
     const n = wi * 7 + di + 1;
     if (srcDay == null) {
-      const d = NEW_DAYS[n];
+      const d = fillOutput(NEW_DAYS[n], n);
       if (!d) throw new Error(`缺少新写的第 ${n} 天课程`);
       generated[n] = d;
       generatedVisuals[n] = d.visual;

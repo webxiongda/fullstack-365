@@ -1,7 +1,7 @@
-正常上传: 202 {'file_id': 'f_1', 'status': 'pending', 'dedup': False}
-重复上传: 202 {'file_id': 'f_1', 'status': 'ready', 'dedup': True}
-类型不对: 415 {'detail': '不支持的类型 .exe'}
-文件过大: 413 {'detail': '文件过大'}
-编码错误: 202 {'file_id': 'f_2', 'status': 'pending', 'dedup': False}
-轮询 f_1 {'name': '报销制度.md', 'status': 'ready', 'chunks': 4, 'error': None}
-轮询 f_2 {'name': 'gbk.txt', 'status': 'failed', 'chunks': 0, 'error': 'UnicodeDecodeError'}
+upload 1: 202 {file_id:f_1, status:pending, dedup:false}
+worker: f_1 -> ready, chunks=2
+upload 2: 202 {file_id:f_1, status:ready, dedup:true}
+upload 3: 415 UNSUPPORTED_MEDIA_TYPE
+upload 4: 413 PAYLOAD_TOO_LARGE
+upload 5: 202 {file_id:f_2, status:pending, dedup:false}
+worker: f_2 -> failed, error=OCR_TIMEOUT

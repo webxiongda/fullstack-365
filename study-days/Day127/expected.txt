@@ -1,3 +1,3 @@
-{"model": "vendor-a/chat-small", "content": "A 答：退款多久到账", "finish_reason": "stop", "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}}
-{"model": "vendor-b/chat-large", "content": "B 答（system=你是客服）：退款多久到账", "finish_reason": "length", "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}}
-B 请求体: {"model": "x", "system": "s", "messages": [{"role": "user", "content": "u"}], "max_tokens": 1024}
+model=Cheap reply=cheap:2
+model=Flagship reply=flagship:18
+contract: {model, messages, stream, tools} -> {content, usage, finish_reason}

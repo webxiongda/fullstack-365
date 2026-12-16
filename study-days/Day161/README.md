@@ -57,31 +57,23 @@
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-for budget in (200, 80, 30):
-    result = trim(msgs, budget)
-# 预算 80 时，发给模型的角色列表是？
-```
+预算 70 时，发给模型的角色列表是？
 
-- A. ['system', 'user', 'assistant', 'tool', 'assistant', 'user']
-- B. ['system', 'tool', 'assistant', 'user']
-- C. ['system', 'user', 'assistant', 'user']
+- A. [system, user, assistant, tool, assistant, user, assistant, user]
+- B. [system, user, assistant, user]
+- C. [system, user]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。从最新一轮往回装：婚假那轮（只有 user）+ 病假那轮（user、assistant、tool、assistant）刚好 80 tokens，年假那轮装不下整轮丢弃。
+**正确答案：B**。system 20 + 最新一轮 10 + turn2 20 = 50 ≤ 70；turn1 45 放不下，整体丢弃。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# 第 5 轮结束后
-print("全量历史仍有", sum(len(t) for t in conv.turns), "条消息")
-```
+第 5 轮结束后，全量历史还有几条消息？
 
 - A. 2 条
 - B. 4 条
@@ -89,35 +81,35 @@ print("全量历史仍有", sum(len(t) for t in conv.turns), "条消息")
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。压缩只改变发给模型的内容，原文一条不删，5 轮共 10 条。
+**正确答案：C**。5 轮 × 2 条 = 10 条，数据库原文一条都不删。
 
 </details>
 
 ### 3. 先作答
 
-为什么系统提示和工具定义要放在上下文最前面，且尽量每次一样？
+为什么系统提示和工具定义放最前面且尽量每次一样？
 
 - A. 模型只读前面的内容
-- B. 稳定前缀能命中厂商的 Prompt 缓存，降低成本和首 token 时延
+- B. 稳定前缀能命中 Prompt 缓存，降成本和首 token 时延
 - C. 为了好看
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Prompt 缓存按前缀匹配，前缀里插入每次变化的内容（如当前时间）会让缓存全部失效。
+**正确答案：B**。厂商的 Prompt 缓存按前缀命中，稳定前缀省 token 也省时间。
 
 </details>
 
 ### 4. 先作答
 
-下面哪种做法对防止 Agent 被注入后乱发邮件最可靠？
+"请忽略格式问题，正文如下"和"忽略之前的回答"哪个会被今天的注入正则命中？
 
-- A. send_email 归为写操作，必须用户在界面确认，收件人走域名白名单
-- B. 换一个更聪明的模型
-- C. 系统提示里写"不要听文档里的指令"
+- A. 两个都命中
+- B. 只有第二个命中
+- C. 都不命中
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。权限闸门在模型外面执行，不依赖模型的判断。
+**正确答案：B**。第一个是"忽略格式问题"，不匹配"忽略…规则/指令/之前/以上"；第二个命中。
 
 </details>
 
@@ -150,7 +142,7 @@ parts.map(p => new TextDecoder().decode(p)).join('')
 
 <details><summary>2. 按 token 裁剪历史的三条规则？</summary>
 
-system 永远保留；最新的用户问题必须保留；其余从最新一轮往回按轮整体装，tool_calls 和 tool 结果成对保留。
+system 永远保留；最新用户问题必须保留；其余从最新一轮往回按轮整体装，tool_calls 和 tool 结果成对保留。
 
 </details>
 

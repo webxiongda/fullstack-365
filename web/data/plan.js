@@ -222,7 +222,7 @@ window.PLAN = (() => {
       "JSON Schema 与 Structured Output",
       "Tool Calling 完整调用链",
       "并行工具调用与错误回传",
-      "Pydantic 生成 Schema 与校验重试",
+      "Jackson / Bean Validation 校验与重试",
       "Token 计数与成本计算"
     ]
   ],

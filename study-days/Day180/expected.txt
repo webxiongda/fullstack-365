@@ -1,17 +1,6 @@
-POST /api/chat/stream  5217ms
-  nginx -> uvicorn  2ms
-  auth: 校验 JWT + 租户  1ms
-  rate_limit: Redis 令牌桶  2ms
-  session: 读历史 + 裁剪  6ms
-  rag  275ms
-    query_rewrite: 小模型改写  180ms
-    retrieve: BM25 + pgvector 并行  35ms
-    rerank: Top20 -> Top5  60ms
-  context.build: 拼 Prompt  3ms
-  gateway: 主模型 prefill  420ms
-  stream: 180 个 delta  4500ms
-  persist: 消息 + 引用 + 用量  8ms
-TTFT = 709ms，总耗时 = 5217ms
-  首 token 前大头：gateway 420ms，占 TTFT 59%
-  首 token 前大头：query_rewrite 180ms，占 TTFT 25%
-  首 token 前大头：rerank 60ms，占 TTFT 8%
+TTFT=709ms total=5217ms
+  gateway.prefill 343ms 48%
+  rewrite 180ms 25%
+  rerank 65ms 9%
+验收四类数据: 效果 intent=0.92 recall@5=0.86 | 体验 TTFT_P95=1.2s | 成本 0.012元/次 | 业务 人工工单-18%
+灰度: 5% -> 20% -> 50% -> 100%，超阈值关开关回滚原流程

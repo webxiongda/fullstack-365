@@ -5,7 +5,7 @@
 
 ## 先说结论
 
-**今天学完你要能做到**：能说清 TTFT、TPOT、端到端时延和吞吐的定义与组成，用可注入时钟埋点算出 P50 / P95，并讲出降低首 token 时延和提升吞吐的取舍
+**今天学完你要能做到**：说清 TTFT、TPOT、端到端时延和吞吐的定义与组成，用可注入时钟埋点算出 P50 / P95，并讲出降低首 token 时延和提升吞吐的取舍
 
 **为什么值得学**：M26 要求把首 Token 时延写进 README；"你的系统时延多少、怎么优化的"是 AI 应用面试必问题，只会说"开了流式"不够，要能拆出每一段花在哪
 
@@ -23,61 +23,36 @@
 
 | 名词 | 一句话人话解释 |
 | --- | --- |
-| TTFT | Time To First Token：从发出请求到收到第一个 token 的时间，决定用户"等多久才看到字" |
-| TPOT / ITL | Time Per Output Token：之后每个 token 的平均间隔，决定"字出得快不快" |
+| TTFT | Time To First Token：从发出请求到收到第一个 token 的时间，决定用户等多久才看到字 |
+| TPOT / ITL | Time Per Output Token：之后每个 token 的平均间隔，决定字出得快不快 |
 | 端到端时延 | 从请求到最后一个 token 的总时间 ≈ TTFT + TPOT × (输出 token 数 − 1) |
 | 吞吐 | 单位时间整个服务生成的 token 数（tokens/s），或每秒处理的请求数 |
-| prefill / decode | 模型先一次性"读完"整个 prompt（prefill，影响 TTFT），再逐个生成 token（decode，影响 TPOT） |
-| P50 / P95 | 把所有请求的耗时排序，第 50% 和第 95% 位置的值；P95 代表"大多数用户的最差体验" |
+| P50 / P95 | 把所有请求耗时排序，第 50% 和第 95% 位置的值；P95 代表大多数用户的最差体验 |
 
-**结论**：用户感受到的速度 = **TTFT（多久出第一个字）+ TPOT（字出得多快）**。TTFT 由网络、排队、RAG 前置步骤、prefill 组成，prompt 越长越慢；TPOT 由模型和服务端负载决定。**并发越高，总吞吐越高，但单个用户的 TPOT 越慢**，这是自建推理服务最核心的取舍。指标一律看 P50 / P95，不看平均值。
+#### 1. 一次请求的时间线
 
-**1. 一次请求的时间线**
+| 阶段 | 典型耗时 | 能不能省 |
+| --- | --- | --- |
+| 网络 + 网关 + 鉴权限流 | 几十 ms | 连接复用、就近接入 |
+| 查询改写（小模型） | 100～300 ms | 简单问题跳过或并行 |
+| 检索 + 重排 | 50～200 ms | 并行召回、限制候选数 |
+| 排队（并发满了） | 0～很久 | 扩容、限流阈值设在拐点前 |
+| prefill（读完整个 prompt） | 和 prompt 长度成正比 | 缩短 prompt、命中 Prompt 缓存 |
+| decode（逐个生成 token） | 每 token 十几到几十 ms | 限制输出长度、换更快模型 |
 
-```
-点击发送
- │ 网络 + 网关 + 鉴权限流          几十 ms
- │ 查询改写（小模型）              100～300 ms   ← 可以跳过或并行
- │ 检索 + 重排                     50～200 ms
- │ 排队（服务端并发满了）           0 ～ 很久     ← 自建服务的大头
- │ prefill（读完整个 prompt）      和 prompt 长度成正比
- ▼ 第一个 token  ─────────── TTFT
- │ decode × N                       每个 token 20～60 ms
- ▼ 最后一个 token ────────── 端到端时延
-```
+#### 2. 今天代码的数字
 
-今天代码第 1 部分：同样输出 200 个 token，prompt 从 2000 增加到 8000，TTFT 从 280ms 涨到 880ms，TPOT 不变。不开流式时用户要等到 5255ms 才看到字，开了流式只等 280ms，这就是流式输出最大的价值。
+prefill 800ms + 网络 80ms → TTFT 880ms；TPOT 25ms、输出 200 token → 总耗时 880 + 25 × 199 = 5855ms。8 个请求、4 个并发槽位：前 4 个 TTFT 80ms，后 4 个要等 1000ms 才轮到，TTFT 1080ms；P50 = 80ms，P95 = 1080ms。
 
-**2. 并发和吞吐的取舍（今天代码第 2 部分）**
+#### 3. 为什么看 P95 不看平均
 
-| 并发槽位 | TTFT P50 | TTFT P95 | TPOT | 总吞吐 |
-| --- | --- | --- | --- | --- |
-| 1 | 13060ms | 30100ms | 20ms | 46 tok/s |
-| 4 | 280ms | 6928ms | 32ms | 120 tok/s |
-| 8 | 280ms | 280ms | 48ms | 162 tok/s |
+18 个 300ms 加 2 个慢请求（4000ms、9000ms），平均 920ms 看起来还行，但 P50 是 300ms、P95 是 4000ms——平均会被少数慢请求拉高，也会掩盖慢请求。优化目标是压低 P95。
 
-8 个请求同时到达：槽位少时后面的请求要排队，TTFT 很难看；槽位多时大家都不排队，总吞吐也更高，但每个用户的字出得慢一些（48ms 一个 token，约 20 tok/s，仍然比人阅读快）。vLLM 这类推理框架的 continuous batching 就是在这条曲线上找平衡点。**这是一个简化模型**，真实情况下 prefill 也会互相抢算力，但趋势一致。用云厂商 API 时你控制不了批大小，能控制的是自己的并发和限流（第 131 天）。
+#### 4. 吞吐和延迟的取舍
 
-**3. 降低 TTFT 的手段（按性价比排序）**
+并发越高总吞吐越高、排队越少，但单用户 TPOT 会变慢（GPU 被更多请求分）。压测画出 P95 曲线，限流阈值设在拐点之前。
 
-1. **流式输出**：成本为零，体感提升最大。
-2. **首 token 前先给反馈**：发 status 事件（"正在检索"），感知时延比真实时延更重要。
-3. **缩短 prompt**：检索资料只放 Top 5、历史做摘要（第 100～101 天），prefill 直接变快。
-4. **命中 Prompt 缓存**：稳定前缀放前面（第 157 天），缓存命中时厂商的 prefill 更快、更便宜。
-5. **RAG 前置步骤并行或跳过**：BM25 和向量检索并行（第 137 天）；简单问题跳过查询改写；重排只对 Top 20 做。
-6. **连接复用**：全局共用一个 `httpx.AsyncClient`，省掉每次的 TCP + TLS 握手（第 208 天）。
-7. **选更快的模型 / 就近的地域**：对时延敏感的步骤（改写、分类）用小模型，第 129 天的模型路由。
-
-**4. 怎么测**
-
-- **服务端埋点**：收到请求记一个时间，发出第一个 delta 再记一个，差值就是服务端 TTFT；同时记录 prompt_tokens、completion_tokens、模型名，写进第 131 天的用量表。今天的 `measure` 就是这个逻辑，时钟可注入，所以能写成确定的单元测试。线上用 `time.perf_counter()`，不要用 `time.time()`（系统时间可能被校准跳变）。
-- **前端埋点**：`performance.now()` 记录点击发送到第一个 delta 渲染上屏的时间，这才是用户真实感受到的 TTFT。
-- **压测**：用 Locust 或 k6 模拟 10 / 50 / 100 并发，画出"并发数 - TTFT P95 - 吞吐"曲线，找到 P95 开始陡增的拐点，限流阈值就设在拐点之前。
-- **看分位数**：今天代码第 3 部分，20 个请求里 2 个很慢，平均值 920ms 看起来还行，但 P95 是 4000ms，意味着每 20 个用户就有 1 个等了 4 秒。
-
-**在 YokeAgent 里**：README 里写一张表：TTFT P50 / P95、TPOT、单次问答平均 token 和成本，标明测试条件（模型、prompt 长度、并发数）。第 39 周会做 Agent 的时延拆解，Agent 一次任务有十几次模型调用，每次省 200ms 加起来很可观。
-
-**面试这样答：**我把时延拆成 TTFT 和 TPOT。TTFT 由网关、RAG 前置步骤、排队和 prefill 组成，prompt 越长越慢；TPOT 由模型和负载决定。我的优化顺序是：流式输出加首 token 前的状态提示，缩短 prompt（Top 5 检索、历史摘要），稳定前缀命中 Prompt 缓存，检索并行、简单问题跳过改写，复用 HTTP 连接。指标看 P50 和 P95，服务端和前端都埋点。并发上要权衡：并发越高吞吐越高，但单用户 TPOT 变慢，我用压测找到 P95 的拐点来定限流阈值。
+**面试这样答：**用户感受到的速度 = TTFT（多久出第一个字）+ TPOT（字出得多快）。TTFT 由网络、鉴权、改写、检索重排、排队和 prefill 组成，prompt 越长 prefill 越慢；TPOT 由模型和服务端负载决定。指标看 P50 / P95 不看平均。降 TTFT 靠缩短 prompt、稳定前缀缓存、并行检索、跳过改写；并发越高吞吐越高但单用户 TPOT 变慢，压测找拐点。
 
 ## 代码：一行一行敲
 
@@ -86,8 +61,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `README.md` | 讲解、分段参考、自测、任务（就是本页） |
-| `example.py` | 完整参考代码，运行输出就是课程真实输出 |
-| `day109_ttft_throughput.py` | **你的练习文件**，从空行开始自己敲 |
+| `example.java` | 完整参考代码，运行输出就是课程真实输出 |
+| `Day179Ttft.java` | **你的练习文件**，从空行开始自己敲 |
 | `expected.txt` | 期望输出，check 时逐行比对 |
 
 ```bash
@@ -98,194 +73,102 @@ node study-days/day.js 179 check  # 运行你的代码并和 expected.txt 比对
 需要第三方库时，check 会自动按固定版本运行。手动运行等价命令：
 
 ```bash
-python day109_ttft_throughput.py
+java Day179Ttft.java
 ```
 
-### 代码地图（先知道每一段在干什么）
+### 分段参考（共 5 段，建议每段敲完保存一次）
 
-| 行 | 内容 |
-| --- | --- |
-| 5 | `class FakeClock` |
-| 8 | `def __init__()` |
-| 11 | `def now()` |
-| 14 | `def sleep()` |
-| 18 | `def fake_stream()` |
-| 26 | `def measure()` |
-| 37 | `def p()` |
+#### 第 1 段 · 原文件第 1 行
 
-### 分段参考（共 11 段，建议每段敲完保存一次）
-
-#### 第 1 段 · 原文件第 1～2 行
-
-```python
-# 首 Token 时延（TTFT）与吞吐：用可注入的假时钟埋点，再用简化模型看并发怎么影响两者
-import math
+```java
+import java.util.*;
 ```
 
-#### 第 2 段 · 原文件第 5～6 行
+#### 第 2 段 · 原文件第 3～9 行
 
-```python
-class FakeClock:
-    """线上用 time.perf_counter()，测试和演示注入假时钟，结果每次都一样"""
+```java
+public class Day179Ttft {
+    static long pct(List<Long> xs, double p) {
+        List<Long> s = new ArrayList<>(xs);
+        Collections.sort(s);
+        int idx = (int) Math.ceil(p * s.size()) - 1;
+        return s.get(Math.max(0, idx));
+    }
 ```
 
-#### 第 3 段 · 原文件第 8～9 行
+#### 第 3 段 · 原文件第 11～15 行
 
-```python
-    def __init__(self) -> None:
-        self.ms = 0
+```java
+    public static void main(String[] args) {
+        long prefill = 800, network = 80, tpot = 25, outTokens = 200;
+        long ttft = prefill + network;
+        long total = ttft + tpot * (outTokens - 1);
+        System.out.println("ttft=" + ttft + "ms total=" + total + "ms");
 ```
 
-#### 第 4 段 · 原文件第 11～12 行
+#### 第 4 段 · 原文件第 17～21 行
 
-```python
-    def now(self) -> int:
-        return self.ms
+```java
+        // 8 个请求，4 个并发槽位，每个请求占用 1000ms
+        List<Long> ttfts = new ArrayList<>();
+        for (int i = 0; i < 8; i++) ttfts.add((i < 4 ? 0L : 1000L) + 80L);
+        System.out.println("8 req / 4 slots: ttft=" + ttfts);
+        System.out.printf("P50=%dms P95=%dms%n", pct(ttfts, 0.5), pct(ttfts, 0.95));
 ```
 
-#### 第 5 段 · 原文件第 14～15 行
+#### 第 5 段 · 原文件第 23～30 行
 
-```python
-    def sleep(self, ms: int) -> None:
-        self.ms += ms
-```
-
-#### 第 6 段 · 原文件第 18～23 行
-
-```python
-def fake_stream(clock: FakeClock, prompt_tokens: int, out_tokens: int, tpot: int):
-    clock.sleep(80 + prompt_tokens // 10)  # 网关 + 网络 80ms，prefill 和 prompt 长度成正比
-    yield "tok"
-    for _ in range(out_tokens - 1):
-        clock.sleep(tpot)  # decode：每个 token 的生成间隔
-        yield "tok"
-```
-
-#### 第 7 段 · 原文件第 26～34 行
-
-```python
-def measure(clock: FakeClock, stream) -> dict:
-    """埋点逻辑：从发出请求到第一个 delta 是 TTFT，之后的平均间隔是 TPOT"""
-    start, first, n = clock.now(), None, 0
-    for _ in stream:
-        n += 1
-        if first is None:
-            first = clock.now() - start
-    total = clock.now() - start
-    return {"ttft_ms": first, "tpot_ms": round((total - first) / (n - 1), 1), "total_ms": total, "tokens": n}
-```
-
-#### 第 8 段 · 原文件第 37～39 行
-
-```python
-def p(values: list[int], q: float) -> int:  # 最近秩法求分位数：P50 / P95
-    s = sorted(values)
-    return s[math.ceil(q * len(s)) - 1]
-```
-
-#### 第 9 段 · 原文件第 42～46 行
-
-```python
-print("== 1. 埋点：prompt 长度对首 token 的影响（输出 200 token）")
-for prompt in (2000, 8000):
-    clock = FakeClock()
-    print(f"  prompt {prompt}:", measure(clock, fake_stream(clock, prompt, 200, tpot=25)))
-print("  不开流式：用户要等 total_ms 才看到第一个字；开流式只等 ttft_ms")
-```
-
-#### 第 10 段 · 原文件第 48～56 行
-
-```python
-print("== 2. 8 个请求同时到达，服务端并发槽位不同（prompt 2000，输出 200）")
-PREFILL, OUT, REQS = 280, 200, 8
-for slots in (1, 2, 4, 8):
-    tpot = 20 + 4 * (slots - 1)  # 批越大，单个用户每个 token 越慢，但总吞吐更高
-    wave = PREFILL + (OUT - 1) * tpot  # 一批请求从开始到结束的时间
-    ttfts = [(i // slots) * wave + PREFILL for i in range(REQS)]  # 排在后面批次的要先排队
-    makespan = math.ceil(REQS / slots) * wave
-    print(f"  槽位 {slots}: TTFT P50={p(ttfts, 0.5)}ms P95={p(ttfts, 0.95)}ms "
-          f"TPOT={tpot}ms 单用户 {1000 // tpot} tok/s 总吞吐 {REQS * OUT * 1000 // makespan} tok/s")
-```
-
-#### 第 11 段 · 原文件第 58～60 行
-
-```python
-print("== 3. 平均值会骗人")
-ttfts = [300] * 18 + [4000, 9000]
-print(f"  平均 {sum(ttfts) // len(ttfts)}ms，P50 {p(ttfts, 0.5)}ms，P95 {p(ttfts, 0.95)}ms，最慢 {max(ttfts)}ms")
+```java
+        List<Long> samples = new ArrayList<>();
+        for (int i = 0; i < 18; i++) samples.add(300L);
+        samples.add(4000L);
+        samples.add(9000L);
+        long avg = Math.round(samples.stream().mapToLong(Long::longValue).average().orElse(0));
+        System.out.printf("samples avg=%dms P50=%dms P95=%dms%n", avg, pct(samples, 0.5), pct(samples, 0.95));
+    }
+}
 ```
 
 ### 参考输出（你的程序最后应该打印出这些）
 
 ```text
-== 1. 埋点：prompt 长度对首 token 的影响（输出 200 token）
-  prompt 2000: {'ttft_ms': 280, 'tpot_ms': 25.0, 'total_ms': 5255, 'tokens': 200}
-  prompt 8000: {'ttft_ms': 880, 'tpot_ms': 25.0, 'total_ms': 5855, 'tokens': 200}
-  不开流式：用户要等 total_ms 才看到第一个字；开流式只等 ttft_ms
-== 2. 8 个请求同时到达，服务端并发槽位不同（prompt 2000，输出 200）
-  槽位 1: TTFT P50=13060ms P95=30100ms TPOT=20ms 单用户 50 tok/s 总吞吐 46 tok/s
-  槽位 2: TTFT P50=5336ms P95=15448ms TPOT=24ms 单用户 41 tok/s 总吞吐 79 tok/s
-  槽位 4: TTFT P50=280ms P95=6928ms TPOT=32ms 单用户 31 tok/s 总吞吐 120 tok/s
-  槽位 8: TTFT P50=280ms P95=280ms TPOT=48ms 单用户 20 tok/s 总吞吐 162 tok/s
-== 3. 平均值会骗人
-  平均 920ms，P50 300ms，P95 4000ms，最慢 9000ms
+ttft=880ms total=5855ms
+8 req / 4 slots: ttft=[80, 80, 80, 80, 1080, 1080, 1080, 1080]
+P50=80ms P95=1080ms
+samples avg=920ms P50=300ms P95=4000ms
 ```
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-clock = FakeClock()
-print(measure(clock, fake_stream(clock, 8000, 200, tpot=25))["ttft_ms"])
-```
+今天代码单请求的 TTFT 和总耗时分别是？
 
-- A. 280
-- B. 880
-- C. 5855
+- A. 880ms 和 5855ms
+- B. 800ms 和 5800ms
+- C. 280ms 和 880ms
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。80ms 固定开销 + 8000 // 10 = 800ms 的 prefill，共 880ms；5855 是端到端时延。
+**正确答案：A**。TTFT = prefill 800 + 网络 80 = 880；总耗时 = 880 + 25 × 199 = 5855ms。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-# 8 个请求，并发槽位 4
-# TTFT P95 是多少？
-```
+8 个请求、4 个并发槽位，TTFT P95 是？
 
 - A. 13060ms
 - B. 280ms
-- C. 6928ms
+- C. 1080ms
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。第二批 4 个请求要等第一批跑完（280 + 199 × 32 = 6648ms）再 prefill 280ms，P95 落在第二批上：6928ms。
+**正确答案：C**。后 4 个请求排队 1000ms + 80ms = 1080ms，P95 取排序后第 8 个（最大值）。
 
 </details>
 
-### 3. 看代码，猜输出
-
-```python
-ttfts = [300] * 18 + [4000, 9000]
-# 平均值、P50、P95 分别是？
-```
-
-- A. 920ms、300ms、4000ms
-- B. 300ms、300ms、300ms
-- C. 920ms、920ms、9000ms
-
-<details><summary>答案与解析</summary>
-
-**正确答案：A**。平均值被两个慢请求拉高但仍"看起来还行"，P95 才暴露出每 20 个用户就有一个要等 4 秒。
-
-</details>
-
-### 4. 先作答
+### 3. 先作答
 
 下面哪个优化对 TTFT 没有帮助？
 
@@ -295,7 +178,7 @@ ttfts = [300] * 18 + [4000, 9000]
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。max_tokens 只限制输出长度，影响的是端到端时延的上限，不影响第一个 token 什么时候出来。
+**正确答案：B**。max_tokens 限制的是输出长度，影响总耗时和成本，不影响首 token 到达时间。
 
 </details>
 
@@ -321,12 +204,14 @@ ttfts = [300] * 18 + [4000, 9000]
 
 ## 动手任务
 
-在今天的代码上：① 给 `fake_stream` 加一个 `cached_prefix` 参数，命中缓存的那部分 prompt 的 prefill 只算 1/10 的时间，打印 prompt 8000、缓存命中 6000 时的 TTFT；② 第 2 部分加上槽位 16，观察总吞吐还涨不涨、TPOT 变成多少；③ 写 3 行结论：你会把 YokeAgent 的并发上限设在哪，为什么。交付：代码 + 输出 + 结论。
+1. 运行代码，把输出 token 改成 500，重算 total。
+2. 把并发槽位改成 2，观察 P50 / P95 变化。
+3. 写出你会写进 README 的 4 个时延指标。
 
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-我今天学了首 Token 时延与吞吐：TTFT、TPOT、prefill / decode、P50 / P95、并发与吞吐的取舍、降低 TTFT 的手段。请你扮演面试官，先问我"你的知识库问答 TTFT 是多少、怎么测的"，然后根据我的回答追问每一段时间花在哪、怎么优化、并发上来以后怎么办。一次只问一个问题，等我回答后再点评，不要直接给答案。
+你是 AI 性能面试官。一次问一个问题：TTFT 和 TPOT 怎么定义、TTFT 由哪几段组成、怎么优化、并发和吞吐怎么取舍、为什么要看 P95。不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

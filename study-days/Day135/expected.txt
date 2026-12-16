@@ -1,6 +1,3 @@
-IVFFlat probes=1: recall@10=0.84 平均扫描 105 / 3000 个向量
-IVFFlat probes=3: recall@10=1.00 平均扫描 301 / 3000 个向量
-IVFFlat probes=8: recall@10=1.00 平均扫描 793 / 3000 个向量
-HNSW ef_search=10: recall@10=0.94 平均计算 173 次距离
-HNSW ef_search=40: recall@10=0.96 平均计算 230 次距离
-HNSW ef_search=100: recall@10=1.00 平均计算 269 次距离
+truth top3=[b, c, d]
+probes=1 scanned=3 top3=[c, b, a] recall=0.67
+probes=2 scanned=7 top3=[c, d, b] recall=1.00

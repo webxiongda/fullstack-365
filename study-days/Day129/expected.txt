@@ -1,10 +1,2 @@
-classify 2k: ['small', 'large', 'long']
-code 200k: ['long']
-chat 900k: []
-t= 0s large(503) → small(closed 成功)
-t= 1s large(503) → small(closed 成功)
-t= 2s large(503) → small(closed 成功)
-t= 3s large(熔断跳过) → small(closed 成功)
-t=10s large(熔断跳过) → small(closed 成功)
-t=33s large(half_open 成功) | large 状态: closed
-t=34s large(closed 成功) | large 状态: closed
+你好 -> cheap -> cheap answer
+帮我推理一下 140 万用户缓存方案 -> fallback -> cheap answer

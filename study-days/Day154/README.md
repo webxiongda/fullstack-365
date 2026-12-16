@@ -15,8 +15,8 @@
 
 1. RAG 评测集每道题要存哪些字段？
 2. 评测集的题从哪里来、覆盖哪些题型？
-3. Recall@k 和 MRR 分别衡量什么？
-4. 为什么要分召回和 Rerank 两段测指标？
+3. 为什么用哈希切分 dev / test？
+4. Recall@k 和 MRR 分别衡量什么？
 
 都能说清 → 直接跳到「自测题」和「动手任务」，用闭卷作答验证；说不清 → 按顺序读「核心讲解」。
 
@@ -36,7 +36,7 @@
 
 1. RAG 评测集每道题要存哪些字段？
 2. 评测集的题从哪里来、覆盖哪些题型？
-3. Recall@k 和 MRR 分别衡量什么？
+3. 为什么用哈希切分 dev / test？
 
 #### 复盘流程（2 小时）
 
@@ -59,7 +59,7 @@
 
 ### 1. 先作答
 
-# 今天代码：lint(cases) 查出了几个问题？
+今天代码的 lint 查出了几个问题？
 
 - A. 1 个
 - B. 2 个：q6 重复、q7 的 gold 不存在
@@ -67,30 +67,27 @@
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。输出两行体检结果："q6: 和 q5 重复"和"q7: gold 片段不存在 ['c9']"。
+**正确答案：B**。q6 和 q1 问题相同；q7 的 gold 指向不存在的 doc9。
 
 </details>
 
-### 2. 看代码，猜输出
+### 2. 先作答
 
-```python
-ranked = ["c1", "c2", "c4"]; gold = {"c1", "c3"}
-print(recall_at_k(ranked, gold, 3), hit_at_k(ranked, gold, 3))
-```
+ranked=[c1, c2, c4]，gold={c1, c3}，Recall@3 和 Hit@3 分别是？
 
-- A. 1.0 1.0
-- B. 0.5 1.0
-- C. 0.5 0.5
+- A. 1.0 和 1.0
+- B. 0.5 和 1.0
+- C. 0.5 和 0.5
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。两个 gold 只找到 c1，Recall = 0.5；但 top 3 里有命中，Hit = 1.0。
+**正确答案：B**。只找到 c1，Recall = 1/2 = 0.5；前 3 里至少有一个正确，Hit = 1。
 
 </details>
 
 ### 3. 先作答
 
-答案是"VIP 有专属客服和免运费券"，问题是"VIP 退款多久到账"。资料里确实写了专属客服和免运费券。哪个指标会低？
+答案是"VIP 有专属客服和免运费券"，问题问"VIP 退款多久到账"，哪个指标会低？
 
 - A. 忠实度
 - B. 答案相关性
@@ -98,38 +95,35 @@ print(recall_at_k(ranked, gold, 3), hit_at_k(ranked, gold, 3))
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。内容都有出处，忠实度高；但完全没回答到账时间，相关性低。
+**正确答案：B**。资料支持这些说法所以忠实度不低，但没回答问题所以相关性低。
 
 </details>
 
 ### 4. 先作答
 
-为什么排查顺序要从前往后？
+q5 的 gold 在召回 top50 里，但 Rerank top5 没有它，根因是？
 
-- A. 前面的代码更好改
-- B. 前面的环节断了，后面怎么调都没用，而且越前越便宜
-- C. 论文规定的
+- A. ③ 召回失败
+- B. ④ 排序失败
+- C. ⑥ 生成出错
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。比如解析丢了内容，改 Prompt 改再多也答不对。
+**正确答案：B**。候选池里有，精排没提上来，属于排序失败。
 
 </details>
 
-### 5. 看代码，猜输出
+### 5. 先作答
 
-```python
-# 今天代码：一次关键词检索 top2
-print(keyword_search("YokePro 负责人 所在部门 报销上限"))
-```
+"把所有部门的报销制度对比总结一下"，最适合哪种方案？
 
-- A. ['c1', 'c2']
-- B. ['c1', 'c3']
-- C. ['c3', 'c4']
+- A. 普通 RAG top 5
+- B. GraphRAG 的 Global Search（社区摘要 map-reduce）
+- C. 只用 BM25
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。c1 命中 YokePro 和负责人得 2 分；c3、c4 都只命中"报销上限"得 1 分，同分按 id 排，c3 在前。c2 一个词都没命中。
+**正确答案：B**。全局总结类问题要覆盖很多实体，用社区摘要做 map-reduce 更合适。
 
 </details>
 
@@ -137,7 +131,7 @@ print(keyword_search("YokePro 负责人 所在部门 报销上限"))
 
 <details><summary>1. RAG 评测集每道题要存哪些字段？</summary>
 
-问题、标准答案、应命中的资料（文档 + 原文片段）、题型、来源，多租户场景再加所属知识库。
+问题、标准答案、应命中的资料（文档 + 原文片段）、题型、来源，多租户再加所属知识库。
 
 </details>
 
@@ -147,15 +141,15 @@ print(keyword_search("YokePro 负责人 所在部门 报销上限"))
 
 </details>
 
-<details><summary>3. Recall@k 和 MRR 分别衡量什么？</summary>
+<details><summary>3. 为什么用哈希切分 dev / test？</summary>
 
-Recall@k：应命中的片段有几成进了前 k 个，看找没找到；MRR：第一个正确结果名次倒数的平均，看排得靠不靠前。
+同一问题每次落在同一集合，报告可复现，不会调参调到"背答案"。
 
 </details>
 
-<details><summary>4. 为什么要分召回和 Rerank 两段测指标？</summary>
+<details><summary>4. Recall@k 和 MRR 分别衡量什么？</summary>
 
-Recall@50 低说明候选池里就没有，要改召回；Recall@50 高但 Recall@5 低说明排序没提上来，要改 Rerank。
+Recall@k：应命中的片段有几成进了前 k 个，看找没找到；MRR：第一个正确结果名次倒数的平均，看排得靠不靠前。
 
 </details>
 

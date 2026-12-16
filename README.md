@@ -14,6 +14,7 @@
 ## 这个站有什么
 
 - **365 天课程全部完成**：每天有"一张图看懂"、知识流程图、详细讲解、本课新名词、可运行代码、猜输出题、回忆卡、动手任务。
+- **Q2 全 Java 主线**：第 18～23、26 周从 Python 语料改写为 Java 版（JDK 21 单文件），第 24 周 LangGraph、第 25 周 Java Agent 工程化、第 159 天前端流式保留 .mjs；新代码在 build 时实际运行并回填输出。
 - **259 段代码在 JDK 21 / Python 3.12 / Node 24 上实际运行过**，页面上的输出就是真实输出；依赖固定版本，不联网。
 - **52 个项目里程碑**：每个项目日一个可验收交付物，围绕三场战役——140 万用户多端与 Java 业务治理、YokeAgent 生产级 AI 应用、大厂面试与作品包装。
 - **每周 10～12 小时**：第 1～5 天课程日（1 小时），第 6 天项目日（3 小时），第 7 天复盘日（2 小时）；Hot 100 每周至少 3 道。
@@ -108,7 +109,7 @@ B 站收藏夹已重整为 3 个：01 Java 全栈、02 AI Agent、03 前端归�
 ## 开发
 
 - 课程：放在 `web/data/days/wXX.js`（XX 是该文件最后一周，每个文件两周），网页打开某天时才按需下载。生成规范见 `web/data/days/SPEC.md`。
-- 路线源数据：`scripts/route-v3.js`（52 周主题、21 天新课程、52 个里程碑）；`scripts/build-route-v3.js` 从 `v1-java-route` / `v2-agent-route` 两套语料重组并生成 `plan.js`、`project.js`、`days/wXX.js`。
+- 路线源数据：`scripts/route-v3.js`（52 周主题、52 个里程碑）、`scripts/route-v3-new-days.js` 与 `scripts/route-v3-q2-weeks-{a,b,c,d}.js`（55 天新课程）；`scripts/build-route-v3.js` 从 `v1-java-route` / `v2-agent-route` 两套语料重组 + 实际运行新代码回填输出，生成 `plan.js`、`project.js`、`days/wXX.js`。
 - 其他数据：`data/plan.js` 365 天总表，`data/project.js` 项目里程碑，`data/algo.js` Hot 100，`data/interview.js` 面试提示词，`data/visuals.js` 今天页和计划页的大图；`server.js` 是同步接口，`state.js` 是进度结构、按条目时间戳的多设备合并；`flow.js` 是知识流程图。
 - 365 天本地文件夹：`node scripts/build-study-days.js` 从课程数据生成 `study-days/`；`node --test tests/study-days.test.js` 校验结构和 CLI。
 - 改了课程后：`npm run build:index` 重建索引。

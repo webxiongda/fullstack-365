@@ -57,27 +57,23 @@
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-# 运行今天的代码
-r = client.post("/api/chat/stream", json={"conversation_id": "c1", "message": ""}, headers=ok_headers)
-print("空消息:", r.status_code, r.json()["detail"][0]["type"])
-```
+消息为空时，接口应该怎么返回？
 
-- A. 空消息: 200 delta
-- B. 空消息: 422 string_too_short
-- C. 空消息: 400 bad_request
+- A. 200 然后发 delta 事件
+- B. 流开始前直接返回 422 VALIDATION_ERROR
+- C. 先开始流再发 500
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。Pydantic 校验在流开始前完成，min_length=1 不满足返回 422，type 是 string_too_short。
+**正确答案：B**。流开始前可以返回 4xx 状态码；开始后状态码已经发出，只能发 error 事件。
 
 </details>
 
 ### 2. 先作答
 
-上传 setup.exe 和一个 4KB 的 big.txt，状态码分别是？
+上传 setup.exe 和 5KB 的 big.txt，状态码分别是？
 
 - A. 415 和 413
 - B. 400 和 400
@@ -85,52 +81,49 @@ print("空消息:", r.status_code, r.json()["detail"][0]["type"])
 
 <details><summary>答案与解析</summary>
 
-**正确答案：A**。415 Unsupported Media Type 表示类型不支持；413 Content Too Large 表示超过大小限制。
+**正确答案：A**。不支持的类型 415，超过大小上限 413。
 
 </details>
 
 ### 3. 先作答
 
-print("Key 失效时用户看到:", classify(LLMError("auth", 401)).message)
+主模型和备用模型都挂了、也没有缓存，知识库问答产品最好的做法是？
 
-- A. Key 失效时用户看到: 401
-- B. Key 失效时用户看到: API Key 无效，请检查配置
-- C. Key 失效时用户看到: 服务暂时不可用，我们已收到告警
+- A. 把检索到的最相关原文和出处直接返回，并说明模型繁忙
+- B. 无限重试直到成功
+- C. 显示"网络错误"
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。Key 的问题是内部问题，对用户只说服务暂不可用，同时立刻告警给运维。
+**正确答案：A**。给相关原文仍然对用户有价值，比空白页或无限等待好。
 
 </details>
 
 ### 4. 先作答
 
-下面哪个优化对 TTFT 没有帮助？
+今天代码单请求的 TTFT 和总耗时分别是？
 
-- A. 稳定前缀命中 Prompt 缓存
-- B. 把 max_tokens 从 1000 调到 2000
-- C. 检索结果从 Top 20 减到 Top 5
+- A. 880ms 和 5855ms
+- B. 800ms 和 5800ms
+- C. 280ms 和 880ms
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。max_tokens 只限制输出长度，影响的是端到端时延的上限，不影响第一个 token 什么时候出来。
+**正确答案：A**。TTFT = prefill 800 + 网络 80 = 880；总耗时 = 880 + 25 × 199 = 5855ms。
 
 </details>
 
-### 5. 看代码，猜输出
+### 5. 先作答
 
-```python
-# 运行今天的代码
-print(f"TTFT = {first_token_at}ms，总耗时 = {total}ms")
-```
+按今天的 Trace，想把 TTFT 降下来，除了模型本身，最值得先动的是？
 
-- A. TTFT = 420ms，总耗时 = 4500ms
-- B. TTFT = 5217ms，总耗时 = 5217ms
-- C. TTFT = 709ms，总耗时 = 5217ms
+- A. 查询改写（180ms，占 25%）：简单问题跳过或换更快的小模型
+- B. 落库（8ms）
+- C. JWT 校验（1ms）
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。首 token 之前所有 span 加起来 709ms（含 rag 的 275ms 和 prefill 420ms），之后 180 个 delta 4500ms，再加落库 8ms。
+**正确答案：A**。按占比优化：prefill 343ms、rewrite 180ms、rerank 65ms 是前三大头。
 
 </details>
 
@@ -138,7 +131,7 @@ print(f"TTFT = {first_token_at}ms，总耗时 = {total}ms")
 
 <details><summary>1. 流式接口的事件协议怎么设计？</summary>
 
-meta（消息 id）→ status（首 token 前反馈）→ delta（正文）→ citations（引用）→ done（用量）；出错发 error（code + message）。
+meta（消息 id）→ status（阶段）→ delta（正文）→ citations（引用）→ done（用量）；出错发 error（code + message）。
 
 </details>
 
@@ -150,13 +143,13 @@ meta（消息 id）→ status（首 token 前反馈）→ delta（正文）→ c
 
 <details><summary>3. 流式回答什么时候落库？</summary>
 
-流开始前插入 streaming 占位；结束、断开、出错都在生成器 finally 里更新为 done / stopped / failed；崩溃靠定时任务把超时的 streaming 改成 failed。
+流开始前插入 streaming 占位；结束、断开、出错都在 finally 里更新为 done / stopped / failed；崩溃靠定时任务把超时的 streaming 改成 failed。
 
 </details>
 
 <details><summary>4. 知识库上传接口做哪几件事？</summary>
 
-校验类型（后缀 + 魔数）、大小、文件名 → 按知识库 + sha256 去重 → 落库 pending → 投递解析任务 → 返回 202 和 file_id。
+校验类型（后缀 + 魔数）、大小、文件名 → 按知识库 + SHA-256 去重 → 落库 pending → 投递解析任务 → 返回 202 和 file_id。
 
 </details>
 

@@ -13,10 +13,10 @@
 
 先不看答案，试着回答下面 4 个问题：
 
-1. JSON Mode 和 Structured Output 的区别？
-2. strict 模式对 Schema 有什么要求？
-3. 有了 Structured Output 为什么还要服务端校验？
-4. Tool Calling 的完整流程？
+1. 结构化输出校验失败怎么处理？
+2. 为什么模型输出必须在 Java 侧校验？
+3. Tool Calling 完整链路是哪几步？
+4. 未知工具名怎么处理？
 
 都能说清 → 直接跳到「自测题」和「动手任务」，用闭卷作答验证；说不清 → 按顺序读「核心讲解」。
 
@@ -29,14 +29,14 @@
 1. JSON Schema 与 Structured Output
 2. Tool Calling 完整调用链
 3. 并行工具调用与错误回传
-4. Pydantic 生成 Schema 与校验重试
+4. Jackson / Bean Validation 校验与重试
 5. Token 计数与成本计算
 
 #### 闭卷三问（先作答，再看回忆卡）
 
-1. JSON Mode 和 Structured Output 的区别？
-2. strict 模式对 Schema 有什么要求？
-3. 有了 Structured Output 为什么还要服务端校验？
+1. 结构化输出校验失败怎么处理？
+2. 为什么模型输出必须在 Java 侧校验？
+3. Tool Calling 完整链路是哪几步？
 
 #### 复盘流程（2 小时）
 
@@ -57,102 +57,99 @@
 
 ## 自测题（先作答，再点开答案）
 
-### 1. 看代码，猜输出
+### 1. 先作答
 
-```python
-loose = {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "integer"}}, "required": ["a"]}
-print(strict_problems(loose))
-```
+模型输出的金额字段变成 "12.5" 字符串，Java 服务应该？
 
-- A. []
-- B. 只报缺 additionalProperties
-- C. 报两条：缺 additionalProperties: false，b 不在 required 里
+- A. 直接转 int
+- B. 校验失败并把错误回传模型重试
+- C. 忽略这个字段
 
 <details><summary>答案与解析</summary>
 
-**正确答案：C**。strict 模式要求关闭额外字段，并且所有字段都必须在 required 里。
+**正确答案：B**。服务端边界必须校验；失败回传具体错误让模型修正，不能直接落库。
 
 </details>
 
 ### 2. 先作答
 
-c.function.arguments 的类型是？
+模型返回了没注册的工具名，Java 侧应该？
 
-- A. dict
-- B. str（JSON 字符串）
-- C. Pydantic 模型
+- A. 直接执行反射调用
+- B. 返回 UNKNOWN_TOOL 错误给模型
+- C. 崩溃重启
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。arguments 是 JSON 字符串，要自己 json.loads 并校验，模型可能给出非法 JSON。
+**正确答案：B**。工具白名单挡住未知工具，错误结构化回传，不能任意执行。
 
 </details>
 
 ### 3. 先作答
 
-模型一次返回 4 个 tool_calls，其中 1 个失败，下一轮 messages 里应该有几条 tool 消息？
+为什么不用默认 ForkJoinPool 跑阻塞 IO？
 
-- A. 3 条（只放成功的）
-- B. 4 条（失败的也要有）
-- C. 1 条（只放失败的）
+- A. 它会抢占公共线程，影响全应用
+- B. 它不支持 Future
+- C. 它只能跑 CPU 任务且无线程名
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。每个 tool_call_id 都必须有对应的 tool 消息，否则接口报错或模型对不上。
+**正确答案：A**。阻塞 IO 会占满公共池；要用有界、可监控的业务线程池。
 
 </details>
 
 ### 4. 先作答
 
-校验失败重试时，下一轮 messages 应该追加什么？
+工具参数非法时，最合适的返回是？
 
-- A. 只追加一条"请重试"
-- B. 模型的错误输出（assistant）+ 一条说明字段和错误类型的 user 消息
-- C. 完整的 Python 堆栈
+- A. 500 系统错误
+- B. 把字段错误作为 tool 结果回传模型
+- C. 静默忽略
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。模型要知道改哪一份、错在哪；堆栈浪费 token 且可能泄露内部信息。
+**正确答案：B**。错误回传让模型有机会修正，同时用户看到的是可解释的失败。
 
 </details>
 
 ### 5. 先作答
 
-print(cost("big-model", 1500, 200, cached=1024))   # 今天代码的价格表
+C 端 AI 降本最有效的手段之一是？
 
-- A. 0.009200 元
-- B. 0.006128 元
-- C. 0.004224 元
+- A. 把温度调高
+- B. 简单请求路由到便宜小模型 + 缓存
+- C. 增加上下文长度
 
 <details><summary>答案与解析</summary>
 
-**正确答案：B**。(476×4 + 1024×1 + 200×16) / 1e6 = 0.006128；命中缓存的 1024 个按 1 元 / 百万计。
+**正确答案：B**。模型路由、语义缓存和上下文压缩都是直接降本手段。
 
 </details>
 
 ## 回忆卡（面试标准答案的浓缩）
 
-<details><summary>1. JSON Mode 和 Structured Output 的区别？</summary>
+<details><summary>1. 结构化输出校验失败怎么处理？</summary>
 
-JSON Mode 只保证是合法 JSON；Structured Output 把 Schema 交给模型服务，用约束解码保证输出符合 Schema。
-
-</details>
-
-<details><summary>2. strict 模式对 Schema 有什么要求？</summary>
-
-每个 object 写 additionalProperties: false；所有字段都在 required 里，可选字段用 null 联合类型。
+把具体字段错误回传模型重试，最多 2 次；仍失败返回错误码并转人工。
 
 </details>
 
-<details><summary>3. 有了 Structured Output 为什么还要服务端校验？</summary>
+<details><summary>2. 为什么模型输出必须在 Java 侧校验？</summary>
 
-它只保证格式不保证内容；部分关键字厂商不支持；换模型可能降级。服务端校验后把错误回传重试。
+模型输出不可信，可能缺字段/类型错/编造枚举；服务端边界校验后才能落库或返回前端。
 
 </details>
 
-<details><summary>4. Tool Calling 的完整流程？</summary>
+<details><summary>3. Tool Calling 完整链路是哪几步？</summary>
 
-带 tools 请求 → 模型返回 tool_calls（id、name、arguments 字符串）→ 服务端校验并执行 → 追加 assistant 消息和带 tool_call_id 的 tool 消息 → 再请求拿最终回答。
+模型返回 tool_call → Java 校验并执行 → 结果作为 tool 消息回传 → 模型生成最终回答。
+
+</details>
+
+<details><summary>4. 未知工具名怎么处理？</summary>
+
+工具白名单拦截，返回 UNKNOWN_TOOL 结构化错误给模型，不执行。
 
 </details>
 
@@ -165,7 +162,7 @@ JSON Mode 只保证是合法 JSON；Structured Output 把 Schema 交给模型服
 ## 给 AI 教练的提示词（复制到 Kiro / ChatGPT / DeepSeek）
 
 ```text
-你是资深技术面试官。今天复盘第 18 周「结构化输出与工具调用」，范围是：JSON Schema 与 Structured Output；Tool Calling 完整调用链；并行工具调用与错误回传；Pydantic 生成 Schema 与校验重试；Token 计数与成本计算。请一次只问一个问题，先问概念，再追项目里的落地和失败场景。我答完你再指出漏洞，不要直接给答案。
+你是资深技术面试官。今天复盘第 18 周「结构化输出与工具调用」，范围是：JSON Schema 与 Structured Output；Tool Calling 完整调用链；并行工具调用与错误回传；Jackson / Bean Validation 校验与重试；Token 计数与成本计算。请一次只问一个问题，先问概念，再追项目里的落地和失败场景。我答完你再指出漏洞，不要直接给答案。
 ```
 
 ## 完成标准（今天算学会的证据）

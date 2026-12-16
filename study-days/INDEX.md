@@ -189,60 +189,60 @@
 
 ### 第 18 周 · 结构化输出与工具调用（Day120–Day126）
 
-- [ ] [Day120 · 2027-04-19 周一 · JSON Schema 与 Structured Output](Day120/README.md) `课`｜代码 day64_json_schema.py
-- [ ] [Day121 · 2027-04-20 周二 · Tool Calling 完整调用链](Day121/README.md) `课`｜代码 day65_tool_calling.py
-- [ ] [Day122 · 2027-04-21 周三 · 并行工具调用与错误回传](Day122/README.md) `课`｜代码 day66_parallel_tools.py
-- [ ] [Day123 · 2027-04-22 周四 · Pydantic 生成 Schema 与校验重试](Day123/README.md) `课`｜代码 day67_pydantic_retry.py
-- [ ] [Day124 · 2027-04-23 周五 · Token 计数与成本计算](Day124/README.md) `课`｜代码 day68_token_cost.py
+- [ ] [Day120 · 2027-04-19 周一 · JSON Schema 与 Structured Output](Day120/README.md) `课`｜代码 Day120Schema.java
+- [ ] [Day121 · 2027-04-20 周二 · Tool Calling 完整调用链](Day121/README.md) `课`｜代码 Day121ToolCall.java
+- [ ] [Day122 · 2027-04-21 周三 · 并行工具调用与错误回传](Day122/README.md) `课`｜代码 Day122Parallel.java
+- [ ] [Day123 · 2027-04-22 周四 · Jackson / Bean Validation 校验与重试](Day123/README.md) `课`｜代码 Day123Retry.java
+- [ ] [Day124 · 2027-04-23 周五 · Token 计数与成本计算](Day124/README.md) `课`｜代码 Day124Cost.java
 - [ ] [Day125 · 2027-04-24 周六 · 项目 M18：结构化输出与工具调用](Day125/README.md) `项目`｜无代码
 - [ ] [Day126 · 2027-04-25 周日 · 复盘日：结构化输出与工具调用（闭卷 + 模拟面试）](Day126/README.md) `复盘`｜无代码
 
 ### 第 19 周 · 模型网关（Day127–Day133）
 
-- [ ] [Day127 · 2027-04-26 周一 · OpenAI 兼容协议与多厂商适配](Day127/README.md) `课`｜代码 day71_adapters.py
-- [ ] [Day128 · 2027-04-27 周二 · 超时、重试与指数退避](Day128/README.md) `课`｜代码 day72_retry.py
-- [ ] [Day129 · 2027-04-28 周三 · Fallback 与模型路由](Day129/README.md) `课`｜代码 day73_fallback.py
-- [ ] [Day130 · 2027-04-29 周四 · Prompt 缓存与语义缓存](Day130/README.md) `课`｜代码 day74_cache.py
-- [ ] [Day131 · 2027-04-30 周五 · 用量统计、配额与限流](Day131/README.md) `课`｜代码 day75_quota.py
+- [ ] [Day127 · 2027-04-26 周一 · OpenAI 兼容协议与多厂商适配](Day127/README.md) `课`｜代码 Day127Adapter.java
+- [ ] [Day128 · 2027-04-27 周二 · 超时、重试与指数退避](Day128/README.md) `课`｜代码 Day128Retry.java
+- [ ] [Day129 · 2027-04-28 周三 · Fallback 与模型路由](Day129/README.md) `课`｜代码 Day129Route.java
+- [ ] [Day130 · 2027-04-29 周四 · Prompt 缓存与语义缓存](Day130/README.md) `课`｜代码 Day130Cache.java
+- [ ] [Day131 · 2027-04-30 周五 · 用量统计、配额与限流](Day131/README.md) `课`｜代码 Day131Quota.java
 - [ ] [Day132 · 2027-05-01 周六 · 项目 M19：模型网关](Day132/README.md) `项目`｜无代码
 - [ ] [Day133 · 2027-05-02 周日 · 复盘日：模型网关（闭卷 + 模拟面试）](Day133/README.md) `复盘`｜无代码
 
 ### 第 20 周 · Embedding 与向量检索（Day134–Day140）
 
-- [ ] [Day134 · 2027-05-03 周一 · Embedding 原理与相似度](Day134/README.md) `课`｜代码 day78_embedding.py
-- [ ] [Day135 · 2027-05-04 周二 · pgvector 存储与 HNSW 索引](Day135/README.md) `课`｜代码 day79_ann.py
-- [ ] [Day136 · 2027-05-05 周三 · 关键词检索：BM25 与全文检索](Day136/README.md) `课`｜代码 day80_bm25.py
-- [ ] [Day137 · 2027-05-06 周四 · 混合检索与 RRF 融合](Day137/README.md) `课`｜代码 day81_rrf.py
-- [ ] [Day138 · 2027-05-07 周五 · Rerank 重排](Day138/README.md) `课`｜代码 day82_rerank.py
+- [ ] [Day134 · 2027-05-03 周一 · Embedding 原理与相似度](Day134/README.md) `课`｜代码 Day134Embedding.java
+- [ ] [Day135 · 2027-05-04 周二 · pgvector 存储与 HNSW 索引](Day135/README.md) `课`｜代码 Day135Ann.java
+- [ ] [Day136 · 2027-05-05 周三 · 关键词检索：BM25 与全文检索](Day136/README.md) `课`｜代码 Day136Bm25.java
+- [ ] [Day137 · 2027-05-06 周四 · 混合检索与 RRF 融合](Day137/README.md) `课`｜代码 Day137Rrf.java
+- [ ] [Day138 · 2027-05-07 周五 · Rerank 重排](Day138/README.md) `课`｜代码 Day138Rerank.java
 - [ ] [Day139 · 2027-05-08 周六 · 项目 M20：Embedding 与向量检索服务](Day139/README.md) `项目`｜无代码
 - [ ] [Day140 · 2027-05-09 周日 · 复盘日：Embedding 与向量检索（闭卷 + 模拟面试）](Day140/README.md) `复盘`｜无代码
 
 ### 第 21 周 · RAG 工程（Day141–Day147）
 
-- [ ] [Day141 · 2027-05-10 周一 · 文档解析：PDF、Word、Markdown](Day141/README.md) `课`｜代码 day85_parse_docs.py
-- [ ] [Day142 · 2027-05-11 周二 · 切片策略：固定长度、语义与父子块](Day142/README.md) `课`｜代码 day86_chunking.py
-- [ ] [Day143 · 2027-05-12 周三 · 元数据过滤与多租户知识库](Day143/README.md) `课`｜代码 day87_metadata_filter.py
-- [ ] [Day144 · 2027-05-13 周四 · 查询改写与多路召回](Day144/README.md) `课`｜代码 day88_rewrite_multi_recall.py
-- [ ] [Day145 · 2027-05-14 周五 · 引用来源与答案溯源](Day145/README.md) `课`｜代码 day89_citations.py
+- [ ] [Day141 · 2027-05-10 周一 · 文档解析：PDF、Word、Markdown](Day141/README.md) `课`｜代码 Day141ParseDocs.java
+- [ ] [Day142 · 2027-05-11 周二 · 切片策略：固定长度、语义与父子块](Day142/README.md) `课`｜代码 Day142Chunking.java
+- [ ] [Day143 · 2027-05-12 周三 · 元数据过滤与多租户知识库](Day143/README.md) `课`｜代码 Day143TenantFilter.java
+- [ ] [Day144 · 2027-05-13 周四 · 查询改写与多路召回](Day144/README.md) `课`｜代码 Day144Rewrite.java
+- [ ] [Day145 · 2027-05-14 周五 · 引用来源与答案溯源](Day145/README.md) `课`｜代码 Day145Citations.java
 - [ ] [Day146 · 2027-05-15 周六 · 项目 M21：RAG 工程与多租户隔离](Day146/README.md) `项目`｜无代码
 - [ ] [Day147 · 2027-05-16 周日 · 复盘日：RAG 工程（闭卷 + 模拟面试）](Day147/README.md) `复盘`｜无代码
 
 ### 第 22 周 · RAG 评测与优化（Day148–Day154）
 
-- [ ] [Day148 · 2027-05-17 周一 · 评测集怎么建](Day148/README.md) `课`｜代码 day92_build_evalset.py
-- [ ] [Day149 · 2027-05-18 周二 · 召回率、MRR 与命中率](Day149/README.md) `课`｜代码 day93_retrieval_metrics.py
-- [ ] [Day150 · 2027-05-19 周三 · 忠实度与答案相关性：LLM-as-Judge](Day150/README.md) `课`｜代码 day94_llm_judge.py
-- [ ] [Day151 · 2027-05-20 周四 · RAG 常见失败模式与排查](Day151/README.md) `课`｜代码 day95_rag_diagnose.py
-- [ ] [Day152 · 2027-05-21 周五 · GraphRAG 与 Agentic RAG 概览](Day152/README.md) `课`｜代码 day96_graph_agentic_rag.py
+- [ ] [Day148 · 2027-05-17 周一 · 评测集怎么建](Day148/README.md) `课`｜代码 Day148EvalSet.java
+- [ ] [Day149 · 2027-05-18 周二 · 召回率、MRR 与命中率](Day149/README.md) `课`｜代码 Day149Metrics.java
+- [ ] [Day150 · 2027-05-19 周三 · 忠实度与答案相关性：LLM-as-Judge](Day150/README.md) `课`｜代码 Day150Judge.java
+- [ ] [Day151 · 2027-05-20 周四 · RAG 常见失败模式与排查](Day151/README.md) `课`｜代码 Day151Diagnose.java
+- [ ] [Day152 · 2027-05-21 周五 · GraphRAG 与 Agentic RAG 概览](Day152/README.md) `课`｜代码 Day152GraphRag.java
 - [ ] [Day153 · 2027-05-22 周六 · 项目 M22：RAG 评测报告](Day153/README.md) `项目`｜无代码
 - [ ] [Day154 · 2027-05-23 周日 · 复盘日：RAG 评测与优化（闭卷 + 模拟面试）](Day154/README.md) `复盘`｜无代码
 
 ### 第 23 周 · 多轮对话与上下文工程（Day155–Day161）
 
-- [ ] [Day155 · 2027-05-24 周一 · 会话存储与消息裁剪](Day155/README.md) `课`｜代码 day99_session_trim.py
-- [ ] [Day156 · 2027-05-25 周二 · 上下文压缩与摘要](Day156/README.md) `课`｜代码 day100_summary_compress.py
-- [ ] [Day157 · 2027-05-26 周三 · Context Engineering 原则](Day157/README.md) `课`｜代码 day101_context_builder.py
-- [ ] [Day158 · 2027-05-27 周四 · 提示注入与内容安全](Day158/README.md) `课`｜代码 day102_prompt_injection.py
+- [ ] [Day155 · 2027-05-24 周一 · 会话存储与消息裁剪](Day155/README.md) `课`｜代码 Day155Trim.java
+- [ ] [Day156 · 2027-05-25 周二 · 上下文压缩与摘要](Day156/README.md) `课`｜代码 Day156Summary.java
+- [ ] [Day157 · 2027-05-26 周三 · Context Engineering 原则](Day157/README.md) `课`｜代码 Day157Context.java
+- [ ] [Day158 · 2027-05-27 周四 · 提示注入与内容安全](Day158/README.md) `课`｜代码 Day158Injection.java
 - [ ] [Day159 · 2027-05-28 周五 · 前端：流式渲染、Markdown 与停止生成](Day159/README.md) `课`｜代码 day103_stream_stop.mjs
 - [ ] [Day160 · 2027-05-29 周六 · 项目 M23：多轮对话与上下文工程](Day160/README.md) `项目`｜无代码
 - [ ] [Day161 · 2027-05-30 周日 · 复盘日：多轮对话与上下文工程（闭卷 + 模拟面试）](Day161/README.md) `复盘`｜无代码
@@ -269,11 +269,11 @@
 
 ### 第 26 周 · AI 全栈整合上线（Day176–Day182）
 
-- [ ] [Day176 · 2027-06-14 周一 · React + Java 流式全链路](Day176/README.md) `课`｜代码 day106_fastapi_stream.py
-- [ ] [Day177 · 2027-06-15 周二 · 文件上传与异步解析任务](Day177/README.md) `课`｜代码 day107_upload_parse.py
-- [ ] [Day178 · 2027-06-16 周三 · AI 应用的错误处理与降级体验](Day178/README.md) `课`｜代码 day108_degrade.py
-- [ ] [Day179 · 2027-06-17 周四 · 首 Token 时延与吞吐](Day179/README.md) `课`｜代码 day109_ttft_throughput.py
-- [ ] [Day180 · 2027-06-18 周五 · 真实业务 AI 微创新验收](Day180/README.md) `课`｜代码 day110_request_trace.py
+- [ ] [Day176 · 2027-06-14 周一 · React + Java 流式全链路](Day176/README.md) `课`｜代码 Day176StreamProtocol.java
+- [ ] [Day177 · 2027-06-15 周二 · 文件上传与异步解析任务](Day177/README.md) `课`｜代码 Day177Upload.java
+- [ ] [Day178 · 2027-06-16 周三 · AI 应用的错误处理与降级体验](Day178/README.md) `课`｜代码 Day178Degrade.java
+- [ ] [Day179 · 2027-06-17 周四 · 首 Token 时延与吞吐](Day179/README.md) `课`｜代码 Day179Ttft.java
+- [ ] [Day180 · 2027-06-18 周五 · 真实业务 AI 微创新验收](Day180/README.md) `课`｜代码 Day180TraceStory.java
 - [ ] [Day181 · 2027-06-19 周六 · 项目 M26：AI 全栈上线：流式多端 + 真实业务微创新](Day181/README.md) `项目`｜无代码
 - [ ] [Day182 · 2027-06-20 周日 · 复盘日：AI 全栈整合上线（闭卷 + 模拟面试）](Day182/README.md) `复盘`｜无代码
 
