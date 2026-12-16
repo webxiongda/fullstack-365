@@ -102,7 +102,8 @@ function transform(text, corpus, srcDay) {
     .replace(/M(\d{1,2})/g, (m, n) => (map.week[n] ? `M${map.week[n]}` : m))
     .replace(/AI 知识库问答平台/g, 'YokeAgent')
     .replace(/知识库问答平台/g, 'YokeAgent')
-    .replace(/AI 知识库/g, 'YokeAgent 知识库')
+    .replace(/AI 知识库/g, 'YokeAgent')
+    .replace(/YokeAgent 知识库/g, 'YokeAgent')
     .replace(/Next\.js/g, 'React / Taro')
     .replace(/TS 版/g, '前端版')
     .replace(/AI Agent 开发工程师 \/ AI Agent 平台研发工程师/g, '资深全栈 / AI 应用研发工程师')
@@ -118,10 +119,31 @@ function transform(text, corpus, srcDay) {
     .replace(/30[–-]40K/g, '大厂资深岗');
 }
 
-function transformLesson(lesson, corpus, srcDay) {
+function contextualize(text, week) {
+  if (typeof text !== 'string') return text;
+  let s = text
+    .replace(/7 年以上前端/g, '8 年以上前端')
+    .replace(/7 年前端/g, '8 年前端')
+    .replace(/7 年经验/g, '8 年经验')
+    .replace(/武汉 AI Agent 岗位/g, '大厂 AI 应用岗位')
+    .replace(/武汉 Agent/g, '大厂 AI 应用')
+    .replace(/武汉/g, '大厂')
+    .replace(/30[–-]40K/g, '大厂资深岗');
+  // Q1 讲公司业务，不提后面的个人项目；Q4 履历统一成三场战役和新目标岗位
+  if (week <= 13) s = s.replace(/YokeAgent(?: 知识库)?/g, '140 万用户业务');
+  else if (week >= 40) s = s
+    .replace(/7 年以上前端/g, '8 年以上前端')
+    .replace(/7 年前端/g, '8 年前端')
+    .replace(/7 年经验/g, '8 年经验')
+    .replace(/AI 知识库/g, 'YokeAgent')
+    .replace(/Next\.js/g, 'React / Taro');
+  return s;
+}
+
+function transformLesson(lesson, corpus, srcDay, week) {
   const out = { ...lesson };
-  for (const k of ['goal', 'why', 'theory', 'task', 'ai']) out[k] = transform(out[k], corpus, srcDay);
-  out.recall = (lesson.recall || []).map(([q, a]) => [transform(q, corpus, srcDay), transform(a, corpus, srcDay)]);
+  for (const k of ['goal', 'why', 'theory', 'task', 'ai']) out[k] = contextualize(transform(out[k], corpus, srcDay), week);
+  out.recall = (lesson.recall || []).map(([q, a]) => [contextualize(transform(q, corpus, srcDay), week), contextualize(transform(a, corpus, srcDay), week)]);
   // 有些老课程只有一个大段，知识流程图拆不出来；补一个“核心讲解”小节，保证每天至少两级。
   if (sections(out.theory).length < 2) {
     const i = out.theory.indexOf('</table>');
@@ -132,8 +154,8 @@ function transformLesson(lesson, corpus, srcDay) {
   return out;
 }
 
-function transformVisual(html, corpus, srcDay) {
-  return transform(html, corpus, srcDay);
+function transformVisual(html, corpus, srcDay, week) {
+  return contextualize(transform(html, corpus, srcDay), week);
 }
 
 function uniqueRecall(courseDays) {
@@ -300,8 +322,8 @@ WEEKS.forEach((week, wi) => {
     }
     const source = SOURCE[corpus].days[srcDay];
     if (!source) throw new Error(`源语料 ${corpus} 缺少第 ${srcDay} 天（新第 ${n} 天）`);
-    generated[n] = transformLesson(source, corpus, srcDay);
-    generatedVisuals[n] = transformVisual(SOURCE[corpus].visuals[srcDay] || '', corpus, srcDay);
+    generated[n] = transformLesson(source, corpus, srcDay, newWeek);
+    generatedVisuals[n] = transformVisual(SOURCE[corpus].visuals[srcDay] || '', corpus, srcDay, newWeek);
   });
   const course = list.map((_, di) => generated[wi * 7 + di + 1]);
   generated[newWeek * 7 - 1] = projectDay(newWeek);

@@ -623,7 +623,8 @@ node study-days/day.js status       # 总进度 + 各阶段进度
           <p class="sub">这一天还没有离线课程。${AI.ready() ? '点下面的按钮，AI 教练会按"一句话 → 比喻 → 对比 → 代码 → 检验题"的结构现场讲，讲完你作答。' : ''}AI 生成的代码请自己运行确认。课程按阶段生成，每个阶段开始前一周补齐；也可以对 Kiro 说"按 web/data/days/SPEC.md 生成第 ${n} 天所在阶段的课程"，生成后会有大图和实际运行过的代码。</p>
           ${AI.ready() ? '<div id="teach"><button class="primary" id="startTeach">开始上课</button></div>' : Chat.fallback(prompt)}</div>`;
       }
-      return nav + header + body + this.finish(n, L, d) + nav;
+      const nanny = window.NANNY && L ? window.NANNY.html(d, L, PROJ.M[d.week - 1], n) : '';
+      return nav + header + nanny + body + this.finish(n, L, d) + nav;
     },
     finish(n, L, d) {
       const done = !!state.done[n];

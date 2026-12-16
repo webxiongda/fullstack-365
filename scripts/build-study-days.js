@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const { loadLessons, norm } = require('./lib/lessons');
 const { htmlToMarkdown } = require('./lib/html2md');
+const NANNY = require('../web/nanny');
 
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(ROOT, 'study-days');
@@ -256,7 +257,7 @@ function renderReadme(n, L, d) {
   out.push('');
   out.push(`**为什么值得学**：${esc(L.why)}`);
   out.push('');
-
+  out.push(NANNY.markdown(d, L, d.type === 'project' ? PROJECT.M[d.week - 1] : null));
   out.push('## 30 秒判断：今天要不要细读');
   out.push('');
   out.push(`先不看答案，试着回答下面 ${L.recall.length} 个问题：`);
