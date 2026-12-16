@@ -383,6 +383,8 @@ function renderTopReadme() {
   out.push('');
   out.push(`把网站上的 365 天课程拆成 **每天一个自包含文件夹**：讲解、完整例子、空白练习文件、期望输出都在里面。${codeDays} 天有可运行代码；其余 ${365 - codeDays} 天是闭卷复盘 / 非技术内容（项目日的代码也算在代码天里）。`);
   out.push('');
+  out.push('每个 Day 的 README 顶部都有 **🧑‍🍼 保姆级带学**：开始前检查、手把手步骤、复制即用命令、常见报错、完成标准，照着做就行。');
+  out.push('');
   out.push('## 四个命令就够');
   out.push('');
   out.push('```bash');
