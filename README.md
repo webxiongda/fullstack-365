@@ -54,6 +54,27 @@ node study-days/day.js status    # 总进度 + 各阶段进度
 
 从 [study-days/README.md](study-days/README.md) 开始；365 天清单在 [study-days/INDEX.md](study-days/INDEX.md)。课程更新后运行 `node scripts/build-study-days.js` 重新生成，不会覆盖已经写过的练习文件。
 
+## 飞书每日打卡（每天 11:00 推送）
+
+365 天课程同步成飞书云文档（每天一篇），再用一张飞书多维表格当打卡表。推送由多维表格自动化在飞书云端执行，电脑关机也照常推送：
+
+| 时间 | 推送 | 按钮 |
+|---|---|---|
+| 每天 11:00 | 📚 今日打卡卡片：日期、阶段、周主题、难度、预计时长、今日目标 | 打开今日学习文档 / ✅ 今日打卡 / 打开打卡表 |
+| 每天 22:00 | ⏰ 未打卡提醒，只在当天「已打卡」没勾选时发送 | 同上 |
+
+难度按周递进：第 1～4 周 ★ 入门，第 5～13 周 ★★ 基础，Q2 ★★★ 进阶，Q3 ★★★★ 高阶，Q4 ★★★★★ 冲刺。
+
+```bash
+npm run feishu -- setup       # 创建飞书文件夹 + 打卡表（已存在就跳过）
+npm run feishu -- docs        # 生成 365 篇飞书文档并写入打卡表；中断后重跑会从断点继续
+npm run feishu -- workflows   # 创建或更新 11:00 推送与 22:00 提醒，并启用
+npm run feishu -- today       # 预览今天会推送什么（不联网）
+npm run feishu -- status      # 看同步进度
+```
+
+需要已登录的 `lark-cli`（user 身份）。飞书资源 token 存在 `.feishu/state.json`，不进 Git；推送接收人默认是作者本人，换人时设置环境变量 `FEISHU_OPEN_ID`。课程改版后运行 `docs --force` 重建文档（打卡表里的「已打卡」和「打卡心得」不会被覆盖）。
+
 ## 在 VS Code 里练（旧版练习区）
 
 `practice/` 是早期的按天建文件命令，仍然可用。详见 [practice/README.md](practice/README.md)。

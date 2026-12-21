@@ -15,6 +15,7 @@
     "build:study": "node scripts/build-study-days.js",
     "study": "node study-days/day.js",
     "check:study": "node scripts/build-study-days.js --check",
+    "feishu": "node scripts/feishu-daily.js",
     "deploy": "bash deploy.sh",
     "rollback": "bash deploy.sh --rollback"
   }

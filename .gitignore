@@ -10,3 +10,6 @@ practice/my/
 practice/.venv/
 study-days/.progress.json
 study-days/**/__pycache__/
+
+# 飞书每日打卡：资源 token 与临时文件
+.feishu/
